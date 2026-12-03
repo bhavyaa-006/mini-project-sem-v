@@ -1,0 +1,247 @@
+"""Unit and integration tests for OpenRouter Legal Metrology OCR text structuring."""
+
+import json
+import uuid
+
+import httpx
+
+from safescan_engines.legal_metrology.ai_parser import (
+    ParsedLegalMetrologyFields,
+    parse_ocr_text_with_openrouter,
+)
+from app.core.config import settings
+
+
+def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            payload = {
+                "mrp": "₹95.00",
+                "net_quantity": "200 g",
+                "manufacture_date": "12.04.26",
+                "expiry_date": "12.10.27",
+                "batch_number": "AB12-3",
+                "manufacturer_name": "Acme Foods Pvt Ltd",
+                "manufacturer_address": "Plot 7, Peenya Industrial Area, Bengaluru 560058",
+                "consumer_care_details": "1800-123-4567 / care@acmefoods.in",
+                "country_of_origin": "India",
+                "fssai_license_number": "1O012 02100 0071",
+            }
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"```json\n{json.dumps(payload)}\n```"
+                        }
+                    }
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["body"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    noisy_ocr = (
+        "M R P Rs\n95.OO (incl of tax)\n"
+        "NET WT\n2O0 g\n"
+        "PKD l2.O4.26\n"
+        "EXP l2.1O.27\n"
+        "B.NO AB12-3\n"
+        "MFD BY Acme Foods Pvt Ltd, Plot 7 Peenya, Bengaluru 560058\n"
+        "FSSAI Lic No lO012 02100 0071"
+    )
+    result = parse_ocr_text_with_openrouter(
+        noisy_ocr,
+        existing_fields={"net_quantity": "200 g", "mrp": None},
+        api_key="or-test-key",
+        model="google/gemma-4-26b-a4b-it:free",
+        base_url="https://openrouter.ai/api/v1/",
+    )
+
+    assert isinstance(result, ParsedLegalMetrologyFields)
+    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer or-test-key"
+    assert captured["headers"]["HTTP-Referer"] == "https://safescan.app"
+    assert captured["headers"]["X-Title"] == "SafeScan Legal Metrology Parser"
+    assert captured["body"]["model"] == "google/gemma-4-26b-a4b-it:free"
+    assert captured["body"]["response_format"] == {"type": "json_object"}
+    assert captured["body"]["plugins"] == [{"id": "response-healing"}]
+    assert result.mrp == "₹95.00"
+    assert result.net_quantity == "200 g"
+    assert result.manufacture_date == "12.04.26"
+    assert result.expiry_date == "12.10.27"
+    assert result.batch_number == "AB12-3"
+    assert result.manufacturer_name == "Acme Foods Pvt Ltd"
+    assert "560058" in result.manufacturer_address
+    assert result.consumer_care_details == "1800-123-4567 / care@acmefoods.in"
+    assert result.country_of_origin == "India"
+    assert result.fssai_license_number == "10012021000071"
+
+
+def test_parse_ocr_text_with_openrouter_handles_http_errors_cleanly(monkeypatch):
+    class FailingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            raise httpx.ConnectError("network down")
+
+    monkeypatch.setattr(httpx, "Client", FailingClient)
+    assert (
+        parse_ocr_text_with_openrouter(
+            "MRP Rs 50",
+            existing_fields={},
+            api_key="or-test-key",
+        )
+        is None
+    )
+    assert parse_ocr_text_with_openrouter("MRP Rs 50", api_key=None) is None
+    assert parse_ocr_text_with_openrouter("   ", api_key="or-test-key") is None
+
+
+def _register_and_login(client):
+    email = f"or-{uuid.uuid4()}@example.com"
+    payload = {"name": "OpenRouter Test", "email": email, "password": "password123"}
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 201
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": payload["password"]},
+    )
+    assert login.status_code == 200
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
+    client, monkeypatch, tmp_path
+):
+    async def fake_fetch_product(barcode, category):
+        return {
+            "product_name": "Masala Chips",
+            "brands": "Crunch Co",
+            "ingredients_text": "potatoes, edible vegetable oil, salt",
+            "quantity": "150 g",
+            "origins": "India",
+            "nutriments": {"energy-kcal_100g": 520},
+        }
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_product)
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    headers = _register_and_login(client)
+
+    analyzed = client.post(
+        "/api/v1/analyze/",
+        json={"barcode": "8909999000011", "category": "food"},
+        headers=headers,
+    )
+    assert analyzed.status_code == 200
+    scan_id = analyzed.json()["scan_id"]
+
+    noisy_ocr = (
+        "Mfd. By: Crunch Co, MIDC Pune\n"
+        "MaxPrice F 45.00 (Incl. of all taxes)\n"
+        "Pkd 04/26\n"
+        "UseBy 10/26\n"
+        "BNo X99\n"
+        "CARE 1800 555 0199\n"
+        "Lic 10012011000999"
+    )
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_text_from_image",
+        lambda image_bytes: noisy_ocr,
+    )
+
+    # 1) When OPENROUTER_API_KEY is unset, falls back cleanly to local regex output.
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", None)
+    called = []
+    monkeypatch.setattr(
+        "app.services.engine_adapter.parse_ocr_text_with_openrouter",
+        lambda *args, **kwargs: called.append(args) or None,
+    )
+    fallback_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"scan_id": scan_id, "barcode": "8909999000011"},
+        files={"file": ("label1.png", b"img-bytes", "image/png")},
+    )
+    assert fallback_resp.status_code == 200
+    assert called == []
+    fallback_legal = fallback_resp.json()["legal_metrology"]
+    assert fallback_legal["net_quantity"] == "Net quantity: 150 g"
+    assert fallback_legal["country_of_origin"] == "India"
+    assert fallback_legal["manufacture_date"] is None
+    assert fallback_legal["expiry_date"] is None
+
+    # 2) When OPENROUTER_API_KEY is set, Stage 3 fills remaining empty/incomplete fields.
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "or-live-key")
+    monkeypatch.setattr(settings, "OPENROUTER_MODEL", "openrouter/free")
+
+    def fake_openrouter(ocr_text, existing_fields=None, api_key=None, model=None, base_url=None):
+        assert api_key == "or-live-key"
+        assert model == "openrouter/free"
+        assert existing_fields["net_quantity"] == "Net quantity: 150 g"
+        return ParsedLegalMetrologyFields(
+            mrp="₹45.00",
+            net_quantity="150 g",
+            manufacture_date="04/2026",
+            expiry_date="10/2026",
+            batch_number="X99",
+            manufacturer_name="Crunch Co Foods Pvt Ltd",
+            manufacturer_address="MIDC Phase 2, Pune - 411026",
+            consumer_care_details="1800-555-0199",
+            country_of_origin="India",
+            fssai_license_number="10012011000999",
+        )
+
+    monkeypatch.setattr(
+        "app.services.engine_adapter.parse_ocr_text_with_openrouter",
+        fake_openrouter,
+    )
+    ai_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"scan_id": scan_id, "barcode": "8909999000011"},
+        files={"file": ("label2.png", b"img-bytes", "image/png")},
+    )
+    assert ai_resp.status_code == 200
+    ai_legal = ai_resp.json()["legal_metrology"]
+    assert ai_legal["net_quantity"] == "Net quantity: 150 g"  # Stage 1 OFF preserved
+    assert ai_legal["country_of_origin"] == "India"
+    assert ai_legal["manufacture_date"] == "04/2026"
+    assert ai_legal["expiry_date"] == "10/2026"
+    assert ai_legal["batch_number"] == "X99"
+    assert ai_legal["manufacturer_address"] == "MIDC Phase 2, Pune - 411026"
+    assert ai_legal["fssai_license_number"] == "10012011000999"
+    assert ai_legal["compliant"] is True
+    assert ai_legal["missing_fields"] == []
+    assert any(
+        check["field"] == "manufacture_date" and check["source"] == "ocr_ai"
+        for check in ai_legal["clause_checks"]
+    )
+    persisted = client.get(f"/api/v1/results/{scan_id}", headers=headers)
+    assert persisted.status_code == 200
+    assert persisted.json()["legal_metrology"] == ai_legal

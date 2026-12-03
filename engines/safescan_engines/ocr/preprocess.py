@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -10,16 +11,36 @@ except ImportError as exc:
     ) from exc
 
 
-def load_image(image_source: Path | str | np.ndarray) -> np.ndarray:
+def load_image(image_source: Path | str | bytes | np.ndarray) -> np.ndarray:
     if isinstance(image_source, np.ndarray):
         if image_source.size == 0:
             raise FileNotFoundError("The image array is empty.")
         return image_source
-    path = Path(image_source)
-    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    if image is None:
-        raise FileNotFoundError(f"Could not load image: {path}")
-    return image
+    try:
+        from PIL import Image, ImageOps
+
+        source = BytesIO(image_source) if isinstance(image_source, bytes) else image_source
+        with Image.open(source) as image:
+            oriented = ImageOps.exif_transpose(image).convert("RGB")
+            return cv2.cvtColor(np.asarray(oriented), cv2.COLOR_RGB2BGR)
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError(f"Could not load image: {image_source}") from exc
+
+
+def normalize_image_size(
+    image: np.ndarray,
+    max_side: int = 2200,
+) -> np.ndarray:
+    height, width = image.shape[:2]
+    longest_side = max(height, width)
+    if longest_side <= max_side:
+        return image
+    scale = max_side / float(longest_side)
+    return cv2.resize(
+        image,
+        (max(1, round(width * scale)), max(1, round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 
 def to_grayscale(img: np.ndarray) -> np.ndarray:
@@ -32,13 +53,25 @@ def to_grayscale(img: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(gray, dtype=np.uint8)
 
 
-def upscale_if_small(gray: np.ndarray, min_height: int = 800) -> np.ndarray:
+def upscale_if_small(
+    gray: np.ndarray,
+    min_height: int = 800,
+    max_side: int = 2200,
+) -> np.ndarray:
     height = gray.shape[0]
     if height >= min_height:
         return gray
-    scale = min_height / float(height)
+    scale = min(
+        min_height / float(height),
+        max_side / float(max(gray.shape[:2])),
+    )
+    if scale <= 1:
+        return gray
     width = max(1, int(round(gray.shape[1] * scale)))
-    return cv2.resize(gray, (width, min_height), interpolation=cv2.INTER_CUBIC)
+    scaled_height = max(1, int(round(height * scale)))
+    return cv2.resize(
+        gray, (width, scaled_height), interpolation=cv2.INTER_CUBIC
+    )
 
 
 def denoise_image(gray: np.ndarray) -> np.ndarray:
@@ -88,15 +121,59 @@ def apply_adaptive_threshold(gray: np.ndarray) -> np.ndarray:
     ).astype(np.uint8)
 
 
+def preprocess_high_contrast(image: np.ndarray) -> np.ndarray:
+    gray = to_grayscale(normalize_image_size(image))
+    gray = upscale_if_small(gray)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(gray)
+    blurred = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.0)
+    sharpened = cv2.addWeighted(enhanced, 1.4, blurred, -0.4, 0)
+    return cv2.threshold(
+        sharpened, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )[1]
+
+
+def preprocess_inkjet(image: np.ndarray) -> np.ndarray:
+    gray = to_grayscale(normalize_image_size(image))
+    gray = upscale_if_small(gray)
+    enhanced = cv2.createCLAHE(
+        clipLimit=2.0, tileGridSize=(8, 8)
+    ).apply(gray)
+    thresholded = cv2.adaptiveThreshold(
+        enhanced,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        blockSize=31,
+        C=11,
+    )
+    inverted = cv2.bitwise_not(thresholded)
+    closed = cv2.morphologyEx(
+        inverted,
+        cv2.MORPH_CLOSE,
+        np.ones((2, 2), dtype=np.uint8),
+    )
+    return cv2.bitwise_not(closed)
+
+
+def preprocess_label_variants(
+    image_source: Path | str | bytes | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    image = load_image(image_source)
+    image = normalize_image_size(image)
+    return (
+        preprocess_high_contrast(image),
+        preprocess_inkjet(image),
+        to_grayscale(image),
+    )
+
+
 def preprocess_label_image(
-    image_source: Path | str | np.ndarray,
+    image_source: Path | str | bytes | np.ndarray,
     binarize: bool = True,
 ) -> np.ndarray:
-    gray = to_grayscale(load_image(image_source))
-    gray = upscale_if_small(gray)
-    gray = denoise_image(gray)
-    gray = deskew_image(gray)
     if binarize:
-        return apply_adaptive_threshold(gray)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    return clahe.apply(gray).astype(np.uint8)
+        return preprocess_high_contrast(load_image(image_source))
+    gray = to_grayscale(normalize_image_size(load_image(image_source)))
+    gray = upscale_if_small(gray)
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)

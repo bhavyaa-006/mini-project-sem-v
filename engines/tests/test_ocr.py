@@ -14,6 +14,10 @@ from safescan_engines.ocr.preprocess import (
     to_grayscale,
     upscale_if_small,
 )
+from safescan_engines.ocr.tesseract_ocr import (
+    _cue_count,
+    normalize_ocr_transcript,
+)
 from safescan_engines.legal_metrology.compliance import evaluate_legal_metrology
 from safescan_engines.schemas import ComplianceStatus
 
@@ -96,3 +100,25 @@ def test_stratified_benchmark_rows():
             assert {
                 row["condition"] for row in matching
             } >= set(conditions)
+
+
+def test_indian_ocr_normalization_and_cue_count():
+    raw = (
+        "MRP F 95.00\n"
+        "MRP\n2 120.50\n"
+        "PKD l2.O4.28\n"
+        "MFD O9/2O26\n"
+        "12 MAR 2O26\n"
+        "Bengaluru - 56OO64\n"
+        "FSSAI l0012 O2100 0071"
+    )
+    normalized = normalize_ocr_transcript(raw)
+    assert "MRP Rs. 95.00" in normalized
+    assert "Rs. 120.50" in normalized
+    assert "PKD 12.04.28" in normalized
+    assert "MFD 09/2026" in normalized
+    assert "12 MAR 2026" in normalized
+    assert "560064" in normalized
+    assert "10012021000071" in normalized
+    assert _cue_count("Ingredients: Oats\nNet Wt 100g") == 0
+    assert _cue_count("MRP Rs. 95\nPKD 12.04.28") == 2

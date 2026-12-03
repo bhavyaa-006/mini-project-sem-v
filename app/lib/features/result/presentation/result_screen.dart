@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/router/routes.dart';
@@ -21,10 +22,13 @@ import 'widgets/verified_uncertain_section.dart';
 import 'widgets/why_score_section.dart';
 import '../data/models/product.dart';
 import '../data/models/scan_result.dart';
+import '../../home/providers/home_provider.dart';
+import '../../history/providers/history_provider.dart';
 import '../../profile/providers/profile_provider.dart';
 import '../../profile/services/personal_warning_service.dart';
 import '../../alternatives/data/models/alternative_product.dart';
 import '../providers/result_provider.dart';
+import '../../scan/providers/scan_provider.dart';
 
 class ResultScreen extends ConsumerStatefulWidget {
   const ResultScreen({required this.id, super.key});
@@ -40,6 +44,17 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
   late final AnimationController _controller;
   late final Animation<double> _fade;
   late final Animation<Offset> _slide;
+  bool _isUploadingDataSide = false;
+  bool _isConfirmingLegalField = false;
+  ScanResult? _updatedResult;
+
+  @override
+  void didUpdateWidget(covariant ResultScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.id != widget.id) {
+      _updatedResult = null;
+    }
+  }
 
   @override
   void initState() {
@@ -61,8 +76,113 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
     super.dispose();
   }
 
+  Future<void> _uploadDataSide(ScanResult result) async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Take Photo (Camera)'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from Gallery'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+
+    try {
+      final image = await ImagePicker().pickImage(
+        source: source,
+        imageQuality: 85,
+        maxWidth: 2400,
+        maxHeight: 2400,
+      );
+      if (image == null || !mounted) return;
+      setState(() => _isUploadingDataSide = true);
+      final updated = await ref
+          .read(productLookupRepositoryProvider)
+          .verifyDataSide(
+            labelImagePath: image.path,
+            scanId: result.id,
+            barcode: result.product.barcode,
+          );
+      if (!mounted) return;
+      setState(() => _updatedResult = updated);
+      ref.invalidate(scanResultProvider(widget.id));
+      ref.invalidate(historyProvider);
+      ref.invalidate(homeDashboardProvider);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Label declarations updated.')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is ApiException
+          ? error.message
+          : 'The label image could not be uploaded. Please try again.';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted) setState(() => _isUploadingDataSide = false);
+    }
+  }
+
+  Future<bool> _confirmLegalField(String field, String value) async {
+    setState(() => _isConfirmingLegalField = true);
+    try {
+      final updated = await ref
+          .read(analysisRepositoryProvider)
+          .confirmLegalMetrologyField(
+            scanId: widget.id,
+            field: field,
+            value: value,
+          );
+      if (!mounted) return false;
+      setState(() => _updatedResult = updated);
+      ref.invalidate(scanResultProvider(widget.id));
+      ref.invalidate(historyProvider);
+      ref.invalidate(homeDashboardProvider);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Declaration confirmed and saved.')),
+      );
+      return true;
+    } catch (error) {
+      if (!mounted) return false;
+      final message = error is ApiException
+          ? error.message
+          : 'The declaration could not be saved. Please try again.';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+      return false;
+    } finally {
+      if (mounted) setState(() => _isConfirmingLegalField = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final active = _updatedResult;
+    if (active != null) {
+      _controller.forward();
+      return _ResultDataView(
+        result: active,
+        onUploadDataSide: () => _uploadDataSide(active),
+        isUploadingDataSide: _isUploadingDataSide,
+        onConfirmLegalField: _confirmLegalField,
+        isConfirmingLegalField: _isConfirmingLegalField,
+      );
+    }
+
     final result = ref.watch(scanResultProvider(widget.id));
 
     return result.when(
@@ -87,16 +207,32 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
           );
         }
         _controller.forward();
-        return _ResultDataView(result: scan);
+        return _ResultDataView(
+          result: scan,
+          onUploadDataSide: () => _uploadDataSide(scan),
+          isUploadingDataSide: _isUploadingDataSide,
+          onConfirmLegalField: _confirmLegalField,
+          isConfirmingLegalField: _isConfirmingLegalField,
+        );
       },
     );
   }
 }
 
 class _ResultDataView extends StatelessWidget {
-  const _ResultDataView({required this.result});
+  const _ResultDataView({
+    required this.result,
+    required this.onUploadDataSide,
+    required this.isUploadingDataSide,
+    required this.onConfirmLegalField,
+    required this.isConfirmingLegalField,
+  });
 
   final ScanResult result;
+  final VoidCallback onUploadDataSide;
+  final bool isUploadingDataSide;
+  final Future<bool> Function(String field, String value) onConfirmLegalField;
+  final bool isConfirmingLegalField;
 
   @override
   Widget build(BuildContext context) {
@@ -184,6 +320,10 @@ class _ResultDataView extends StatelessWidget {
                           LegalMetrologyCard(
                             legal: result.legalMetrology,
                             barcodeOnly: result.product.barcode.isNotEmpty,
+                            onUpload: onUploadDataSide,
+                            isUploading: isUploadingDataSide,
+                            onConfirmField: onConfirmLegalField,
+                            isConfirmingField: isConfirmingLegalField,
                           ),
                           const SizedBox(height: AppSpacing.lg),
                           WhyScoreSection(explanation: result.explanation),

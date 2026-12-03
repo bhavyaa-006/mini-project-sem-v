@@ -120,6 +120,7 @@ class LegalMetrologyInfo {
     this.notes,
     this.verifiedFields = const <String>[],
     this.checks = const <LegalMetrologyCheck>[],
+    this.rawOcrText,
   });
 
   final String? mrp;
@@ -138,6 +139,7 @@ class LegalMetrologyInfo {
   final String? notes;
   final List<String> verifiedFields;
   final List<LegalMetrologyCheck> checks;
+  final String? rawOcrText;
   final List<String> mandatoryDeclarations;
   final Map<String, LegalFieldStatus> fieldStatuses;
 
@@ -164,7 +166,7 @@ class LegalMetrologyInfo {
       ]);
     }
     final verifiedFields = _stringList(
-      json['verified_fields'],
+      json['verified_fields'] ?? json['verified_declarations'],
     ).map((field) => _legalFieldLabel(field) ?? field).toList(growable: false);
     final rawStatuses = json['field_statuses'];
     final fieldStatuses = <String, LegalFieldStatus>{};
@@ -212,6 +214,7 @@ class LegalMetrologyInfo {
       checks: _mapList(
         rawChecks,
       ).map(LegalMetrologyCheck.fromJson).toList(growable: false),
+      rawOcrText: json['raw_ocr_text']?.toString(),
       mandatoryDeclarations: declarations,
       fieldStatuses: fieldStatuses,
     );
@@ -233,7 +236,10 @@ class LegalMetrologyInfo {
     'compliance_score': complianceScore,
     'notes': notes,
     'verified_fields': verifiedFields,
+    'verified_declarations': verifiedFields,
     'checks': checks.map((item) => item.toJson()).toList(),
+    'clause_checks': checks.map((item) => item.toJson()).toList(),
+    'raw_ocr_text': rawOcrText,
     'mandatory_declarations': mandatoryDeclarations,
     'field_statuses': <String, String>{
       for (final entry in fieldStatuses.entries) entry.key: entry.value.name,

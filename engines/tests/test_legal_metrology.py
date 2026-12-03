@@ -125,3 +125,66 @@ def test_common_packing_manufacture_and_expiry_labels():
     assert dates.expiry_raw == "10/2027"
     assert parse_dates("BEST BEFORE 10/2027").expiry_raw == "10/2027"
     assert parse_manufacturer_and_contact("MARKETED BY Acme Foods").entity_snippet
+
+
+def test_multiline_inkjet_declarations_and_wrapped_contact_blocks():
+    text = (
+        "MRP\nRs.\n95/-\n"
+        "PKD\n12.04.25\n"
+        "USE BY\n12.10.25\n"
+        "B.NO\nAB12-3\n"
+        "MFD. BY\nAcme Foods Pvt Ltd\nBengaluru\n560064\n"
+        "1800 123 4567\n"
+        "FSSAI 10012 02100 0071"
+    )
+
+    mrp = parse_mrp(text)
+    dates = parse_dates(text)
+    manufacturer = parse_manufacturer_and_contact(text)
+    evaluated = evaluate_legal_metrology(text, product_name="Test Food")
+
+    assert mrp.primary_price == 95.0
+    assert parse_mrp("₹0.95/g").found is False
+    assert dates.mfg_date_raw == "12.04.25"
+    assert dates.expiry_raw == "12.10.25"
+    assert manufacturer.manufacturer_name == "Acme Foods Pvt Ltd"
+    assert "Bengaluru" in (manufacturer.manufacturer_address or "")
+    assert manufacturer.pin_code == "560064"
+    assert manufacturer.consumer_care_phone == "1800 123 4567"
+    assert evaluated.declarations["batch_number"] == "AB12-3"
+    assert evaluated.declarations["fssai_license_number"] == "10012021000071"
+    assert evaluated.checks[0].field == "manufacturer_name"
+
+
+def test_multiline_date_aliases_and_relative_days():
+    dates = parse_dates(
+        "MFG\n12 MAR 25\nBB\n30 DAYS FROM PKD",
+        reference_date=date(2025, 3, 1),
+    )
+    assert dates.mfg_date_raw == "12 MAR 25"
+    assert dates.expiry_raw == "30 DAYS FROM PKD"
+    assert dates.relative_shelf_life_months is None
+
+    assert parse_dates("MFD 12/03/25").mfg_date_raw == "12/03/25"
+    assert parse_dates("EXP 12-03-2025").expiry_raw == "12-03-2025"
+    assert parse_dates("PKD 12.03.25").mfg_date_raw == "12.03.25"
+    assert parse_dates("DATE OF PKG\n15.08.2026").mfg_date_raw == "15.08.2026"
+
+
+def test_proximity_headers_consumer_care_and_batch_exclusions():
+    text = (
+        "Mfd. & Mktd. by: Herbal Co Pvt Ltd, Plot 12, Pune - 411001\n"
+        "Consumer Care: 1860-425-1234 / care@herbal.co.in\n"
+        "QUANTITY\n250 g\n"
+        "LOT NO.\nDATE\n"
+        "BATCH NO:\nL99-AB\n"
+        "INCL OF ALL TAXES\nRs. 149/-\n"
+    )
+    evaluated = evaluate_legal_metrology(text, product_name="Herbal Mix")
+    assert evaluated.declarations["mrp"] == "INCL OF ALL TAXES Rs. 149/-"
+    assert evaluated.declarations["net_quantity"] == "QUANTITY\n250 g"
+    assert evaluated.declarations["batch_number"] == "L99-AB"
+    assert evaluated.declarations["manufacturer_name"] == "Herbal Co Pvt Ltd"
+    assert "411001" in evaluated.declarations["manufacturer_address"]
+    assert "1860-425-1234" in evaluated.declarations["consumer_care_details"]
+    assert "care@herbal.co.in" in evaluated.declarations["consumer_care_details"]

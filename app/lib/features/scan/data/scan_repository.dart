@@ -9,6 +9,11 @@ import '../../result/data/models/scan_result.dart';
 abstract interface class ProductLookupRepository {
   Future<ScanResult?> lookupByBarcode(String barcode);
   Future<ScanResult> analyseLabel(String labelImagePath);
+  Future<ScanResult> verifyDataSide({
+    required String labelImagePath,
+    required String scanId,
+    required String barcode,
+  });
 }
 
 class RealProductLookupRepository implements ProductLookupRepository {
@@ -45,20 +50,7 @@ class RealProductLookupRepository implements ProductLookupRepository {
 
   @override
   Future<ScanResult> analyseLabel(String labelImagePath) => apiCall(() async {
-    final extension = labelImagePath.toLowerCase();
-    final contentType = extension.endsWith('.png')
-        ? DioMediaType('image', 'png')
-        : extension.endsWith('.webp')
-        ? DioMediaType('image', 'webp')
-        : DioMediaType('image', 'jpeg');
-    final filename = labelImagePath.split(Platform.pathSeparator).last;
-    final form = FormData.fromMap(<String, dynamic>{
-      'file': await MultipartFile.fromFile(
-        labelImagePath,
-        filename: filename,
-        contentType: contentType,
-      ),
-    });
+    final form = await _imageForm(labelImagePath);
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,
@@ -66,4 +58,39 @@ class RealProductLookupRepository implements ProductLookupRepository {
     );
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
   });
+
+  @override
+  Future<ScanResult> verifyDataSide({
+    required String labelImagePath,
+    required String scanId,
+    required String barcode,
+  }) => apiCall(() async {
+    final form = await _imageForm(labelImagePath);
+    form.fields
+      ..add(MapEntry<String, String>('scan_id', scanId))
+      ..add(MapEntry<String, String>('barcode', barcode));
+    final response = await _dio.post<Map<String, dynamic>>(
+      ApiEndpoints.scanUpload,
+      data: form,
+      options: Options(contentType: 'multipart/form-data'),
+    );
+    return ScanResult.fromJson(response.data ?? <String, dynamic>{});
+  });
+
+  Future<FormData> _imageForm(String labelImagePath) async {
+    final extension = labelImagePath.toLowerCase();
+    final contentType = extension.endsWith('.png')
+        ? DioMediaType('image', 'png')
+        : extension.endsWith('.webp')
+        ? DioMediaType('image', 'webp')
+        : DioMediaType('image', 'jpeg');
+    final filename = labelImagePath.split(Platform.pathSeparator).last;
+    return FormData.fromMap(<String, dynamic>{
+      'file': await MultipartFile.fromFile(
+        labelImagePath,
+        filename: filename,
+        contentType: contentType,
+      ),
+    });
+  }
 }

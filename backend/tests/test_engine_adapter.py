@@ -227,6 +227,9 @@ def test_label_ingredients_and_catalog_declarations_are_combined(db_session):
             "manufacturing_places": ["Bengaluru", "Karnataka"],
             "origins": "India",
             "labels": ["FSSAI licensed"],
+            "categories_tags": ["en:breakfasts", "en:cereals"],
+            "labels_tags": ["en:vegetarian", "en:green-dot"],
+            "nova_group": 2,
             "consumer_care": "1800-123-4567 / care@abcfoods.in",
             "manufacturing_date": "09/2026",
             "expiration_date": "10/2027",
@@ -246,6 +249,10 @@ def test_label_ingredients_and_catalog_declarations_are_combined(db_session):
 
     assert response.ingredients_text == "Whole oats, salt"
     assert response.ingredients_list == ["Whole oats", "salt"]
+    assert response.quantity == "250 g"
+    assert response.categories_tags == ["en:breakfasts", "en:cereals"]
+    assert response.labels_tags == ["en:vegetarian", "en:green-dot"]
+    assert response.nova_group == 2
     legal = response.legal_metrology
     assert legal.net_quantity == "Net quantity: 250 g"
     assert legal.manufacturer_name == "ABC Foods Pvt. Ltd."
@@ -258,7 +265,34 @@ def test_label_ingredients_and_catalog_declarations_are_combined(db_session):
     assert legal.fssai_license_number == "10012011000000"
     assert legal.field_statuses["Net quantity"] == "compliant"
     assert "Net quantity" in legal.verified_fields
-    assert any(check.source == "product_metadata" for check in legal.checks)
+    assert any(check.source in {"product_metadata", "open_food_facts"} for check in legal.checks)
+
+
+def test_off_packaging_text_supplies_fssai_and_consumer_care(db_session):
+    product = _product(
+        "Packaged Food",
+        "food",
+        None,
+        {
+            "ingredients_text": "Water, salt",
+            "packaging_text": (
+                "FSSAI License No 10012011000000. Consumer care 1800-123-4567"
+            ),
+            "origins": "India",
+        },
+    )
+    db_session.add(product)
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session, product, scan_id="off-packaging-details"
+    )
+
+    legal = response.legal_metrology
+    assert legal.fssai_license_number == "10012011000000"
+    assert legal.consumer_care_details == "1800-123-4567"
+    assert legal.country_of_origin == "India"
+    assert legal.field_statuses["FSSAI license"] == "compliant"
 
 
 def test_off_ingredients_text_is_used_when_product_column_is_empty(db_session):
@@ -532,6 +566,45 @@ def test_legal_metrology_pass_maps_extracted_fields(db_session):
     assert legal.fssai_license_number == "10012011000000"
     assert legal.missing_fields == []
     assert "All evaluated mandatory declarations passed" in legal.notes
+
+
+def test_multiline_label_maps_all_legal_fields_and_preserves_ocr(db_session):
+    product = _product("Inkjet Label", "food", "Oats, salt")
+    db_session.add(product)
+    db_session.flush()
+    ocr_text = (
+        "MRP\nRs.\n95.00 (Incl. of all taxes)\n"
+        "NET WT\n100g\n"
+        "PKD\n12.04.28\n"
+        "USE BY\n12.10.29\n"
+        "B.NO\nAB12-3\n"
+        "MFD. BY\nAcme Foods Pvt Ltd\nBengaluru\n560064\n"
+        "1800 123 4567\n"
+        "FSSAI 10012 02100 0071"
+    )
+
+    response = EngineAdapter().analyze_product(
+        db_session,
+        product,
+        scan_id="multiline-legal-label",
+        ocr_text=ocr_text,
+    )
+    legal = response.legal_metrology
+
+    assert legal.raw_ocr_text == ocr_text
+    assert legal.mrp == "MRP Rs. 95.00"
+    assert "100g" in (legal.net_quantity or "")
+    assert legal.manufacture_date == "12.04.28"
+    assert legal.expiry_date == "12.10.29"
+    assert legal.batch_number == "AB12-3"
+    assert legal.manufacturer_name == "Acme Foods Pvt Ltd"
+    assert "Bengaluru" in (legal.manufacturer_address or "")
+    assert legal.consumer_care_details == "1800 123 4567"
+    assert legal.fssai_license_number == "10012021000071"
+    assert "Batch number" in legal.verified_declarations
+    assert "FSSAI license" in legal.verified_declarations
+    assert legal.checks == legal.clause_checks
+    assert any(check.field == "batch_number" for check in legal.clause_checks)
 
 
 def test_barcode_only_legal_fields_use_product_metadata_and_note_label_gap(

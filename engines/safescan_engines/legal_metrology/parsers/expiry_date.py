@@ -29,7 +29,6 @@ def _parse_date_token(token: str) -> tuple[int, int] | None:
         token,
         re.I,
     )
-    year_match = re.search(r"(20\d{2}|19\d{2}|^(\d{2})$)", token)
     if month_name:
         month = MONTHS.get(month_name.group(1).upper()[:3])
         year_match = re.search(r"(20\d{2}|19\d{2}|\d{2})", token)
@@ -39,7 +38,7 @@ def _parse_date_token(token: str) -> tuple[int, int] | None:
                 year += 2000
             return year, month
 
-    parts = re.split(r"[\/\-]", token)
+    parts = re.split(r"[./\-]", token)
     if len(parts) == 2:
         month_value = int(parts[0]) if parts[0].isdigit() else 0
         year_value = int(parts[1]) if parts[1].isdigit() else 0
@@ -78,24 +77,40 @@ def parse_dates(text: str | None, reference_date: date | None = None) -> ExpiryD
         )
 
     normalized = re.sub(r"[ \t]+", " ", text)
+    numeric_date = (
+        r"\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}"
+        r"|\d{1,2}[./\-]\d{4}"
+    )
+    month_names = (
+        r"(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|"
+        r"JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:T(?:EMBER)?)?|"
+        r"OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)"
+    )
+    named_date = (
+        rf"\d{{1,2}}[\s\-]+{month_names}[\s\-]+\d{{2,4}}"
+        rf"|{month_names}[\s\-]+\d{{2,4}}"
+    )
+    connector = r"(?:[\s:.\-/]{0,10}(?:DATE|DT|ON|BY)[\s:.\-]*)?[\s:\-\n]{0,60}"
     mfg_match = re.search(
-        r"(?:MFD?\.?(?:\s+(?:ON|BY))?|MFG\.?(?:\s+(?:ON|BY))?|PKD\.?|PACKED(?:\s+ON)?|"
-        r"DATE\s+OF\s+(?:MANUFACTURE|PACK(?:ING)?))"
-        r"\s*[:\-]?\s*"
-        r"((?:\d{1,2}[\/\-]\d{4})|(?:\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})"
-        r"|(?:[A-Z]{3,9}[\s\-]+\d{2,4}))",
+        r"\b(?:MFD?\.?(?:\s+(?:ON|BY))?|MFG\.?(?:\s+(?:ON|BY))?|PKD\.?|"
+        r"PACKED(?:\s+ON)?|DATE\s+OF\s+(?:MANUFACTURE|MFG|PACK(?:ING)?|PKG)|"
+        r"PKG\.?\s*DATE)"
+        rf"{connector}"
+        rf"({numeric_date}|{named_date})",
         normalized,
         re.I,
     )
     mfg_raw = mfg_match.group(1).strip() if mfg_match else None
     mfg_year_month = _parse_date_token(mfg_raw) if mfg_raw else None
 
+    relative_expiry = (
+        r"\d+\s*(?:DAYS?|MONTHS?|YEARS?)"
+        r"(?:\s+FROM\s+(?:DATE\s+OF\s+)?(?:PKD|PKG|MFG|MFD|PACK(?:ING)?|MANUFACTURE))?"
+    )
     expiry_match = re.search(
-        r"(?:EXP(?:IRY)?|BEST\s*BEFORE|USE\s*BY)"
-        r"\s*[:\-]?\s*"
-        r"((?:\d{1,2}[\/\-]\d{4})|(?:\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})"
-        r"|(?:[A-Z]{3,9}[\s\-]+\d{2,4})"
-        r"|(?:\d+\s*(?:MONTHS?|YEARS?)[^,\n]*))",
+        r"\b(?:EXP(?:IRY)?\.?|BEST\s*BEFORE|USE\s*BY|BB\b)"
+        rf"{connector}"
+        rf"({numeric_date}|{named_date}|{relative_expiry})",
         normalized,
         re.I,
     )

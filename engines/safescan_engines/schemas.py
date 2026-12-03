@@ -93,6 +93,7 @@ class ClauseCheck(BaseModel):
     clause_id: str
     title: str
     status: ComplianceStatus
+    field: str | None = None
     extracted_value: str | None = None
     note: str = ""
 
@@ -101,6 +102,7 @@ class ComplianceResult(BaseModel):
     overall_status: ComplianceStatus
     checks: list[ClauseCheck] = Field(default_factory=list)
     dual_mrp_detected: bool = False
+    declarations: dict[str, str] = Field(default_factory=dict)
 
 
 class AuditReportPayload(BaseModel):

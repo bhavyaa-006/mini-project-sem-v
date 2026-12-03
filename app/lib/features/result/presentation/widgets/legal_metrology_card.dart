@@ -5,6 +5,7 @@ import '../../../../core/theme/app_radius.dart';
 import '../../../../core/theme/app_spacing.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../shared/widgets/app_card.dart';
+import '../../../../shared/widgets/primary_button.dart';
 import '../../../../shared/widgets/status_badge.dart';
 import '../../data/models/safety_models.dart';
 
@@ -12,11 +13,19 @@ class LegalMetrologyCard extends StatelessWidget {
   const LegalMetrologyCard({
     required this.legal,
     this.barcodeOnly = false,
+    this.onUpload,
+    this.isUploading = false,
+    this.onConfirmField,
+    this.isConfirmingField = false,
     super.key,
   });
 
   final LegalMetrologyInfo legal;
   final bool barcodeOnly;
+  final VoidCallback? onUpload;
+  final bool isUploading;
+  final Future<bool> Function(String field, String value)? onConfirmField;
+  final bool isConfirmingField;
 
   static AppStatus _badge(LegalFieldStatus status) {
     switch (status) {
@@ -31,19 +40,60 @@ class LegalMetrologyCard extends StatelessWidget {
     }
   }
 
+  Future<void> _confirmValue(
+    BuildContext context,
+    String field,
+    String label,
+    String? currentValue,
+  ) async {
+    var enteredValue = currentValue ?? '';
+    final confirmedValue = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Confirm $label'),
+        content: TextFormField(
+          autofocus: true,
+          initialValue: enteredValue,
+          onChanged: (value) => enteredValue = value,
+          decoration: InputDecoration(
+            labelText: 'Printed value',
+            hintText: 'Enter the value visible on the package',
+          ),
+          textCapitalization: TextCapitalization.sentences,
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, enteredValue.trim()),
+            child: const Text('Confirm'),
+          ),
+        ],
+      ),
+    );
+    if (confirmedValue == null || confirmedValue.trim().isEmpty) return;
+    await onConfirmField?.call(field, confirmedValue.trim());
+  }
+
   @override
   Widget build(BuildContext context) {
-    final values = <String, String?>{
-      'MRP': legal.mrp,
-      'Net quantity': legal.netQuantity,
-      'Manufacturer': legal.manufacturer,
-      'Expiry date': legal.expiryDate,
-      'Manufacture date': legal.manufactureDate,
-      'Batch number': legal.batchNumber,
-      'Manufacturer address': legal.manufacturerAddress,
-      'Consumer care': legal.consumerCareDetails,
-      'Country of origin': legal.countryOfOrigin,
-      'FSSAI license': legal.fssaiLicenseNumber,
+    final values = <String, (String, String?)>{
+      'MRP': ('mrp', legal.mrp),
+      'Net quantity': ('net_quantity', legal.netQuantity),
+      'Manufacturer': ('manufacturer_name', legal.manufacturer),
+      'Expiry date': ('expiry_date', legal.expiryDate),
+      'Manufacture date': ('manufacture_date', legal.manufactureDate),
+      'Batch number': ('batch_number', legal.batchNumber),
+      'Manufacturer address': (
+        'manufacturer_address',
+        legal.manufacturerAddress,
+      ),
+      'Consumer care': ('consumer_care_details', legal.consumerCareDetails),
+      'Country of origin': ('country_of_origin', legal.countryOfOrigin),
+      'FSSAI license': ('fssai_license_number', legal.fssaiLicenseNumber),
     };
 
     final statuses = values.entries
@@ -72,12 +122,36 @@ class LegalMetrologyCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: AppSpacing.md),
+          PrimaryButton(
+            label: 'Upload Data Side Image to Verify',
+            icon: Icons.camera_alt_outlined,
+            onPressed: onUpload,
+            isLoading: isUploading,
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          Text(
+            'Scan the back/data panel to verify printed MRP, Expiry, Batch & FSSAI details',
+            style: AppTypography.bodySmall,
+          ),
+          const SizedBox(height: AppSpacing.md),
           for (final entry in values.entries) ...<Widget>[
             _LegalField(
               label: entry.key,
-              value: entry.value,
+              value: entry.value.$2,
               status: _fieldStatus(entry.key),
+              source: _fieldSource(entry.value.$1),
               barcodeOnly: barcodeOnly,
+              onTap:
+                  _isUnverifiedRow(entry.key, entry.value.$2) &&
+                      onConfirmField != null &&
+                      !isConfirmingField
+                  ? () => _confirmValue(
+                      context,
+                      entry.value.$1,
+                      entry.key,
+                      entry.value.$2,
+                    )
+                  : null,
             ),
             const SizedBox(height: AppSpacing.sm),
           ],
@@ -147,6 +221,39 @@ class LegalMetrologyCard extends StatelessWidget {
             const SizedBox(height: AppSpacing.sm),
             Text(legal.notes!, style: AppTypography.bodySmall),
           ],
+          if (legal.rawOcrText?.trim().isNotEmpty == true) ...<Widget>[
+            const SizedBox(height: AppSpacing.sm),
+            Material(
+              color: Colors.transparent,
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                title: Text(
+                  'View extracted OCR text',
+                  style: AppTypography.label.copyWith(
+                    color: AppColors.secondaryText,
+                  ),
+                ),
+                children: <Widget>[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(AppSpacing.sm),
+                      decoration: BoxDecoration(
+                        color: AppColors.surfaceVariant,
+                        borderRadius: BorderRadius.circular(AppRadius.md),
+                      ),
+                      child: Text(
+                        legal.rawOcrText!,
+                        style: AppTypography.bodySmall,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -158,6 +265,31 @@ class LegalMetrologyCard extends StatelessWidget {
       return LegalFieldStatus.unableToVerify;
     }
     return status;
+  }
+
+  bool _isUnverifiedRow(String label, String? value) {
+    final status = _fieldStatus(label);
+    if (status == LegalFieldStatus.unableToVerify) return true;
+    return status == LegalFieldStatus.missing &&
+        (value == null || value.trim().isEmpty);
+  }
+
+  String? _fieldSource(String fieldKey) {
+    final matching = legal.checks.where((check) => check.field == fieldKey);
+    for (final check in matching) {
+      if (check.source == 'user_confirmed') return 'user_confirmed';
+    }
+    for (final check in matching) {
+      if (check.source == 'ocr' || check.source == 'ocr_ai') {
+        return check.source;
+      }
+    }
+    for (final check in matching) {
+      if (check.source != null && check.source!.isNotEmpty) {
+        return check.source;
+      }
+    }
+    return null;
   }
 
   AppStatus _checkBadge(String status) =>
@@ -175,59 +307,152 @@ class _LegalField extends StatelessWidget {
     required this.value,
     required this.status,
     required this.barcodeOnly,
+    this.source,
+    this.onTap,
   });
 
   final String label;
   final String? value;
   final LegalFieldStatus status;
   final bool barcodeOnly;
+  final String? source;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final sourceBadge = _buildSourceBadge();
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(AppSpacing.sm),
+        decoration: BoxDecoration(
+          color: AppColors.surfaceVariant,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final fieldName = Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(label, style: AppTypography.label),
+                const SizedBox(height: AppSpacing.xs),
+                Text(
+                  value == null || value!.trim().isEmpty
+                      ? barcodeOnly
+                            ? 'Not in barcode database — scan back label'
+                            : 'Information missing'
+                      : value!,
+                  style: AppTypography.bodySmall,
+                ),
+                if (onTap != null) ...<Widget>[
+                  const SizedBox(height: AppSpacing.xs),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.edit_outlined,
+                        size: 14,
+                        color: AppColors.primary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Enter manually',
+                        style: AppTypography.bodySmall.copyWith(
+                          color: AppColors.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            );
+            final badges = Wrap(
+              spacing: AppSpacing.xs,
+              runSpacing: AppSpacing.xs,
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                StatusBadge(status: LegalMetrologyCard._badge(status)),
+                if (sourceBadge != null) sourceBadge,
+              ],
+            );
+
+            if (constraints.maxWidth < 420) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  fieldName,
+                  const SizedBox(height: AppSpacing.sm),
+                  badges,
+                ],
+              );
+            }
+            return Row(
+              children: <Widget>[
+                Expanded(child: fieldName),
+                const SizedBox(width: AppSpacing.sm),
+                badges,
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget? _buildSourceBadge() {
+    if (source == 'user_confirmed') {
+      return _SourceTag(
+        label: 'Manually entered',
+        icon: Icons.edit_note,
+        color: AppColors.warning,
+      );
+    }
+    if ((source == 'ocr' || source == 'ocr_ai') &&
+        status == LegalFieldStatus.compliant) {
+      return _SourceTag(
+        label: 'OCR verified',
+        icon: Icons.document_scanner_outlined,
+        color: AppColors.primary,
+      );
+    }
+    return null;
+  }
+}
+
+class _SourceTag extends StatelessWidget {
+  const _SourceTag({
+    required this.label,
+    required this.icon,
+    required this.color,
+  });
+
+  final String label;
+  final IconData icon;
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(AppSpacing.sm),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceVariant,
-        borderRadius: BorderRadius.circular(AppRadius.md),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.sm,
+        vertical: AppSpacing.xs,
       ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final fieldName = Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(label, style: AppTypography.label),
-              const SizedBox(height: AppSpacing.xs),
-              Text(
-                value == null || value!.trim().isEmpty
-                    ? barcodeOnly
-                          ? 'Not in barcode database — scan back label'
-                          : 'Information missing'
-                    : value!,
-                style: AppTypography.bodySmall,
-              ),
-            ],
-          );
-          final badge = StatusBadge(status: LegalMetrologyCard._badge(status));
-
-          if (constraints.maxWidth < 420) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                fieldName,
-                const SizedBox(height: AppSpacing.sm),
-                badge,
-              ],
-            );
-          }
-          return Row(
-            children: <Widget>[
-              Expanded(child: fieldName),
-              const SizedBox(width: AppSpacing.sm),
-              badge,
-            ],
-          );
-        },
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 4),
+          Text(label, style: AppTypography.label.copyWith(color: color)),
+        ],
       ),
     );
   }

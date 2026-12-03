@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import List
+from typing import List, Optional
 
 
 class Settings(BaseSettings):
@@ -17,6 +17,11 @@ class Settings(BaseSettings):
 
     # Optional Gemini API
     GEMINI_API_KEY: str = ""
+
+    # Optional OpenRouter API (for Legal Metrology OCR text structuring)
+    OPENROUTER_API_KEY: Optional[str] = None
+    OPENROUTER_MODEL: str = "openrouter/free"
+    OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
     @property
     def cors_origins_list(self) -> List[str]:

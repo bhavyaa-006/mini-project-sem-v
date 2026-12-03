@@ -5,7 +5,11 @@ from app.api.deps import get_db, get_current_user
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
 from app.services.product_service import get_or_fetch_product
-from app.services.analysis_service import get_latest_product_analysis, persist_analysis
+from app.services.analysis_service import (
+    get_latest_product_analysis,
+    persist_analysis,
+    refresh_latest_product_analysis,
+)
 from app.models.product import Product
 from app.models.user import User
 
@@ -44,5 +48,9 @@ async def analyze(
 
     existing = get_latest_product_analysis(db, current_user, product)
     if existing is not None:
+        if getattr(product, "_off_data_refreshed", False):
+            refreshed = refresh_latest_product_analysis(db, current_user, product)
+            if refreshed is not None:
+                return refreshed
         return existing
     return persist_analysis(db, current_user, product, ocr_text=payload.ocr_text)

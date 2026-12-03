@@ -43,6 +43,9 @@ class LegalMetrology(BaseModel):
     verified_fields: List[str] = Field(default_factory=list)
     field_statuses: Dict[str, str] = Field(default_factory=dict)
     checks: List[LegalMetrologyCheck] = Field(default_factory=list)
+    clause_checks: List[LegalMetrologyCheck] = Field(default_factory=list)
+    verified_declarations: List[str] = Field(default_factory=list)
+    raw_ocr_text: Optional[str] = None
 
 
 class AlternativeProduct(BaseModel):
@@ -82,3 +85,7 @@ class ProductAnalysisResponse(BaseModel):
     scanned_at: Optional[str] = None
     pack_verified: Optional[bool] = None
     nutrition_facts: Dict[str, float] = Field(default_factory=dict)
+    quantity: Optional[str] = None
+    categories_tags: List[str] = Field(default_factory=list)
+    labels_tags: List[str] = Field(default_factory=list)
+    nova_group: Optional[int] = None

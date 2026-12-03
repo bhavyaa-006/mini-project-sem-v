@@ -101,6 +101,16 @@ class FakeAnalysisRepository implements AnalysisRepository {
     if (delay > Duration.zero) await Future<void>.delayed(delay);
     return results[id];
   }
+
+  @override
+  Future<ScanResult> confirmLegalMetrologyField({
+    required String scanId,
+    required String field,
+    required String value,
+  }) async {
+    if (delay > Duration.zero) await Future<void>.delayed(delay);
+    return results[scanId] ?? scanResultFixture(id: scanId);
+  }
 }
 
 class FakeProductLookupRepository implements ProductLookupRepository {
@@ -120,6 +130,16 @@ class FakeProductLookupRepository implements ProductLookupRepository {
   Future<ScanResult> analyseLabel(String labelImagePath) async {
     if (delay > Duration.zero) await Future<void>.delayed(delay);
     return result ?? scanResultFixture(id: 'scan-label-1');
+  }
+
+  @override
+  Future<ScanResult> verifyDataSide({
+    required String labelImagePath,
+    required String scanId,
+    required String barcode,
+  }) async {
+    if (delay > Duration.zero) await Future<void>.delayed(delay);
+    return result ?? scanResultFixture(id: scanId);
   }
 }
 

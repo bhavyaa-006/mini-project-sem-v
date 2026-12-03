@@ -28,7 +28,7 @@ def parse_net_quantity(text: str | None) -> NetQuantityParseResult:
 
     normalized = re.sub(r"O(?=\d)", "0", text, flags=re.I)
     labeled = re.search(
-        r"(?:net\s*(?:wt\.?|weight|vol\.?|qty\.?|quantity))\s*[:\-]?\s*"
+        r"\b(?:net\s*(?:wt\.?|weight|vol\.?|qty\.?|quantity)|quantity)\s*[:\-\n]{0,25}\s*"
         r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)",
         normalized,
         re.I,

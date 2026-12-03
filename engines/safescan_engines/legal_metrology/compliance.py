@@ -1,4 +1,5 @@
 from datetime import date
+import re
 
 from safescan_engines.schemas import (
     ClauseCheck,
@@ -21,15 +22,35 @@ def _check(
     status: ComplianceStatus,
     extracted_value: str | None = None,
     note: str = "",
+    field: str | None = None,
 ) -> ClauseCheck:
     rule = LM_RULES[clause_id]
     return ClauseCheck(
         clause_id=clause_id,
         title=rule.title,
         status=status,
+        field=field,
         extracted_value=extracted_value,
         note=note,
     )
+
+
+def parse_batch_number(text: str) -> str | None:
+    match = re.search(
+        r"\b(?:BATCH|B\.?\s*NO\.?|LOT|L\.?\s*NO\.?)"
+        r"(?:[\s:.\-/]*\b(?:NO\.?|NUMBER|CODE|DATE)\b)?"
+        r"[\s:.\-\n]{0,60}"
+        r"(?!(?:NO|NUMBER|CODE|DATE|PKD|MFD|MFG|EXP|MRP|NET|FSSAI)\b)"
+        r"([A-Z0-9][A-Z0-9/\-]{1,18})\b",
+        text,
+        re.I,
+    )
+    return match.group(1) if match else None
+
+
+def parse_fssai_license(text: str) -> str | None:
+    match = re.search(r"(?<!\d)([12](?:[ \t]*\d){13})(?![ \t]*\d)", text)
+    return re.sub(r"\s+", "", match.group(1)) if match else None
 
 
 def evaluate_legal_metrology(
@@ -44,11 +65,26 @@ def evaluate_legal_metrology(
             "6(1)(da)", "6(1)(e)", "6(2)", "6(3)",
         ]
         checks = [
-            _check(clause_id, ComplianceStatus.UNKNOWN)
+            _check(
+                clause_id,
+                ComplianceStatus.UNKNOWN,
+                field={
+                    "6(1)(a)": "manufacturer_name",
+                    "6(1)(b)": "product_name",
+                    "6(1)(c)": "net_quantity",
+                    "6(1)(d)": "manufacture_date",
+                    "6(1)(da)": "expiry_date",
+                    "6(1)(e)": "mrp",
+                    "6(2)": "consumer_care_details",
+                    "6(3)": "mrp",
+                }[clause_id],
+            )
             for clause_id in mandatory_ids
         ]
         if domain == ProductDomain.COSMETIC:
-            checks.append(_check("6(8)", ComplianceStatus.UNKNOWN))
+            checks.append(
+                _check("6(8)", ComplianceStatus.UNKNOWN, field="veg_mark")
+            )
         return ComplianceResult(
             overall_status=ComplianceStatus.UNKNOWN,
             checks=checks,
@@ -69,10 +105,11 @@ def evaluate_legal_metrology(
         status = ComplianceStatus.UNKNOWN
     checks.append(_check(
         "6(1)(a)", status,
-        manufacturer.entity_snippet,
+        manufacturer.manufacturer_name,
         "Valid 6-digit Indian PIN code found." if manufacturer.has_valid_pin
         else "Manufacturer/packer/importer block present without a valid 6-digit PIN."
         if manufacturer.has_entity_declaration else "",
+        field="manufacturer_name",
     ))
 
     imported = bool(
@@ -88,6 +125,7 @@ def evaluate_legal_metrology(
         manufacturer.country_of_origin,
         "Country of origin declaration." if manufacturer.country_of_origin
         else ("Imported product; origin declaration is missing." if imported else "Not applicable."),
+        field="country_of_origin",
     ))
 
     generic_value = product_name.strip() if product_name and product_name.strip() else None
@@ -95,7 +133,9 @@ def evaluate_legal_metrology(
         generic_status = ComplianceStatus.PASS
     else:
         generic_status = ComplianceStatus.UNKNOWN
-    checks.append(_check("6(1)(b)", generic_status, generic_value))
+    checks.append(
+        _check("6(1)(b)", generic_status, generic_value, field="product_name")
+    )
 
     if net_qty.found:
         qty_status = ComplianceStatus.PASS if net_qty.is_standard_si else ComplianceStatus.FAIL
@@ -103,12 +143,15 @@ def evaluate_legal_metrology(
     else:
         qty_status = ComplianceStatus.UNKNOWN
         qty_value = None
-    checks.append(_check("6(1)(c)", qty_status, qty_value))
+    checks.append(
+        _check("6(1)(c)", qty_status, qty_value, field="net_quantity")
+    )
 
     mfg_status = ComplianceStatus.PASS if dates.mfg_date_raw else ComplianceStatus.UNKNOWN
     checks.append(_check(
         "6(1)(d)", mfg_status,
         dates.mfg_date_raw,
+        field="manufacture_date",
     ))
 
     if dates.is_expired is True:
@@ -124,6 +167,7 @@ def evaluate_legal_metrology(
     checks.append(_check(
         "6(1)(da)", expiry_status, expiry_value,
         "Expiry date is before the reference month." if dates.is_expired else "",
+        field="expiry_date",
     ))
 
     if mrp.found:
@@ -132,16 +176,19 @@ def evaluate_legal_metrology(
     else:
         mrp_status = ComplianceStatus.UNKNOWN
         mrp_value = None
-    checks.append(_check("6(1)(e)", mrp_status, mrp_value))
+    checks.append(_check("6(1)(e)", mrp_status, mrp_value, field="mrp"))
 
     care_value = manufacturer.consumer_care_phone or manufacturer.consumer_care_email
     care_status = ComplianceStatus.PASS if care_value else ComplianceStatus.UNKNOWN
-    checks.append(_check("6(2)", care_status, care_value))
+    checks.append(
+        _check("6(2)", care_status, care_value, field="consumer_care_details")
+    )
 
     checks.append(_check(
         "6(3)", dual.status,
         ", ".join(str(price) for price in dual.prices_found),
         dual.note,
+        field="mrp",
     ))
 
     if domain == ProductDomain.COSMETIC:
@@ -152,7 +199,7 @@ def evaluate_legal_metrology(
         else:
             veg_status = ComplianceStatus.UNKNOWN
             veg_value = None
-        checks.append(_check("6(8)", veg_status, veg_value))
+        checks.append(_check("6(8)", veg_status, veg_value, field="veg_mark"))
 
     if any(check.status == ComplianceStatus.FAIL for check in checks):
         overall = ComplianceStatus.FAIL
@@ -172,6 +219,35 @@ def evaluate_legal_metrology(
         overall_status=overall,
         checks=checks,
         dual_mrp_detected=dual.dual_mrp_detected,
+        declarations={
+            key: value
+            for key, value in {
+                "mrp": ", ".join(mrp.raw_matches) or None,
+                "net_quantity": net_qty.raw_match,
+                "manufacture_date": dates.mfg_date_raw,
+                "expiry_date": dates.expiry_raw
+                or (
+                    f"{dates.relative_shelf_life_months} months"
+                    if dates.relative_shelf_life_months is not None
+                    else None
+                ),
+                "batch_number": parse_batch_number(raw_text),
+                "manufacturer_name": manufacturer.manufacturer_name,
+                "manufacturer_address": manufacturer.manufacturer_address,
+                "consumer_care_details": " / ".join(
+                    value
+                    for value in (
+                        manufacturer.consumer_care_phone,
+                        manufacturer.consumer_care_email,
+                    )
+                    if value
+                )
+                or None,
+                "country_of_origin": manufacturer.country_of_origin,
+                "fssai_license_number": parse_fssai_license(raw_text),
+            }.items()
+            if value
+        },
     )
 
 

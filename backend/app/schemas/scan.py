@@ -1,5 +1,5 @@
-from typing import Optional, List
-from pydantic import BaseModel
+from typing import Literal, Optional, List
+from pydantic import BaseModel, Field
 
 
 class ScanResponse(BaseModel):
@@ -14,3 +14,19 @@ class AnalyzeRequest(BaseModel):
     product_name: Optional[str] = None
     category: Optional[str] = "food"
     ocr_text: Optional[str] = None
+
+
+class LegalMetrologyFieldConfirmation(BaseModel):
+    field: Literal[
+        "mrp",
+        "net_quantity",
+        "manufacture_date",
+        "expiry_date",
+        "batch_number",
+        "manufacturer_name",
+        "manufacturer_address",
+        "consumer_care_details",
+        "country_of_origin",
+        "fssai_license_number",
+    ]
+    value: str = Field(min_length=1, max_length=500)
