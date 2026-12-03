@@ -27,13 +27,14 @@ def split_ingredients(raw_text: str | None) -> list[str]:
 
     tokens: list[str] = []
     start = 0
-    depth = 0
+    expected_closers: list[str] = []
+    closing_for = {"(": ")", "[": "]", "{": "}"}
     for index, char in enumerate(raw_text):
-        if char == "(":
-            depth += 1
-        elif char == ")" and depth:
-            depth -= 1
-        elif char in ",;" and depth == 0:
+        if char in closing_for:
+            expected_closers.append(closing_for[char])
+        elif expected_closers and char == expected_closers[-1]:
+            expected_closers.pop()
+        elif char in ",;" and not expected_closers:
             token = raw_text[start:index].strip()
             if token:
                 tokens.append(token)
@@ -69,6 +70,7 @@ def match_ingredients(
     threshold: int = settings.fuzzy_match_threshold,
     min_fuzzy_len: int = settings.min_fuzzy_token_length,
     domain: ProductDomain | None = None,
+    allow_fuzzy: bool = True,
 ) -> list[IngredientHit]:
     exact_lookup: dict[str, HazardEntry] = {}
     for entry in catalog:
@@ -108,7 +110,7 @@ def match_ingredients(
                 matched_raw = candidate
                 break
 
-        if matched_entry is None:
+        if matched_entry is None and allow_fuzzy:
             best_match: tuple[str, float] | None = None
             for candidate in candidates:
                 candidate_norm = normalize_token(candidate)

@@ -56,6 +56,7 @@ def persist_analysis(
             scan_id=str(scan.id),
             ocr_text=ocr_text,
             user_allergies=user.allergies,
+            user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
         )
         product.health_score = response.score

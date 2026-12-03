@@ -45,6 +45,7 @@ def calculate_cosmetic_score(
     ingredients_list: list[str],
     catalog: Sequence[HazardEntry],
     threshold: int = settings.fuzzy_match_threshold,
+    exact_only_catalog: Sequence[HazardEntry] = (),
 ) -> HealthResult:
     tokens = ingredients_list if ingredients_list else split_ingredients(ingredients_raw)
     if not tokens:
@@ -59,6 +60,24 @@ def calculate_cosmetic_score(
         threshold=threshold,
         domain=ProductDomain.COSMETIC,
     )
+    if exact_only_catalog:
+        exact_hits = match_ingredients(
+            tokens,
+            exact_only_catalog,
+            domain=ProductDomain.COSMETIC,
+            allow_fuzzy=False,
+        )
+        combined_hits = {}
+        for hit in sorted(
+            [*hits, *exact_hits],
+            key=lambda item: (
+                -item.match_score,
+                item.match_type != "exact",
+                item.position,
+            ),
+        ):
+            combined_hits.setdefault(hit.matched_canonical.casefold(), hit)
+        hits = sorted(combined_hits.values(), key=lambda item: item.position)
     updated_hits = []
     total_deduction = 0.0
     for hit in hits:

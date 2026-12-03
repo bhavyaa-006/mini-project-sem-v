@@ -123,6 +123,9 @@ def test_ingredient_split_and_normalization():
     assert split_ingredients(
         "Aqua (Water), Parfum (Fragrance, Linalool), BHT"
     ) == ["Aqua (Water)", "Parfum (Fragrance, Linalool)", "BHT"]
+    assert split_ingredients(
+        "Aqua, Acidity Regulators [501(1), 500(i)], Blend {salt, sugar}"
+    ) == ["Aqua", "Acidity Regulators [501(1), 500(i)]", "Blend {salt, sugar}"]
     assert normalize_token("Sodium Lauryl Sulphate (2%)") == "sodium lauryl sulfate"
     assert normalize_token("INS 211") == "ins211"
     assert normalize_token("INS-211") == "ins211"
