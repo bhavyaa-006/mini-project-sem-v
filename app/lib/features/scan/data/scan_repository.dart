@@ -54,7 +54,11 @@ class RealProductLookupRepository implements ProductLookupRepository {
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,
-      options: Options(contentType: 'multipart/form-data'),
+      options: Options(
+        contentType: 'multipart/form-data',
+        sendTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: 60),
+      ),
     );
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
   });
@@ -66,13 +70,20 @@ class RealProductLookupRepository implements ProductLookupRepository {
     required String barcode,
   }) => apiCall(() async {
     final form = await _imageForm(labelImagePath);
-    form.fields
-      ..add(MapEntry<String, String>('scan_id', scanId))
-      ..add(MapEntry<String, String>('barcode', barcode));
+    if (scanId.isNotEmpty) {
+      form.fields.add(MapEntry<String, String>('scan_id', scanId));
+    }
+    if (barcode.isNotEmpty) {
+      form.fields.add(MapEntry<String, String>('barcode', barcode));
+    }
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,
-      options: Options(contentType: 'multipart/form-data'),
+      options: Options(
+        contentType: 'multipart/form-data',
+        sendTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: 60),
+      ),
     );
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
   });

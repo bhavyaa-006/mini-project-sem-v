@@ -254,14 +254,42 @@ def _merge_legal_metrology(
     )
     current_has_failure = any(
         check.status.casefold() in {"fail", "non_compliant", "noncompliant"}
-        for check in current_checks
+        for check in checks
+    )
+    mandatory_clause_ids = {
+        "6(1)(a)", "6(1)(b)", "6(1)(c)", "6(1)(d)",
+        "6(1)(da)", "6(1)(e)", "6(2)", "6(3)",
+    }
+    mandatory_checks = [
+        check for check in checks if check.clause_id in mandatory_clause_ids
+    ]
+    compliance_score = (
+        round(
+            sum(
+                check.status.casefold() in {"pass", "compliant", "verified"}
+                for check in mandatory_checks
+            )
+            / len(mandatory_checks)
+            * 100,
+            1,
+        )
+        if mandatory_checks
+        else current.compliance_score
+    )
+    all_mandatory_pass = bool(mandatory_checks) and all(
+        check.status.casefold() in {"pass", "compliant", "verified"}
+        for check in mandatory_checks
     )
     notes = list(dict.fromkeys(filter(None, (previous.notes, current.notes))))
     return current.model_copy(
         update={
             **merged_values,
-            "compliant": current.compliant
-            or (previous.compliant and not current_has_failure),
+            "compliant": (
+                (not current_has_failure and all_mandatory_pass)
+                or current.compliant
+                or (previous.compliant and not current_has_failure)
+            ),
+            "compliance_score": compliance_score,
             "missing_fields": missing_fields,
             "field_statuses": statuses,
             "verified_fields": list(

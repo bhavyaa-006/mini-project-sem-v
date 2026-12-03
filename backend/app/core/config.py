@@ -20,7 +20,7 @@ class Settings(BaseSettings):
 
     # Optional OpenRouter API (for Legal Metrology OCR text structuring)
     OPENROUTER_API_KEY: Optional[str] = None
-    OPENROUTER_MODEL: str = "openrouter/free"
+    OPENROUTER_MODEL: str = "google/gemma-4-26b-a4b-it:free"
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
     @property

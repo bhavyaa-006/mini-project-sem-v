@@ -44,7 +44,7 @@ def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatc
 
     class FakeClient:
         def __init__(self, *args, **kwargs):
-            pass
+            captured["timeout"] = kwargs.get("timeout")
 
         def __enter__(self):
             return self
@@ -78,6 +78,7 @@ def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatc
     )
 
     assert isinstance(result, ParsedLegalMetrologyFields)
+    assert captured["timeout"] == 12.0
     assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer or-test-key"
     assert captured["headers"]["HTTP-Referer"] == "https://safescan.app"
@@ -109,7 +110,7 @@ def test_parse_ocr_text_with_openrouter_handles_http_errors_cleanly(monkeypatch)
             return False
 
         def post(self, url, headers=None, json=None):
-            raise httpx.ConnectError("network down")
+            raise httpx.ReadTimeout("timed out after 12s")
 
     monkeypatch.setattr(httpx, "Client", FailingClient)
     assert (
@@ -245,3 +246,62 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
     persisted = client.get(f"/api/v1/results/{scan_id}", headers=headers)
     assert persisted.status_code == 200
     assert persisted.json()["legal_metrology"] == ai_legal
+
+
+def test_scan_upload_returns_422_when_ocr_text_is_empty(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_text_from_image",
+        lambda image_bytes: None,
+    )
+    headers = _register_and_login(client)
+
+    resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("blank.png", b"blank-bytes", "image/png")},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "Could not read text from image — try closer lighting"
+
+
+def test_scan_upload_falls_back_to_barcode_when_scan_id_omitted(
+    client, monkeypatch, tmp_path
+):
+    async def fake_fetch_product(barcode, category):
+        return {
+            "product_name": "Fallback Cookie",
+            "brands": "Cookie Co",
+            "ingredients_text": "wheat flour, sugar",
+            "nutriments": {"energy-kcal_100g": 420},
+        }
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_product)
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    headers = _register_and_login(client)
+
+    analyzed = client.post(
+        "/api/v1/analyze/",
+        json={"barcode": "8901111222233", "category": "food"},
+        headers=headers,
+    )
+    assert analyzed.status_code == 200
+    scan_id = analyzed.json()["scan_id"]
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_text_from_image",
+        lambda image_bytes: "MRP Rs. 60.00 (Incl. of all taxes)\nNet Wt 120 g\nB.NO C42",
+    )
+    uploaded = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"barcode": "8901111222233"},
+        files={"file": ("back.png", b"label-bytes", "image/png")},
+    )
+    assert uploaded.status_code == 200
+    body = uploaded.json()
+    assert body["scan_id"] == scan_id
+    assert body["legal_metrology"]["mrp"] == "MRP Rs. 60.00"
+    assert body["legal_metrology"]["batch_number"] == "C42"

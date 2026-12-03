@@ -11,25 +11,56 @@ except ImportError as exc:
     ) from exc
 
 
+def load_pil_image(
+    image_source: Path | str | bytes | np.ndarray,
+    *,
+    max_side: int = 1280,
+    resize_threshold: int = 1280,
+):
+    from PIL import Image, ImageOps
+
+    if isinstance(image_source, Image.Image):
+        oriented = ImageOps.exif_transpose(image_source).convert("RGB")
+    elif isinstance(image_source, np.ndarray):
+        if image_source.size == 0:
+            raise FileNotFoundError("The image array is empty.")
+        if image_source.ndim == 2:
+            oriented = Image.fromarray(image_source, mode="L").convert("RGB")
+        elif image_source.shape[2] == 4:
+            rgb = cv2.cvtColor(image_source, cv2.COLOR_BGRA2RGB)
+            oriented = Image.fromarray(rgb)
+        else:
+            rgb = cv2.cvtColor(image_source, cv2.COLOR_BGR2RGB)
+            oriented = Image.fromarray(rgb)
+    else:
+        try:
+            source = BytesIO(image_source) if isinstance(image_source, bytes) else image_source
+            with Image.open(source) as image:
+                oriented = ImageOps.exif_transpose(image).convert("RGB")
+        except (OSError, ValueError) as exc:
+            raise FileNotFoundError(f"Could not load image: {image_source}") from exc
+
+    width, height = oriented.size
+    longest = max(width, height)
+    if longest > resize_threshold:
+        scale = max_side / float(longest)
+        target_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        oriented = oriented.resize(target_size, Image.Resampling.LANCZOS)
+    return oriented
+
+
 def load_image(image_source: Path | str | bytes | np.ndarray) -> np.ndarray:
     if isinstance(image_source, np.ndarray):
         if image_source.size == 0:
             raise FileNotFoundError("The image array is empty.")
         return image_source
-    try:
-        from PIL import Image, ImageOps
-
-        source = BytesIO(image_source) if isinstance(image_source, bytes) else image_source
-        with Image.open(source) as image:
-            oriented = ImageOps.exif_transpose(image).convert("RGB")
-            return cv2.cvtColor(np.asarray(oriented), cv2.COLOR_RGB2BGR)
-    except (OSError, ValueError) as exc:
-        raise FileNotFoundError(f"Could not load image: {image_source}") from exc
+    oriented = load_pil_image(image_source)
+    return cv2.cvtColor(np.asarray(oriented), cv2.COLOR_RGB2BGR)
 
 
 def normalize_image_size(
     image: np.ndarray,
-    max_side: int = 2200,
+    max_side: int = 1280,
 ) -> np.ndarray:
     height, width = image.shape[:2]
     longest_side = max(height, width)
@@ -56,7 +87,7 @@ def to_grayscale(img: np.ndarray) -> np.ndarray:
 def upscale_if_small(
     gray: np.ndarray,
     min_height: int = 800,
-    max_side: int = 2200,
+    max_side: int = 1280,
 ) -> np.ndarray:
     height = gray.shape[0]
     if height >= min_height:

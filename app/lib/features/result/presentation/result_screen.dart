@@ -21,6 +21,7 @@ import 'widgets/legal_metrology_card.dart';
 import 'widgets/verified_uncertain_section.dart';
 import 'widgets/why_score_section.dart';
 import '../data/models/product.dart';
+import '../data/models/safety_models.dart';
 import '../data/models/scan_result.dart';
 import '../../home/providers/home_provider.dart';
 import '../../history/providers/history_provider.dart';
@@ -31,9 +32,10 @@ import '../providers/result_provider.dart';
 import '../../scan/providers/scan_provider.dart';
 
 class ResultScreen extends ConsumerStatefulWidget {
-  const ResultScreen({required this.id, super.key});
+  const ResultScreen({required this.id, this.initialResult, super.key});
 
   final String id;
+  final ScanResult? initialResult;
 
   @override
   ConsumerState<ResultScreen> createState() => _ResultScreenState();
@@ -46,19 +48,21 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
   late final Animation<Offset> _slide;
   bool _isUploadingDataSide = false;
   bool _isConfirmingLegalField = false;
-  ScanResult? _updatedResult;
+  ScanResult? _analysisResult;
 
   @override
   void didUpdateWidget(covariant ResultScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.id != widget.id) {
-      _updatedResult = null;
+    if (oldWidget.id != widget.id ||
+        oldWidget.initialResult != widget.initialResult) {
+      _analysisResult = widget.initialResult;
     }
   }
 
   @override
   void initState() {
     super.initState();
+    _analysisResult = widget.initialResult;
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 550),
@@ -74,6 +78,47 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  bool _hasLegalMetrologyChanges(
+    LegalMetrologyInfo before,
+    LegalMetrologyInfo after,
+  ) {
+    final beforeValues = <String?>[
+      before.mrp,
+      before.netQuantity,
+      before.manufactureDate,
+      before.expiryDate,
+      before.batchNumber,
+      before.manufacturer,
+      before.manufacturerAddress,
+      before.consumerCareDetails,
+      before.countryOfOrigin,
+      before.fssaiLicenseNumber,
+    ];
+    final afterValues = <String?>[
+      after.mrp,
+      after.netQuantity,
+      after.manufactureDate,
+      after.expiryDate,
+      after.batchNumber,
+      after.manufacturer,
+      after.manufacturerAddress,
+      after.consumerCareDetails,
+      after.countryOfOrigin,
+      after.fssaiLicenseNumber,
+    ];
+    for (var i = 0; i < beforeValues.length; i++) {
+      if ((beforeValues[i] ?? '').trim() != (afterValues[i] ?? '').trim()) {
+        return true;
+      }
+    }
+    if (before.isCompliant != after.isCompliant) return true;
+    if (before.fieldStatuses.length != after.fieldStatuses.length) return true;
+    for (final entry in after.fieldStatuses.entries) {
+      if (before.fieldStatuses[entry.key] != entry.value) return true;
+    }
+    return false;
   }
 
   Future<void> _uploadDataSide(ScanResult result) async {
@@ -112,16 +157,26 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
           .read(productLookupRepositoryProvider)
           .verifyDataSide(
             labelImagePath: image.path,
-            scanId: result.id,
+            scanId: result.id.isNotEmpty ? result.id : widget.id,
             barcode: result.product.barcode,
           );
       if (!mounted) return;
-      setState(() => _updatedResult = updated);
+      final changed = _hasLegalMetrologyChanges(
+        result.legalMetrology,
+        updated.legalMetrology,
+      );
+      setState(() => _analysisResult = updated);
       ref.invalidate(scanResultProvider(widget.id));
       ref.invalidate(historyProvider);
       ref.invalidate(homeDashboardProvider);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Label declarations updated.')),
+        SnackBar(
+          content: Text(
+            changed
+                ? 'Labels updated.'
+                : 'No new label declarations could be read from the photo.',
+          ),
+        ),
       );
     } catch (error) {
       if (!mounted) return;
@@ -147,7 +202,7 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
             value: value,
           );
       if (!mounted) return false;
-      setState(() => _updatedResult = updated);
+      setState(() => _analysisResult = updated);
       ref.invalidate(scanResultProvider(widget.id));
       ref.invalidate(historyProvider);
       ref.invalidate(homeDashboardProvider);
@@ -171,7 +226,8 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
 
   @override
   Widget build(BuildContext context) {
-    final active = _updatedResult;
+    final result = ref.watch(scanResultProvider(widget.id));
+    final active = _analysisResult;
     if (active != null) {
       _controller.forward();
       return _ResultDataView(
@@ -182,8 +238,6 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
         isConfirmingLegalField: _isConfirmingLegalField,
       );
     }
-
-    final result = ref.watch(scanResultProvider(widget.id));
 
     return result.when(
       loading: () => const Scaffold(body: SafeArea(child: _ResultSkeleton())),
@@ -206,6 +260,7 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
             ),
           );
         }
+        _analysisResult ??= scan;
         _controller.forward();
         return _ResultDataView(
           result: scan,

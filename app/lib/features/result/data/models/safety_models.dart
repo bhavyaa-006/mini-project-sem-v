@@ -193,7 +193,10 @@ class LegalMetrologyInfo {
               ? LegalFieldStatus.compliant
               : LegalFieldStatus.unableToVerify;
     }
-    final rawChecks = json['checks'] ?? json['clause_checks'];
+    final primaryChecks = _mapList(json['checks']);
+    final resolvedChecks = primaryChecks.isNotEmpty
+        ? primaryChecks
+        : _mapList(json['clause_checks']);
 
     return LegalMetrologyInfo(
       compliant: json['compliant'] as bool?,
@@ -211,9 +214,9 @@ class LegalMetrologyInfo {
       complianceScore: (json['compliance_score'] as num?)?.toDouble(),
       notes: json['notes']?.toString(),
       verifiedFields: verifiedFields,
-      checks: _mapList(
-        rawChecks,
-      ).map(LegalMetrologyCheck.fromJson).toList(growable: false),
+      checks: resolvedChecks
+          .map(LegalMetrologyCheck.fromJson)
+          .toList(growable: false),
       rawOcrText: json['raw_ocr_text']?.toString(),
       mandatoryDeclarations: declarations,
       fieldStatuses: fieldStatuses,

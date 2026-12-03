@@ -202,8 +202,9 @@ class ScanResult {
   }
 }
 
-Map<String, dynamic> _map(Object? value) =>
-    value is Map<String, dynamic> ? value : <String, dynamic>{};
+Map<String, dynamic> _map(Object? value) => value is Map
+    ? value.map((key, entryValue) => MapEntry(key.toString(), entryValue))
+    : <String, dynamic>{};
 
 List<Map<String, dynamic>> _mapList(Object? value) => value is List
     ? value

@@ -2,9 +2,13 @@ import re
 
 import cv2
 import numpy as np
+from PIL import Image, ImageOps
 
 from safescan_engines.ocr import OcrDocumentResult, OcrLine
-from safescan_engines.ocr.preprocess import preprocess_label_variants
+from safescan_engines.ocr.preprocess import (
+    load_pil_image,
+    preprocess_inkjet,
+)
 
 try:
     import pytesseract
@@ -161,24 +165,59 @@ def normalize_ocr_transcript(text: str) -> str:
     return normalized
 
 
+def _alnum_count(text: str) -> int:
+    return sum(ch.isalnum() for ch in text)
+
+
+def _lines_from_text(text: str, confidence: float = 0.85) -> list[OcrLine]:
+    return [
+        OcrLine(text=line.strip(), confidence=confidence, bbox=[])
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+
+def _run_grayscale_string_ocr(
+    gray_pil: Image.Image,
+    *,
+    psm: int = 6,
+) -> OcrDocumentResult:
+    raw_text = pytesseract.image_to_string(
+        gray_pil,
+        config=f"--oem 3 --psm {psm}",
+    )
+    lines = _lines_from_text(raw_text)
+    return OcrDocumentResult(
+        engine="tesseract",
+        preprocessed=True,
+        full_text="\n".join(line.text for line in lines),
+        lines=lines,
+        mean_confidence=0.85 if lines else 0.0,
+    )
+
+
 def run_tesseract_ensemble(
     image_source: str | bytes | np.ndarray,
 ) -> OcrDocumentResult:
-    high_contrast, inkjet, _ = preprocess_label_variants(image_source)
+    pil_rgb = load_pil_image(image_source)
+    clean_gray = ImageOps.autocontrast(ImageOps.grayscale(pil_rgb), cutoff=1)
+    bgr_image = cv2.cvtColor(np.asarray(pil_rgb), cv2.COLOR_RGB2BGR)
+    inkjet = preprocess_inkjet(bgr_image)
+
+    # 2 fast upright passes: grayscale (--psm 6) + adaptive threshold (--psm 11).
     documents = [
-        run_tesseract_ocr(high_contrast, preprocessed=True, psm=6),
+        _run_grayscale_string_ocr(clean_gray, psm=6),
         run_tesseract_ocr(inkjet, preprocessed=True, psm=11),
     ]
 
     first_pass_text = "\n".join(
-        document.full_text for document in documents
+        document.full_text for document in documents if document.full_text
     )
-    if _cue_count(first_pass_text) < 2:
-        for rotation in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
-            rotated = cv2.rotate(inkjet, rotation)
-            documents.append(
-                run_tesseract_ocr(rotated, preprocessed=True, psm=11)
-            )
+
+    # Single 90-degree orientation rescue only if combined alphanumeric output < 20 chars.
+    if _alnum_count(first_pass_text) < 20:
+        rotated_gray = clean_gray.transpose(Image.Transpose.ROTATE_90)
+        documents.append(_run_grayscale_string_ocr(rotated_gray, psm=6))
 
     normalized_lines = [
         line.model_copy(update={"text": normalize_ocr_transcript(line.text)})

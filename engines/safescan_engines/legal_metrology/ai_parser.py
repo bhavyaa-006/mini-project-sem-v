@@ -98,7 +98,7 @@ def parse_ocr_text_with_openrouter(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     api_key: Optional[str] = None,
-    model: str = "openrouter/free",
+    model: str = "google/gemma-4-26b-a4b-it:free",
     base_url: str = "https://openrouter.ai/api/v1",
 ) -> Optional[ParsedLegalMetrologyFields]:
     """Structure noisy Tesseract OCR text into Legal Metrology fields via OpenRouter."""
@@ -122,7 +122,7 @@ def parse_ocr_text_with_openrouter(
         ensure_ascii=False,
     )
     body = {
-        "model": model or "openrouter/free",
+        "model": model or "google/gemma-4-26b-a4b-it:free",
         "temperature": 0.0,
         "response_format": {"type": "json_object"},
         "plugins": [{"id": "response-healing"}],
@@ -133,7 +133,7 @@ def parse_ocr_text_with_openrouter(
     }
 
     try:
-        with httpx.Client(timeout=20.0) as client:
+        with httpx.Client(timeout=12.0) as client:
             response = client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
             data = response.json()

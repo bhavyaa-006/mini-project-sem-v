@@ -1,5 +1,6 @@
 """Replaceable boundary around the processing engines and Neon-backed catalog."""
 import json
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -55,6 +56,8 @@ from app.schemas.analysis import (
     LegalMetrologyCheck,
     ProductAnalysisResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 NUTRI_GRADE_SCORES = {"A": 90.0, "B": 75.0, "C": 55.0, "D": 35.0, "E": 15.0}
 HAZARD_SCORE_DEDUCTIONS = {"high": 15.0, "moderate": 7.0, "low": 2.0}
@@ -765,8 +768,18 @@ def _apply_openrouter_enrichment(
 ) -> tuple[bool, list[str]]:
     api_key = settings.OPENROUTER_API_KEY
     if not raw_text.strip() or not api_key or not api_key.strip():
+        logger.info(
+            "OpenRouter enrichment skipped (has_ocr_text=%s, has_api_key=%s)",
+            bool(raw_text.strip()),
+            bool(api_key and api_key.strip()),
+        )
         return False, missing_fields
 
+    logger.info(
+        "Calling parse_ocr_text_with_openrouter model=%s ocr_len=%d",
+        settings.OPENROUTER_MODEL,
+        len(raw_text),
+    )
     parsed = parse_ocr_text_with_openrouter(
         raw_text,
         existing_fields=legal_values,
@@ -775,7 +788,15 @@ def _apply_openrouter_enrichment(
         base_url=settings.OPENROUTER_BASE_URL,
     )
     if parsed is None:
+        logger.warning("parse_ocr_text_with_openrouter returned None; using Stage 2 regex output")
         return False, missing_fields
+
+    returned_non_null = {
+        key: value
+        for key, value in parsed.model_dump().items()
+        if value is not None
+    }
+    logger.info("parse_ocr_text_with_openrouter returned fields=%s", returned_non_null)
 
     changed = False
     resolved_fields: set[str] = set()
@@ -1548,7 +1569,8 @@ def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
         pytesseract.TesseractError,
         OSError,
         ValueError,
-    ):
+    ) as exc:
+        logger.warning("Tesseract OCR extraction failed: %s", exc)
         return None
 
     text = "\n".join(
