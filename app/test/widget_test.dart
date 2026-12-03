@@ -15,6 +15,9 @@ import 'package:safescan_app/shared/widgets/primary_button.dart';
 import 'package:safescan_app/shared/widgets/status_badge.dart';
 import 'package:safescan_app/shared/widgets/skeleton_loader.dart';
 import 'package:safescan_app/features/profile/providers/profile_provider.dart';
+import 'package:safescan_app/features/profile/data/models/user_preferences.dart';
+import 'package:safescan_app/features/auth/providers/auth_provider.dart';
+import 'package:safescan_app/features/auth/data/models/user.dart';
 import 'package:safescan_app/features/home/models/recent_scan.dart';
 import 'support/test_doubles.dart';
 
@@ -141,6 +144,37 @@ void main() {
     );
   });
 
+  testWidgets('Home header falls back to the cached auth user', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          homeRepositoryProvider.overrideWithValue(
+            FakeHomeRepository(homeDashboardFixture()),
+          ),
+          profileRepositoryProvider.overrideWithValue(
+            FakeProfileRepository(
+              profile: const UserProfile(
+                name: '',
+                email: '',
+                allergies: <String>[],
+                dietaryPreferences: <String>[],
+                skinType: SkinType.unknown,
+                ingredientPreferences: <String>[],
+              ),
+            ),
+          ),
+          authProvider.overrideWith(_CachedAuthNotifier.new),
+        ],
+        child: const MaterialApp(home: HomeScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.text('Cached User'), findsOneWidget);
+  });
+
   testWidgets('Scan hub navigates to both scanner routes', (
     WidgetTester tester,
   ) async {
@@ -232,4 +266,15 @@ void main() {
     await tester.pump();
     expect(find.byTooltip('Hide password'), findsOneWidget);
   });
+}
+
+class _CachedAuthNotifier extends AuthNotifier {
+  @override
+  AuthState build() => AuthState.signedIn(
+    const AuthUser(
+      id: 'cached-user-id',
+      name: 'Cached User',
+      email: 'cached@example.com',
+    ),
+  );
 }

@@ -568,19 +568,24 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
         raw_text,
         re.IGNORECASE,
     )
-    manufacturer_name = _off_metadata_value(
+    metadata_manufacturer = _off_metadata_value(
         product.off_data,
         "manufacturer",
         "manufactured_by",
         "manufacturing_company",
     )
+    metadata_manufacturer_fallback = _off_metadata_value(
+        product.off_data, "manufacturing_places", "brands_tags"
+    )
     manufacturer_address = _off_metadata_value(
-        product.off_data, "manufacturer_address", "manufacturing_places"
+        product.off_data, "manufacturer_address"
     )
     manufacturer_declaration = None
     if not raw_manufacturer.has_entity_declaration:
         manufacturer_declaration = ", ".join(
-            value for value in (manufacturer_name, manufacturer_address) if value
+            value
+            for value in (metadata_manufacturer, manufacturer_address)
+            if value
         ) or None
     metadata = (
         (
@@ -662,6 +667,15 @@ def _legal_metrology(
     )
     manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
     manufacturer = parse_manufacturer_and_contact(evidence_text)
+    metadata_manufacturer = _off_metadata_value(
+        product.off_data,
+        "manufacturer",
+        "manufactured_by",
+        "manufacturing_company",
+    )
+    metadata_manufacturer_fallback = _off_metadata_value(
+        product.off_data, "manufacturing_places", "brands_tags"
+    )
     mrp = parse_mrp(evidence_text)
     labelled_mrp_matches = [
         value
@@ -838,24 +852,49 @@ def _legal_metrology(
     )
     legal = LegalMetrology(
         compliant=result.overall_status == ComplianceStatus.PASS,
-        mrp=", ".join(dict.fromkeys(labelled_mrp_matches or mrp.raw_matches)) or None,
+        mrp=(
+            ", ".join(dict.fromkeys(labelled_mrp_matches or mrp.raw_matches))
+            or _off_metadata_value(
+                product.off_data, "mrp", "mrp_display", "max_retail_price"
+            )
+        ),
         net_quantity=(
-            _check_by_clause(result, "6(1)(c)").extracted_value
-            if _check_by_clause(result, "6(1)(c)")
-            else None
+            (
+                _check_by_clause(result, "6(1)(c)").extracted_value
+                if _check_by_clause(result, "6(1)(c)")
+                else None
+            )
+            or _off_metadata_value(
+                product.off_data, "quantity", "product_quantity"
+            )
         ),
         expiry_date=(
-            _check_by_clause(result, "6(1)(da)").extracted_value
-            if _check_by_clause(result, "6(1)(da)")
-            else None
+            (
+                _check_by_clause(result, "6(1)(da)").extracted_value
+                if _check_by_clause(result, "6(1)(da)")
+                else None
+            )
+            or _off_metadata_value(
+                product.off_data, "expiration_date", "expiry_date"
+            )
         ),
         manufacture_date=(
-            _check_by_clause(result, "6(1)(d)").extracted_value
-            if _check_by_clause(result, "6(1)(d)")
-            else None
+            (
+                _check_by_clause(result, "6(1)(d)").extracted_value
+                if _check_by_clause(result, "6(1)(d)")
+                else None
+            )
+            or _off_metadata_value(
+                product.off_data, "manufacturing_date", "manufacture_date"
+            )
         ),
         batch_number=batch_match.group(1) if batch_match else None,
-        manufacturer_name=manufacturer_name,
+        manufacturer_name=(
+            manufacturer_name
+            or metadata_manufacturer
+            or metadata_manufacturer_fallback
+            or product.brand
+        ),
         manufacturer_address=manufacturer_address,
         consumer_care_details=" / ".join(
             value for value in (
@@ -873,7 +912,16 @@ def _legal_metrology(
         fssai_license_number=license_match.group(1) if license_match else None,
         missing_fields=missing_fields,
         compliance_score=compliance_score,
-        notes=" ".join(notes),
+        notes=" ".join(
+            notes
+            + (
+                [
+                    "Barcode lookup — scan back-of-pack label photo to verify printed MRP, batch, and expiry date"
+                ]
+                if not raw_text.strip()
+                else []
+            )
+        ),
         mandatory_declarations=[
             display_fields[field]
             for field in (

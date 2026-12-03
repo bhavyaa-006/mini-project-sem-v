@@ -57,7 +57,45 @@ void main() {
     );
 
     expect(find.text('Information missing'), findsWidgets);
-    expect(find.text('Not available'), findsWidgets);
+    expect(find.text('Information missing'), findsWidgets);
+  });
+
+  testWidgets('barcode-only legal card prompts for the label photo', (
+    tester,
+  ) async {
+    final result = scanResultFixture(
+      legalMetrology: const LegalMetrologyInfo(
+        mrp: null,
+        netQuantity: null,
+        manufacturer: null,
+        expiryDate: null,
+        mandatoryDeclarations: <String>['MRP', 'Net quantity'],
+        fieldStatuses: <String, LegalFieldStatus>{
+          'MRP': LegalFieldStatus.missing,
+          'Net quantity': LegalFieldStatus.missing,
+        },
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: LegalMetrologyCard(
+              legal: result.legalMetrology,
+              barcodeOnly: true,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.text('Not in barcode database — scan back label'),
+      findsWidgets,
+    );
+    expect(find.text('Information missing'), findsNothing);
+    expect(find.text('Unable to verify'), findsWidgets);
   });
 
   testWidgets('non-compliant legal card renders non-compliant status', (

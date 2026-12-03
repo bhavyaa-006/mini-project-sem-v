@@ -121,7 +121,7 @@ class _ResultDataView extends StatelessWidget {
                   title: Text(
                     result.product.name.isNotEmpty
                         ? result.product.name
-                        : 'Product name not identified',
+                        : 'Label Scan Result',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTypography.title,
@@ -181,7 +181,10 @@ class _ResultDataView extends StatelessWidget {
                           const SizedBox(height: AppSpacing.lg),
                           _ActionBar(result: result),
                           const SizedBox(height: AppSpacing.lg),
-                          LegalMetrologyCard(legal: result.legalMetrology),
+                          LegalMetrologyCard(
+                            legal: result.legalMetrology,
+                            barcodeOnly: result.product.barcode.isNotEmpty,
+                          ),
                           const SizedBox(height: AppSpacing.lg),
                           WhyScoreSection(explanation: result.explanation),
                           const SizedBox(height: AppSpacing.md),
@@ -223,7 +226,7 @@ class _ProductIdentity extends StatelessWidget {
         Text(
           result.product.name.isNotEmpty
               ? result.product.name
-              : 'Product name not identified',
+              : 'Label Scan Result',
           style: AppTypography.headline,
         ),
         const SizedBox(height: AppSpacing.xs),

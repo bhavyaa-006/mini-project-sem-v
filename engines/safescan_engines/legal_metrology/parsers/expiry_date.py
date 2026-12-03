@@ -79,7 +79,7 @@ def parse_dates(text: str | None, reference_date: date | None = None) -> ExpiryD
 
     normalized = re.sub(r"[ \t]+", " ", text)
     mfg_match = re.search(
-        r"(?:MFD?\.?(?:\s+ON)?|MFG\.?(?:\s+ON)?|PKD\.?|PACKED(?:\s+ON)?|"
+        r"(?:MFD?\.?(?:\s+(?:ON|BY))?|MFG\.?(?:\s+(?:ON|BY))?|PKD\.?|PACKED(?:\s+ON)?|"
         r"DATE\s+OF\s+(?:MANUFACTURE|PACK(?:ING)?))"
         r"\s*[:\-]?\s*"
         r"((?:\d{1,2}[\/\-]\d{4})|(?:\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})"

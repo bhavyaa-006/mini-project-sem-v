@@ -18,8 +18,20 @@ class RealHistoryRepository implements HistoryRepository {
 
   @override
   Future<List<HistoryItem>> getHistory() => apiCall(() async {
-    final response = await _dio.get<List<dynamic>>(ApiEndpoints.history);
-    return (response.data ?? const <dynamic>[])
+    final response = await _dio.get<Object?>(ApiEndpoints.history);
+    final Object? payload = response.data;
+    final Object? entries = switch (payload) {
+      List<dynamic> list => list,
+      Map<dynamic, dynamic> map => map['items'],
+      _ => null,
+    };
+    if (entries is! List) {
+      throw const ApiException(
+        message: 'The server returned an invalid scan-history response.',
+        code: 'invalid_response',
+      );
+    }
+    return entries
         .whereType<Map>()
         .map(
           (item) => HistoryItem.fromJson(

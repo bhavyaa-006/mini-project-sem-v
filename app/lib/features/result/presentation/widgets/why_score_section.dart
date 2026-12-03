@@ -37,7 +37,7 @@ class _WhyScoreSectionState extends State<WhyScoreSection> {
                     children: <Widget>[
                       Text('Why this score?', style: AppTypography.title),
                       Text(
-                        'Key factors from FSSAI/CDSCO & nutrition analysis',
+                        'Automated FSSAI / CDSCO & nutrition breakdown',
                         style: AppTypography.bodySmall,
                       ),
                     ],

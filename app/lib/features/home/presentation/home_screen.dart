@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/network/api_exception.dart';
 import '../../../core/router/routes.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_radius.dart';
@@ -18,6 +20,7 @@ import '../../../shared/widgets/section_header.dart';
 import '../../../shared/widgets/skeleton_loader.dart';
 import '../../../shared/widgets/status_badge.dart';
 import '../../profile/providers/profile_provider.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../models/recent_scan.dart';
 import '../providers/home_provider.dart';
 
@@ -37,10 +40,22 @@ class HomeScreen extends ConsumerWidget {
           },
           child: dashboard.when(
             loading: () => const _HomeSkeleton(),
-            error: (_, __) => ErrorState(
-              message: 'The dashboard could not be loaded.',
-              onRetry: () => ref.invalidate(homeDashboardProvider),
-            ),
+            error: (error, stackTrace) {
+              if (error is ApiException) {
+                debugPrint(
+                  'Home dashboard request failed '
+                  '(HTTP ${error.statusCode ?? 'unknown'}, ${error.code}): '
+                  '${error.message}',
+                );
+              } else {
+                debugPrint('Home dashboard request failed: $error');
+              }
+              debugPrintStack(stackTrace: stackTrace);
+              return ErrorState(
+                message: 'The dashboard could not be loaded.',
+                onRetry: () => ref.invalidate(homeDashboardProvider),
+              );
+            },
             data: (data) => _HomeDataView(data: data),
           ),
         ),
@@ -131,10 +146,16 @@ class _Header extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final profile = ref.watch(profileProvider).asData?.value;
+    final authUser = ref.watch(authProvider).user;
     final profileName = profile?.name.trim() ?? '';
-    final email = profile?.email.trim() ?? '';
+    final cachedName = authUser?.name.trim() ?? '';
+    final email = profile?.email.trim().isNotEmpty == true
+        ? profile!.email.trim()
+        : authUser?.email.trim() ?? '';
     final displayName = profileName.isNotEmpty
         ? profileName
+        : cachedName.isNotEmpty
+        ? cachedName
         : email.split('@').first;
     final initial = displayName.isNotEmpty
         ? displayName.substring(0, 1).toUpperCase()

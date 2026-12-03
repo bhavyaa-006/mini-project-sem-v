@@ -534,6 +534,57 @@ def test_legal_metrology_pass_maps_extracted_fields(db_session):
     assert "All evaluated mandatory declarations passed" in legal.notes
 
 
+def test_barcode_only_legal_fields_use_product_metadata_and_note_label_gap(
+    db_session,
+):
+    product = _product(
+        "Oats",
+        "food",
+        "Oats",
+        {
+            "quantity": "56.7 g",
+            "mrp": "Rs. 20",
+            "manufacturing_places": ["Mumbai", "Maharashtra"],
+            "origins": "India",
+            "expiry_date": "10/2027",
+        },
+    )
+    product.barcode = "8901234567890"
+    product.brand = "Acme Foods"
+    db_session.add(product)
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session, product, scan_id="barcode-only-fields"
+    )
+
+    legal = response.legal_metrology
+    assert legal.mrp == "MRP: Rs. 20"
+    assert legal.net_quantity == "Net quantity: 56.7 g"
+    assert legal.manufacturer_name == "Mumbai, Maharashtra"
+    assert legal.country_of_origin == "India"
+    assert legal.expiry_date == "10/2027"
+    assert (
+        "Barcode lookup — scan back-of-pack label photo to verify printed MRP, "
+        "batch, and expiry date"
+    ) in legal.notes
+
+
+def test_gs1_india_prefix_is_not_treated_as_country_of_origin(db_session):
+    product = _product("Oats", "food", "Oats")
+    product.barcode = "8901234567890"
+    product.brand = "Acme Foods"
+    db_session.add(product)
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session, product, scan_id="barcode-origin-not-inferred"
+    )
+
+    assert response.legal_metrology.country_of_origin is None
+    assert response.legal_metrology.manufacturer_name == "Acme Foods"
+
+
 def test_legal_metrology_fail_and_dual_mrp_notes(db_session):
     product = _product("Partial Snack", "food", "Wheat flour")
     db_session.add(product)

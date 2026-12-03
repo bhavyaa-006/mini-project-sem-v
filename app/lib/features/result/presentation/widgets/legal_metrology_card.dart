@@ -9,9 +9,14 @@ import '../../../../shared/widgets/status_badge.dart';
 import '../../data/models/safety_models.dart';
 
 class LegalMetrologyCard extends StatelessWidget {
-  const LegalMetrologyCard({required this.legal, super.key});
+  const LegalMetrologyCard({
+    required this.legal,
+    this.barcodeOnly = false,
+    super.key,
+  });
 
   final LegalMetrologyInfo legal;
+  final bool barcodeOnly;
 
   static AppStatus _badge(LegalFieldStatus status) {
     switch (status) {
@@ -41,7 +46,9 @@ class LegalMetrologyCard extends StatelessWidget {
       'FSSAI license': legal.fssaiLicenseNumber,
     };
 
-    final statuses = legal.fieldStatuses.values;
+    final statuses = values.entries
+        .map((entry) => _fieldStatus(entry.key))
+        .toList(growable: false);
     final overall = legal.isCompliant
         ? AppStatus.compliant
         : statuses.contains(LegalFieldStatus.nonCompliant)
@@ -69,8 +76,8 @@ class LegalMetrologyCard extends StatelessWidget {
             _LegalField(
               label: entry.key,
               value: entry.value,
-              status:
-                  legal.fieldStatuses[entry.key] ?? LegalFieldStatus.missing,
+              status: _fieldStatus(entry.key),
+              barcodeOnly: barcodeOnly,
             ),
             const SizedBox(height: AppSpacing.sm),
           ],
@@ -145,6 +152,14 @@ class LegalMetrologyCard extends StatelessWidget {
     );
   }
 
+  LegalFieldStatus _fieldStatus(String field) {
+    final status = legal.fieldStatuses[field] ?? LegalFieldStatus.missing;
+    if (barcodeOnly && status == LegalFieldStatus.missing) {
+      return LegalFieldStatus.unableToVerify;
+    }
+    return status;
+  }
+
   AppStatus _checkBadge(String status) =>
       switch (status.toLowerCase().replaceAll('_', '')) {
         'pass' || 'compliant' || 'verified' => AppStatus.compliant,
@@ -159,11 +174,13 @@ class _LegalField extends StatelessWidget {
     required this.label,
     required this.value,
     required this.status,
+    required this.barcodeOnly,
   });
 
   final String label;
   final String? value;
   final LegalFieldStatus status;
+  final bool barcodeOnly;
 
   @override
   Widget build(BuildContext context) {
@@ -183,7 +200,9 @@ class _LegalField extends StatelessWidget {
               const SizedBox(height: AppSpacing.xs),
               Text(
                 value == null || value!.trim().isEmpty
-                    ? 'Not available'
+                    ? barcodeOnly
+                          ? 'Not in barcode database — scan back label'
+                          : 'Information missing'
                     : value!,
                 style: AppTypography.bodySmall,
               ),

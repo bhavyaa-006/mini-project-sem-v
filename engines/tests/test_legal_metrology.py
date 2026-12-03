@@ -2,6 +2,9 @@ from datetime import date
 
 from safescan_engines.legal_metrology.compliance import evaluate_legal_metrology
 from safescan_engines.legal_metrology.parsers.expiry_date import parse_dates
+from safescan_engines.legal_metrology.parsers.manufacturer_address import (
+    parse_manufacturer_and_contact,
+)
 from safescan_engines.legal_metrology.parsers.mrp import parse_mrp
 from safescan_engines.legal_metrology.parsers.net_quantity import parse_net_quantity
 from safescan_engines.schemas import ComplianceStatus, ProductDomain
@@ -106,3 +109,19 @@ def test_ddmmyyyy_expiry_and_packed_on():
     assert dates.mfg_year_month == (2026, 8)
     assert dates.expiry_year_month == (2027, 8)
     assert dates.is_expired is False
+
+
+def test_common_ocr_currency_and_quantity_variants():
+    assert parse_mrp("Rs. 20").primary_price == 20.0
+    assert parse_mrp("₹20").primary_price == 20.0
+    assert parse_mrp("MRP 20.00").primary_price == 20.0
+    assert parse_net_quantity("56.7g").raw_match == "56.7g"
+    assert parse_net_quantity("NET WT 100g").raw_match == "NET WT 100g"
+
+
+def test_common_packing_manufacture_and_expiry_labels():
+    dates = parse_dates("PKD 10/2026\nMFD BY 10/2026\nUSE BY 10/2027")
+    assert dates.mfg_date_raw == "10/2026"
+    assert dates.expiry_raw == "10/2027"
+    assert parse_dates("BEST BEFORE 10/2027").expiry_raw == "10/2027"
+    assert parse_manufacturer_and_contact("MARKETED BY Acme Foods").entity_snippet
