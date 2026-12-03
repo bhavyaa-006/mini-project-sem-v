@@ -616,13 +616,65 @@ def _rank_and_map_alternatives(
 
 
 def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
-    # TODO(engine-hook): ocr
     try:
-        from app.services.ocr_service import extract_text_from_image as extract
+        import cv2
+        import numpy as np
+        import pytesseract
 
-        return extract(image_bytes)
+        from safescan_engines.ocr.field_extractor import extract_label_fields
+        from safescan_engines.ocr.preprocess import preprocess_label_image
+        from safescan_engines.ocr.tesseract_ocr import run_tesseract_ocr
     except ImportError:
         return None
+
+    if not image_bytes:
+        return None
+    encoded = np.frombuffer(image_bytes, dtype=np.uint8)
+    if encoded.size == 0:
+        return None
+    try:
+        decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        if decoded is None or decoded.size == 0:
+            return None
+        preprocessed = preprocess_label_image(decoded)
+    except cv2.error:
+        return None
+
+    try:
+        document = run_tesseract_ocr(preprocessed, preprocessed=True)
+    except (
+        pytesseract.TesseractNotFoundError,
+        pytesseract.TesseractError,
+        OSError,
+    ):
+        return None
+
+    text = "\n".join(
+        line.strip()
+        for line in document.full_text.splitlines()
+        if line.strip()
+    )
+    if not text:
+        return None
+
+    fields = extract_label_fields(document)
+    normalized_text = re.sub(r"\s+", " ", text).casefold()
+    structured_fields = (
+        ("Ingredients", fields.ingredients_text),
+        ("MRP", fields.mrp_text),
+        ("Net quantity", fields.net_quantity_text),
+        ("Dates", fields.dates_text),
+        ("Manufacturer/contact", fields.manufacturer_text),
+    )
+    enrichments = []
+    for label, value in structured_fields:
+        if not value:
+            continue
+        for component in value.split(" | "):
+            normalized_component = re.sub(r"\s+", " ", component).casefold()
+            if normalized_component and normalized_component not in normalized_text:
+                enrichments.append(f"{label}: {component}")
+    return "\n".join([text, *enrichments]) if enrichments else text
 
 
 class EngineAdapter:
