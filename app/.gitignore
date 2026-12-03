@@ -50,3 +50,4 @@ app.*.map.json
 # Local development configuration
 /.env
 /config/dev.json
+/config/prod.json
