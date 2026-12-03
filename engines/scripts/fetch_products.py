@@ -33,6 +33,18 @@ SEARCH_CATEGORIES = (
     ("cosmetic", "soaps"),
     ("cosmetic", "sunscreens"),
 )
+COSMETIC_SEARCH_CATEGORIES = tuple(
+    ("cosmetic", category)
+    for category in (
+        "skin-care",
+        "shampoos",
+        "soaps",
+        "sunscreens",
+        "face-creams",
+        "toothpastes",
+        "hair-care",
+    )
+)
 FIELDS = ",".join((
     "code",
     "product_name",
@@ -139,35 +151,41 @@ def fetch_candidates(
     max_pages: int,
     retries: int,
     user_agent: str,
+    cosmetic_only: bool = False,
 ) -> list[Candidate]:
-    food_category_count = sum(domain == "food" for domain, _ in SEARCH_CATEGORIES)
-    cosmetic_category_count = len(SEARCH_CATEGORIES) - food_category_count
-    food_target = target * food_category_count // len(SEARCH_CATEGORIES)
-    domain_targets = {
-        "food": food_target,
-        "cosmetic": target - food_target,
-    }
+    categories = COSMETIC_SEARCH_CATEGORIES if cosmetic_only else SEARCH_CATEGORIES
+    active_domains = sorted({domain for domain, _ in categories})
     domain_category_counts = {
-        "food": food_category_count,
-        "cosmetic": cosmetic_category_count,
+        domain: sum(row_domain == domain for row_domain, _ in categories)
+        for domain in active_domains
     }
+    if cosmetic_only:
+        domain_targets = {"cosmetic": target}
+    else:
+        food_category_count = domain_category_counts["food"]
+        cosmetic_category_count = domain_category_counts["cosmetic"]
+        food_target = target * food_category_count // len(categories)
+        domain_targets = {
+            "food": food_target,
+            "cosmetic": target - food_target,
+        }
     per_category = {
         domain: max(
             1,
             (domain_targets[domain] + domain_category_counts[domain] - 1)
             // domain_category_counts[domain],
         )
-        for domain in API_ROOTS
+        for domain in active_domains
     }
-    selected: dict[str, dict[str, Candidate]] = {domain: {} for domain in API_ROOTS}
+    selected: dict[str, dict[str, Candidate]] = {domain: {} for domain in active_domains}
     domain_candidates: dict[str, dict[str, Candidate]] = {
-        domain: {} for domain in API_ROOTS
+        domain: {} for domain in active_domains
     }
     headers = {"User-Agent": user_agent, "Accept": "application/json"}
     timeout = httpx.Timeout(30.0, connect=10.0)
 
     with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
-        for index, (domain, category) in enumerate(SEARCH_CATEGORIES):
+        for index, (domain, category) in enumerate(categories):
             category_rows: dict[str, Candidate] = {}
             for page in range(1, max_pages + 1):
                 if index or page > 1:
@@ -210,8 +228,9 @@ def fetch_candidates(
             selected[domain].setdefault(candidate.barcode, candidate)
 
     combined: dict[str, Candidate] = {}
-    for candidate in (*selected["food"].values(), *selected["cosmetic"].values()):
-        combined.setdefault(candidate.barcode, candidate)
+    for domain in active_domains:
+        for candidate in selected[domain].values():
+            combined.setdefault(candidate.barcode, candidate)
     return sorted(combined.values(), key=lambda item: item.rank(), reverse=True)[:target]
 
 
@@ -276,6 +295,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db-url", default=None, help="Override DATABASE_URL from backend/.env")
     parser.add_argument("--target", type=int, default=125)
+    parser.add_argument(
+        "--cosmetic-only",
+        action="store_true",
+        help="Fetch and upsert only Open Beauty Facts products",
+    )
     parser.add_argument("--minimum", type=int, default=100)
     parser.add_argument("--minimum-food", type=int, default=50)
     parser.add_argument("--minimum-cosmetic", type=int, default=20)
@@ -303,6 +327,7 @@ def main() -> int:
             max_pages=args.max_pages,
             retries=args.retries,
             user_agent=args.user_agent,
+            cosmetic_only=args.cosmetic_only,
         )
         if len(candidates) < args.minimum:
             raise SystemExit(
@@ -311,7 +336,10 @@ def main() -> int:
             )
         food_count = sum(item.domain == "food" for item in candidates)
         cosmetic_count = len(candidates) - food_count
-        if food_count < args.minimum_food or cosmetic_count < args.minimum_cosmetic:
+        if (
+            (not args.cosmetic_only and food_count < args.minimum_food)
+            or cosmetic_count < args.minimum_cosmetic
+        ):
             raise SystemExit(
                 f"Only food={food_count}, cosmetic={cosmetic_count} products were available; "
                 f"required food>={args.minimum_food}, cosmetic>={args.minimum_cosmetic}. "

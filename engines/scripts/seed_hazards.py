@@ -1,4 +1,4 @@
-"""Parse the FSSAI extract and idempotently seed the Neon hazard catalog."""
+"""Parse regulatory extracts and idempotently seed the Neon hazard catalog."""
 
 import argparse
 import csv
@@ -28,8 +28,13 @@ CSV_FIELDS = (
 )
 REQUIRED_FIELDS = set(CSV_FIELDS[:-1])
 FSSAI_SOURCE = "FSSAI Extract"
+CDSCO_SOURCE = "CDSCO Extract"
 UNVERIFIED_LACTOSE_ROW = "Lactose — user-specified 0.05% threshold"
 FSSAI_URL = "https://fssai.gov.in/"
+CDSCO_SOURCE_TITLE = (
+    "The Cosmetics Rules, 2020 (G.S.R. 763(E), dated 15th December 2020), "
+    "CDSCO, Ministry of Health and Family Welfare, Government of India"
+)
 SOURCE_TITLE = (
     "Food Safety and Standards (Food Products Standards and Food Additives) "
     "Regulations, 2011 (Version-XII, 08.09.2020)"
@@ -38,6 +43,7 @@ SOURCE_TITLE = (
 
 def _plain(value: str) -> str:
     value = html.unescape(value).strip()
+    value = value.replace("`", "")
     value = re.sub(r"\*\*(.*?)\*\*", r"\1", value)
     value = re.sub(r"\*(.*?)\*", r"\1", value)
     value = value.replace("$", "")
@@ -383,9 +389,229 @@ def parse_fssai_markdown(path: Path) -> tuple[list[dict[str, str]], Counter[str]
     return records, counts
 
 
-def read_base_catalog(path: Path) -> list[dict[str, str]]:
+def _iter_markdown_tables(text: str):
+    lines = text.splitlines()
+    heading = ""
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        if line.startswith("#"):
+            heading = line.lstrip("#").strip()
+        if not line.startswith("|"):
+            index += 1
+            continue
+        table_lines: list[str] = []
+        while index < len(lines) and lines[index].strip().startswith("|"):
+            table_lines.append(lines[index].strip())
+            index += 1
+        parsed = [_cells(item) for item in table_lines]
+        if len(parsed) < 3 or not _is_separator(parsed[1]):
+            continue
+        headers = parsed[0]
+        rows = []
+        for cells in parsed[2:]:
+            if _is_separator(cells):
+                continue
+            if len(cells) != len(headers):
+                raise ValueError(
+                    f"Malformed Markdown table under {heading!r}: "
+                    f"row has {len(cells)} cells, expected {len(headers)}"
+                )
+            rows.append(dict(zip(headers, cells, strict=True)))
+        yield heading, rows
+
+
+def _cdsco_record(
+    name: str,
+    aliases: list[str],
+    severity: str,
+    reason: str,
+    details: str,
+    section: str,
+) -> dict[str, str]:
+    return _csv_record(
+        name,
+        aliases,
+        severity,
+        reason,
+        details,
+        CDSCO_SOURCE,
+        section,
+        source_url="",
+        domain="cosmetic",
+    )
+
+
+def _cdsco_aliases(hazard: str) -> list[str]:
+    aliases = _aliases_for(hazard)
+    unqualified = re.sub(r"\s*\([^)]*\)", "", hazard).strip()
+    if unqualified and unqualified != hazard:
+        aliases.append(unqualified)
+    if "Lead & Arsenic" in hazard:
+        aliases.extend(("Lead", "Arsenic", "Lead compounds", "Arsenic compounds"))
+    if "BIS IS 4707" in hazard:
+        aliases.extend(("IS 4707 Part 2", "Annex A", "prohibited raw materials"))
+    if "Unlisted Dyes" in hazard:
+        aliases.extend(("unlisted dyes", "unlisted colours", "unlisted pigments"))
+    return list(dict.fromkeys(alias for alias in aliases if alias))
+
+
+def parse_cdsco_markdown(path: Path) -> tuple[list[dict[str, str]], Counter[str]]:
+    text = path.read_text(encoding="utf-8")
+    records: list[dict[str, str]] = []
+    counts: Counter[str] = Counter()
+    for heading, rows in _iter_markdown_tables(text):
+        section_match = re.match(r"(\d+)\.", heading)
+        if not section_match:
+            raise ValueError(f"Unnumbered table in CDSCO extract: {heading!r}")
+        section = int(section_match.group(1))
+
+        for row in rows:
+            if section == 1:
+                hazard = _lookup(row, "Hazard / Substance")
+                scope = _lookup(row, "Product Scope")
+                status = _lookup(row, "Status / Action")
+                limit = _lookup(row, "Maximum Permissible Limit")
+                notes = _lookup(row, "Mandatory Conditions / Notes")
+                reference = _lookup(row, "Rule Reference")
+                name = f"{hazard} — {scope}"
+                severity = "moderate" if hazard.casefold() == "fluoride" else "high"
+                reason = (
+                    f"CDSCO {reference}: {status} for {scope}; limit: {limit}. {notes}"
+                )
+                details = (
+                    f"Source: {CDSCO_SOURCE_TITLE}; "
+                    f"Hazard / Substance={hazard}; Product Scope={scope}; "
+                    f"Status / Action={status}; Maximum Permissible Limit={limit}; "
+                    f"Mandatory Conditions / Notes={notes}; Rule Reference={reference}"
+                )
+                aliases = _cdsco_aliases(hazard)
+            elif section == 2:
+                product = _lookup(row, "Product Category")
+                trigger = _lookup(row, "Trigger Ingredient / Condition")
+                hazard_type = _lookup(row, "Hazard Type")
+                label = _lookup(row, "Mandatory Label / Warning Requirement")
+                reference = _lookup(row, "Rule Reference")
+                name = f"{trigger} — {product}"
+                trigger_lower = trigger.casefold()
+                severity = (
+                    "high"
+                    if any(term in trigger_lower for term in ("ppd", "hexachlorophene"))
+                    else "moderate" if "fluoride" in trigger_lower
+                    else "low"
+                )
+                reason = (
+                    f"CDSCO {reference}: {hazard_type} control for {product}. {label}"
+                )
+                details = (
+                    f"Source: {CDSCO_SOURCE_TITLE}; Product Category={product}; "
+                    f"Trigger Ingredient / Condition={trigger}; Hazard Type={hazard_type}; "
+                    f"Mandatory Label / Warning Requirement={label}; "
+                    f"Rule Reference={reference}"
+                )
+                if "paraphenylenediamine" in trigger_lower:
+                    aliases = ["Paraphenylenediamine", "PPD", trigger]
+                elif "hexachlorophene" in trigger_lower:
+                    aliases = ["Hexachlorophene", trigger]
+                elif "fluoride" in trigger_lower:
+                    aliases = ["Fluoride", trigger]
+                else:
+                    aliases = []
+            elif section == 3:
+                product = _lookup(row, "Product Category")
+                parameter = _lookup(row, "Control / Hazard Parameter")
+                requirement = _lookup(row, "Requirement / Standard")
+                reference = _lookup(row, "Rule / Schedule Reference")
+                name = f"{parameter} — {product}"
+                parameter_lower = parameter.casefold()
+                severity = (
+                    "high"
+                    if any(
+                        term in parameter_lower
+                        for term in (
+                            "sterilization",
+                            "batch testing",
+                            "safety evaluation",
+                            "fire / explosion",
+                            "animal testing",
+                        )
+                    )
+                    else "moderate"
+                )
+                reason = f"CDSCO {reference}: {requirement}"
+                details = (
+                    f"Source: {CDSCO_SOURCE_TITLE}; Product Category={product}; "
+                    f"Control / Hazard Parameter={parameter}; "
+                    f"Requirement / Standard={requirement}; "
+                    f"Rule / Schedule Reference={reference}"
+                )
+                aliases = [parameter, product]
+            elif section == 4:
+                common_name = _lookup(row, "Common Name")
+                ci_number = _lookup(row, "Colour Index (CI) Number")
+                chemical_name = _lookup(row, "Chemical Name")
+                reference = "Tenth Schedule, Part II"
+                name = f"{common_name} — soap colourant (CI {ci_number})"
+                severity = "low"
+                reason = (
+                    f"CDSCO {reference}: permitted specifically for use in soaps; "
+                    "this permission does not apply to other cosmetic categories."
+                )
+                details = (
+                    f"Source: {CDSCO_SOURCE_TITLE}; Common Name={common_name}; "
+                    f"Colour Index (CI) Number={ci_number}; Chemical Name={chemical_name}; "
+                    f"Scope=permitted specifically in soaps; Reference={reference}"
+                )
+                aliases = [common_name, ci_number, f"CI {ci_number}", chemical_name]
+            elif section == 5:
+                product = _lookup(row, "Cosmetic Product Category")
+                standard = _lookup(row, "Mandatory BIS Standard")
+                reference = "Ninth Schedule"
+                name = f"BIS standard — {product} ({standard})"
+                severity = "moderate"
+                reason = (
+                    f"CDSCO {reference}: {product} must conform to {standard}, "
+                    "including new or amended standards within six months of publication."
+                )
+                details = (
+                    f"Source: {CDSCO_SOURCE_TITLE}; Product Category={product}; "
+                    f"Mandatory BIS Standard={standard}; "
+                    "New/amended standards apply within six months of publication; "
+                    f"Reference={reference}"
+                )
+                aliases = [product, standard, standard.replace(" : ", ":")]
+            else:
+                raise ValueError(f"Unexpected CDSCO section {section} in {heading!r}")
+
+            if not all((name, reason, details, reference)):
+                raise ValueError(f"Incomplete CDSCO row in {heading!r}: {row!r}")
+            if len(name) > 255 or len(reason) > 500 or len(details) > 1000:
+                raise ValueError(
+                    f"Neon field limit exceeded for CDSCO record {name!r}: "
+                    f"name={len(name)}, reason={len(reason)}, details={len(details)}"
+                )
+            records.append(_cdsco_record(
+                name,
+                aliases,
+                severity,
+                reason,
+                details,
+                heading,
+            ))
+            counts[str(section)] += 1
+
+    expected = {"1": 12, "2": 5, "3": 7, "4": 6, "5": 37}
+    if dict(counts) != expected:
+        raise ValueError(
+            f"CDSCO extract row counts changed or were missed: expected {expected}, "
+            f"parsed {dict(counts)}"
+        )
+    return records, counts
+
+
+def read_catalog_rows(path: Path, excluded_sources: set[str]) -> list[dict[str, str]]:
     if not path.is_file():
-        raise FileNotFoundError(f"Base hazard catalog does not exist: {path}")
+        raise FileNotFoundError(f"Hazard catalog does not exist: {path}")
     records = []
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -394,7 +620,7 @@ def read_base_catalog(path: Path) -> list[dict[str, str]]:
             raise ValueError(f"{path} is missing columns: {', '.join(missing)}")
         for row in reader:
             if (
-                (row.get("regulatory_source") or "").strip() == FSSAI_SOURCE
+                (row.get("regulatory_source") or "").strip() in excluded_sources
                 or (row.get("canonical_name") or "").strip() == UNVERIFIED_LACTOSE_ROW
             ):
                 continue
@@ -438,17 +664,26 @@ def write_catalog(path: Path, records: list[dict[str, str]]) -> None:
         writer.writerows(records)
 
 
-def seed_records(records: list[dict[str, str]], session_factory, dry_run: bool = False) -> tuple[int, int]:
+def seed_records(
+    records: list[dict[str, str]],
+    session_factory,
+    dry_run: bool = False,
+    category_filter: str | None = None,
+) -> tuple[int, int]:
     from app.models.hazard_ingredient import HazardIngredient
 
     inserted = 0
     updated = 0
     with session_factory() as session:
+        query = session.query(HazardIngredient)
+        if category_filter:
+            query = query.filter(HazardIngredient.category == category_filter)
         by_key = {
-            (row.category, row.name.casefold()): row
-            for row in session.query(HazardIngredient).all()
+            (row.category, row.name.casefold()): row for row in query.all()
         }
         for data in records:
+            if category_filter and data["domain"] != category_filter:
+                continue
             key = (data["domain"], data["canonical_name"].casefold())
             db_data = {
                 "name": data["canonical_name"],
@@ -490,6 +725,12 @@ def main() -> int:
         help="Attached FSSAI Markdown extract",
     )
     parser.add_argument(
+        "--cdsco-md",
+        type=Path,
+        default=None,
+        help="CDSCO Cosmetics Rules Markdown extract; seeds cosmetic rows only",
+    )
+    parser.add_argument(
         "--csv",
         type=Path,
         default=ENGINE_ROOT / "data" / "hazards" / "master.csv",
@@ -499,9 +740,41 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
+    if args.cdsco_md:
+        if not args.cdsco_md.is_file():
+            parser.error(f"CDSCO Markdown extract not found: {args.cdsco_md}")
+        base = read_catalog_rows(args.csv.resolve(), {CDSCO_SOURCE})
+        cdsco_records, section_counts = parse_cdsco_markdown(args.cdsco_md.resolve())
+        records = [*base, *cdsco_records]
+        validate_catalog(records)
+        write_catalog(args.csv.resolve(), records)
+
+        session_factory, engine = configure_backend_db(args.db_url)
+        try:
+            inserted, updated = seed_records(
+                records,
+                session_factory,
+                args.dry_run,
+                category_filter="cosmetic",
+            )
+        finally:
+            engine.dispose()
+        action = "Would insert/update" if args.dry_run else "Inserted/updated"
+        food_count = sum(row["domain"] == "food" for row in records)
+        cosmetic_count = len(records) - food_count
+        print(
+            f"{action}: {inserted} inserted, {updated} updated; "
+            f"CDSCO rules={len(cdsco_records)}, "
+            f"catalog_size={len(records)} (food preserved={food_count}, "
+            f"cosmetic={cosmetic_count})"
+        )
+        for section, count in sorted(section_counts.items()):
+            print(f"Section {section}: {count}")
+        return 0
+
     if not args.fssai_md.is_file():
         parser.error(f"FSSAI Markdown extract not found: {args.fssai_md}")
-    base = read_base_catalog(args.csv.resolve())
+    base = read_catalog_rows(args.csv.resolve(), {FSSAI_SOURCE})
     fssai_records, section_counts = parse_fssai_markdown(args.fssai_md.resolve())
     records = [*base, *fssai_records]
     validate_catalog(records)
