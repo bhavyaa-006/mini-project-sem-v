@@ -3,7 +3,6 @@ from collections.abc import Sequence
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from safescan_engines.data_sources.cache import get_products_by_category
 from safescan_engines.health.cosmetic_score import calculate_cosmetic_score
 from safescan_engines.health.ingredient_matcher import HazardEntry
 from safescan_engines.health.nutri_score import calculate_nutri_score
@@ -40,13 +39,17 @@ def rank_and_explain_alternatives(
     candidates: Sequence[NormalizedProduct],
     catalog: Sequence[HazardEntry] = (),
     limit: int = 3,
+    exact_only_catalog: Sequence[HazardEntry] = (),
 ) -> list[AlternativeRecommendation]:
     if target_health.status != DataStatus.OK:
         return []
 
     recommendations: list[AlternativeRecommendation] = []
     for candidate in candidates:
-        if candidate.barcode == target_product.barcode:
+        if (
+            target_product.barcode is not None
+            and candidate.barcode == target_product.barcode
+        ):
             continue
         if candidate.domain != target_product.domain:
             continue
@@ -98,6 +101,7 @@ def rank_and_explain_alternatives(
                 candidate.ingredients_raw,
                 candidate.ingredients_list,
                 catalog,
+                exact_only_catalog=exact_only_catalog,
             )
             if (
                 candidate_health.status != DataStatus.OK
@@ -153,6 +157,8 @@ def recommend_alternatives(
 ) -> list[AlternativeRecommendation]:
     if target_product.category is None or target_health.status != DataStatus.OK:
         return []
+    from safescan_engines.data_sources.cache import get_products_by_category
+
     candidates = get_products_by_category(
         session,
         category=target_product.category,

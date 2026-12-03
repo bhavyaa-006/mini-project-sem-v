@@ -8,7 +8,7 @@ from sqlalchemy.pool import StaticPool
 from app.db.base import Base
 from app.models import HazardIngredient, Product, Result, Scan, User  # noqa: F401
 from app.services.analysis_service import persist_analysis
-from app.services.engine_adapter import EngineAdapter
+from app.services.engine_adapter import EngineAdapter, get_alternatives
 
 
 @pytest.fixture
@@ -283,3 +283,163 @@ def test_missing_product_data_returns_response_without_error(
     assert response.nutri_score is None
     assert response.safety_score is None
     assert any(warning in point for point in response.negative_points)
+
+
+def _nutrient_data(
+    *,
+    energy: int,
+    sugars: int,
+    saturated_fat: int,
+    sodium: int,
+    fiber: int,
+    protein: int,
+    fvl: int,
+) -> dict:
+    return {
+        "nutriments": {
+            "energy-kcal_100g": energy,
+            "sugars_100g": sugars,
+            "saturated-fat_100g": saturated_fat,
+            "sodium-mg_100g": sodium,
+            "fiber_100g": fiber,
+            "proteins_100g": protein,
+            "fruits-vegetables-nuts_100g": fvl,
+        }
+    }
+
+
+def test_legal_metrology_pass_maps_extracted_fields(db_session):
+    product = _product("Masala Oats", "food", "Oats, spices")
+    db_session.add(product)
+    db_session.flush()
+    label = (
+        "Mfd. by: ABC Foods Pvt. Ltd., Bengaluru - 560064\n"
+        "Consumer Care: 1800-123-4567 / care@abcfoods.in\n"
+        "Net Wt.: 250 g\n"
+        "MFD: 09/2026\n"
+        "BEST BEFORE 9 MONTHS FROM MFD\n"
+        "MRP Rs. 120.00 (Incl. of all taxes)\n"
+        "Batch No: AB123\n"
+        "FSSAI License No. 10012011000000"
+    )
+
+    response = EngineAdapter().analyze_product(
+        db_session,
+        product,
+        scan_id="legal-pass",
+        ocr_text=label,
+    )
+
+    legal = response.legal_metrology
+    assert legal.compliant is True
+    assert legal.mrp == "MRP Rs. 120.00"
+    assert legal.net_quantity == "Net Wt.: 250 g"
+    assert legal.expiry_date == "9 MONTHS FROM MFD"
+    assert legal.manufacture_date == "09/2026"
+    assert legal.batch_number == "AB123"
+    assert legal.manufacturer_name == "ABC Foods Pvt. Ltd."
+    assert legal.manufacturer_address == "Bengaluru - 560064"
+    assert legal.consumer_care_details == (
+        "1800-123-4567 / care@abcfoods.in"
+    )
+    assert legal.fssai_license_number == "10012011000000"
+    assert legal.missing_fields == []
+    assert "All evaluated mandatory declarations passed" in legal.notes
+
+
+def test_legal_metrology_fail_and_dual_mrp_notes(db_session):
+    product = _product("Partial Snack", "food", "Wheat flour")
+    db_session.add(product)
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session,
+        product,
+        scan_id="legal-fail",
+        ocr_text="Net Wt: 8 oz; MRP Rs. 85 and MRP Rs. 90",
+    )
+
+    legal = response.legal_metrology
+    assert legal.compliant is False
+    assert {"net_quantity", "mrp"}.issubset(legal.missing_fields)
+    assert "Failed clauses:" in legal.notes
+    assert "Dual-MRP flag:" in legal.notes
+
+
+def test_legal_metrology_unknown_is_fail_safe_and_explained(db_session):
+    product = _product("Unclear Label", "food", "Oats")
+    db_session.add(product)
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session,
+        product,
+        scan_id="legal-unknown",
+        ocr_text="",
+    )
+
+    legal = response.legal_metrology
+    assert legal.compliant is False
+    assert "mrp" in legal.missing_fields
+    assert "net_quantity" in legal.missing_fields
+    assert "Unverified/unknown fields" in legal.notes
+
+
+def test_neon_style_food_products_rank_and_explain_alternatives(db_session):
+    target = _product(
+        "Masala Noodles",
+        "food",
+        "Wheat flour, palm oil",
+        _nutrient_data(
+            energy=500,
+            sugars=30,
+            saturated_fat=12,
+            sodium=1500,
+            fiber=1,
+            protein=2,
+            fvl=0,
+        ),
+    )
+    target.barcode = "8900000000001"
+    better = _product(
+        "Oats & Millet Mix",
+        "food",
+        "Oats, millet",
+        {
+            **_nutrient_data(
+                energy=100,
+                sugars=1,
+                saturated_fat=0,
+                sodium=50,
+                fiber=8,
+                protein=8,
+                fvl=80,
+            ),
+            "mrp": "₹120",
+            "quantity": "250 g",
+        },
+    )
+    better.barcode = "8900000000002"
+    better.brand = "Indian Harvest"
+    db_session.add_all([target, better])
+    db_session.flush()
+
+    response = EngineAdapter().analyze_product(
+        db_session,
+        target,
+        scan_id="food-alternatives",
+    )
+
+    assert response.alternatives
+    alternative = response.alternatives[0]
+    assert alternative.id == str(better.id)
+    assert alternative.name == "Oats & Millet Mix"
+    assert alternative.brand == "Indian Harvest"
+    assert alternative.category == "food"
+    assert alternative.score > response.score
+    assert alternative.mrp == "₹120"
+    assert alternative.net_quantity == "250 g"
+    assert "Nutri-Score" in alternative.highlight_reason
+    assert "Safer option available" in response.summary
+    assert "Nutri-Score" in response.summary
+    assert get_alternatives(db_session, target)[0].id == str(better.id)

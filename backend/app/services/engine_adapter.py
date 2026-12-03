@@ -1,12 +1,17 @@
 """Replaceable boundary around the processing engines and Neon-backed catalog."""
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
+from safescan_engines.alternatives.recommender import (
+    AlternativeRecommendation,
+    rank_and_explain_alternatives,
+)
 from safescan_engines.health.cosmetic_score import calculate_cosmetic_score
 from safescan_engines.health.ingredient_matcher import (
     HazardEntry,
@@ -15,22 +20,29 @@ from safescan_engines.health.ingredient_matcher import (
 )
 from safescan_engines.health.nutri_score import calculate_nutri_score
 from safescan_engines.health.personal_flags import check_personal_flags
+from safescan_engines.legal_metrology.compliance import evaluate_legal_metrology
+from safescan_engines.legal_metrology.parsers.manufacturer_address import (
+    parse_manufacturer_and_contact,
+)
+from safescan_engines.legal_metrology.parsers.mrp import parse_mrp
 from safescan_engines.schemas import (
+    ComplianceResult,
+    ComplianceStatus,
     DataStatus,
+    HealthResult,
     IngredientHit,
+    NormalizedProduct,
     NutrientProfile,
     ProductDomain,
     SeverityTier,
 )
-
-from app.engines.alternatives.recommender import recommend_alternatives
-from app.engines.legal_metrology.rules import check_legal_metrology
-from app.engines.summary.rule_based_summary import build_summary
+from safescan_engines.summary.rule_based_summary import generate_rule_based_highlights
 from app.models.hazard_ingredient import HazardIngredient
 from app.models.product import Product
 from app.schemas.analysis import (
     AlternativeProduct,
     FlaggedIngredient,
+    LegalMetrology,
     ProductAnalysisResponse,
 )
 
@@ -249,37 +261,358 @@ def _personal_alerts(
     return alerts
 
 
-def _nutri_score(
+def _normalized_product(
     product: Product,
-    flagged: Sequence[FlaggedIngredient],
-) -> tuple[float, Optional[str], bool]:
-    result = calculate_nutri_score(_nutrient_profile_from_off(product.off_data))
-    grade = result.nutri_grade.value if result.nutri_grade is not None else None
-    if result.status != DataStatus.OK or grade not in NUTRI_GRADE_SCORES:
-        return UNAVAILABLE_SCORE, None, False
-    deductions = sum(
-        HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+    ingredients_text: str | None = None,
+) -> NormalizedProduct:
+    domain = ProductDomain(product.category)
+    ingredients_text = (
+        ingredients_text
+        if ingredients_text is not None
+        else product.ingredients_text or ""
     )
-    score = max(0.0, min(100.0, NUTRI_GRADE_SCORES[grade] - deductions))
-    return score, grade, True
+    return NormalizedProduct(
+        barcode=product.barcode,
+        name=product.name,
+        brand=product.brand,
+        domain=domain,
+        category=product.category,
+        ingredients_raw=ingredients_text,
+        ingredients_list=split_ingredients(ingredients_text),
+        nutrients=_nutrient_profile_from_off(product.off_data),
+        source="obf" if domain == ProductDomain.COSMETIC else "off",
+    )
 
 
-def _cosmetic_score(
-    ingredients_text: str,
+def _health_result(
+    product: NormalizedProduct,
+    catalog: Sequence[HazardEntry],
+    exact_only_catalog: Sequence[HazardEntry],
+    personal_alerts: Sequence[str] = (),
+) -> HealthResult:
+    if product.domain == ProductDomain.FOOD:
+        result = calculate_nutri_score(product.nutrients)
+    else:
+        result = calculate_cosmetic_score(
+            product.ingredients_raw,
+            product.ingredients_list,
+            catalog,
+            exact_only_catalog=exact_only_catalog,
+        )
+    return result.model_copy(update={"personal_alerts": list(personal_alerts)})
+
+
+def _api_score(
+    health: HealthResult,
+    domain: ProductDomain,
+    hazard_levels: Sequence[str],
+) -> tuple[float, Optional[str], Optional[float], bool]:
+    if domain == ProductDomain.FOOD:
+        grade = health.nutri_grade.value if health.nutri_grade is not None else None
+        if health.status != DataStatus.OK or grade not in NUTRI_GRADE_SCORES:
+            return UNAVAILABLE_SCORE, None, None, False
+        deductions = sum(
+            HAZARD_SCORE_DEDUCTIONS.get(level, 0.0) for level in hazard_levels
+        )
+        score = max(0.0, min(100.0, NUTRI_GRADE_SCORES[grade] - deductions))
+        return score, grade, None, True
+
+    if health.status != DataStatus.OK or health.cosmetic_score is None:
+        return UNAVAILABLE_SCORE, None, None, False
+    score = float(health.cosmetic_score)
+    return score, None, score, True
+
+
+def _check_by_clause(
+    result: ComplianceResult,
+    clause_id: str,
+):
+    return next(
+        (check for check in result.checks if check.clause_id == clause_id),
+        None,
+    )
+
+
+def _manufacturer_fields(raw_text: str) -> tuple[str | None, str | None]:
+    parsed = parse_manufacturer_and_contact(raw_text)
+    if not parsed.entity_snippet:
+        return None, None
+    declaration = re.sub(
+        r"^(?:Mfd\.?\s*by|Manufactured\s+by|Marketed\s+by|Packed\s+by|Imported\s+by)"
+        r"\s*[:\-]?\s*",
+        "",
+        parsed.entity_snippet,
+        flags=re.IGNORECASE,
+    ).strip(" ,:-")
+    if parsed.pin_code and parsed.pin_code in declaration:
+        pin_index = declaration.find(parsed.pin_code)
+        before_pin = declaration[:pin_index].rstrip(" ,")
+        name, separator, address_prefix = before_pin.partition(",")
+        address_prefix = address_prefix.strip(" ,")
+        if address_prefix:
+            separator = " " if address_prefix.endswith("-") else ", "
+            address = f"{address_prefix}{separator}{parsed.pin_code}"
+        else:
+            address = parsed.pin_code
+        return name.strip(" ,:-") or None, address.strip(" ,") or None
+    name, separator, address = declaration.partition(",")
+    return (
+        name.strip(" ,:-") or None,
+        address.strip(" ,:-") or None if separator else None,
+    )
+
+
+def _legal_metrology(
+    raw_text: str,
+    product_name: str,
+    domain: ProductDomain,
+) -> tuple[LegalMetrology, ComplianceResult]:
+    result = evaluate_legal_metrology(
+        raw_text,
+        domain=domain,
+        product_name=product_name,
+    )
+    manufacturer_name, manufacturer_address = _manufacturer_fields(raw_text)
+    manufacturer = parse_manufacturer_and_contact(raw_text)
+    mrp = parse_mrp(raw_text)
+    labelled_mrp_matches = [
+        value
+        for value in mrp.raw_matches
+        if re.search(r"M\s*\.?\s*R\s*\.?\s*P|MAX\s*\.?\s*RETAIL", value, re.I)
+    ]
+    checks_by_clause = {
+        "6(1)(a)": "manufacturer_name",
+        "6(1)(aa)": "country_of_origin",
+        "6(1)(b)": "product_name",
+        "6(1)(c)": "net_quantity",
+        "6(1)(d)": "manufacture_date",
+        "6(1)(da)": "expiry_date",
+        "6(1)(e)": "mrp",
+        "6(2)": "consumer_care_details",
+        "6(3)": "mrp",
+        "6(8)": "veg_mark",
+    }
+    missing_fields = list(dict.fromkeys(
+        checks_by_clause[check.clause_id]
+        for check in result.checks
+        if check.clause_id in checks_by_clause
+        and check.status != ComplianceStatus.PASS
+    ))
+
+    failed = [
+        check for check in result.checks
+        if check.status == ComplianceStatus.FAIL
+    ]
+    unknown = [
+        check for check in result.checks
+        if check.status == ComplianceStatus.UNKNOWN
+    ]
+    notes: list[str] = []
+    if failed:
+        notes.append(
+            "Failed clauses: "
+            + "; ".join(
+                f"{check.clause_id} {check.title}"
+                + (f" — {check.note}" if check.note else " requires review.")
+                for check in failed
+            )
+        )
+    if unknown:
+        notes.append(
+            "Unverified/unknown fields due to partial or missing label text: "
+            + "; ".join(f"{check.clause_id} {check.title}" for check in unknown)
+            + "."
+        )
+    if result.dual_mrp_detected:
+        notes.append(
+            "Dual-MRP flag: multiple MRP values were detected; verify the package declaration."
+        )
+    if not notes:
+        notes.append("All evaluated mandatory declarations passed.")
+
+    mandatory_clause_ids = {
+        "6(1)(a)", "6(1)(b)", "6(1)(c)", "6(1)(d)",
+        "6(1)(da)", "6(1)(e)", "6(2)", "6(3)",
+    }
+    mandatory_checks = [
+        check for check in result.checks
+        if check.clause_id in mandatory_clause_ids
+    ]
+    compliance_score = (
+        round(
+            sum(check.status == ComplianceStatus.PASS for check in mandatory_checks)
+            / len(mandatory_checks)
+            * 100,
+            1,
+        )
+        if mandatory_checks
+        else None
+    )
+    license_match = re.search(
+        r"(?:FSSAI|Food\s+Safety\s+License|License\s*(?:No\.?|Number))"
+        r"[^\d\n]{0,40}(\d{14})\b",
+        raw_text,
+        re.IGNORECASE,
+    )
+    batch_match = re.search(
+        r"\b(?:Batch|Lot)(?:\s*(?:No\.?|Number))?\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/\-]*)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    legal = LegalMetrology(
+        compliant=result.overall_status == ComplianceStatus.PASS,
+        mrp=", ".join(dict.fromkeys(labelled_mrp_matches or mrp.raw_matches)) or None,
+        net_quantity=(
+            _check_by_clause(result, "6(1)(c)").extracted_value
+            if _check_by_clause(result, "6(1)(c)")
+            else None
+        ),
+        expiry_date=(
+            _check_by_clause(result, "6(1)(da)").extracted_value
+            if _check_by_clause(result, "6(1)(da)")
+            else None
+        ),
+        manufacture_date=(
+            _check_by_clause(result, "6(1)(d)").extracted_value
+            if _check_by_clause(result, "6(1)(d)")
+            else None
+        ),
+        batch_number=batch_match.group(1) if batch_match else None,
+        manufacturer_name=manufacturer_name,
+        manufacturer_address=manufacturer_address,
+        consumer_care_details=" / ".join(
+            value for value in (
+                manufacturer.consumer_care_phone,
+                manufacturer.consumer_care_email,
+            )
+            if value
+        ) or None,
+        country_of_origin=manufacturer.country_of_origin,
+        fssai_license_number=license_match.group(1) if license_match else None,
+        missing_fields=missing_fields,
+        compliance_score=compliance_score,
+        notes=" ".join(notes),
+    )
+    return legal, result
+
+
+def _ingredient_hits(
     ingredients: list[str],
     catalog: Sequence[HazardEntry],
     exact_only_catalog: Sequence[HazardEntry],
-) -> tuple[float, Optional[float], bool]:
-    result = calculate_cosmetic_score(
-        ingredients_text,
-        ingredients,
-        catalog,
+    domain: ProductDomain,
+) -> list[IngredientHit]:
+    return _merge_hits(
+        match_ingredients(ingredients, catalog, domain=domain),
+        match_ingredients(
+            ingredients,
+            exact_only_catalog,
+            domain=domain,
+            allow_fuzzy=False,
+        ),
+    )
+
+
+def _off_label_value(raw_off_data: object, *keys: str) -> str | None:
+    data = _read_off_data(raw_off_data)
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+def _normalized_signature(product: NormalizedProduct) -> tuple[object, ...]:
+    return (
+        product.barcode,
+        product.name,
+        product.brand,
+        product.domain,
+    )
+
+
+def _rank_and_map_alternatives(
+    db: Session,
+    product: Product,
+    target: NormalizedProduct,
+    target_health: HealthResult,
+    target_score: float,
+    catalog: Sequence[HazardEntry],
+    exact_only_catalog: Sequence[HazardEntry],
+) -> tuple[list[AlternativeRecommendation], list[AlternativeProduct]]:
+    rows = (
+        db.query(Product)
+        .filter(
+            Product.category == product.category,
+            Product.id != product.id,
+        )
+        .all()
+    )
+    candidates = [_normalized_product(row) for row in rows]
+    recommendations = rank_and_explain_alternatives(
+        target,
+        target_health,
+        candidates,
+        catalog=catalog,
+        limit=max(3, len(candidates)),
         exact_only_catalog=exact_only_catalog,
     )
-    if result.status != DataStatus.OK or result.cosmetic_score is None:
-        return UNAVAILABLE_SCORE, None, False
-    score = float(result.cosmetic_score)
-    return score, score, True
+    rows_by_signature: dict[tuple[object, ...], list[Product]] = {}
+    for row, candidate in zip(rows, candidates):
+        rows_by_signature.setdefault(_normalized_signature(candidate), []).append(row)
+
+    alternatives: list[AlternativeProduct] = []
+    selected_recommendations: list[AlternativeRecommendation] = []
+    for recommendation in recommendations:
+        signature = _normalized_signature(recommendation.product)
+        matching_rows = rows_by_signature.get(signature, [])
+        if not matching_rows:
+            continue
+        candidate_row = matching_rows.pop(0)
+        candidate_hits = _ingredient_hits(
+            recommendation.product.ingredients_list,
+            catalog,
+            exact_only_catalog,
+            recommendation.product.domain,
+        )
+        candidate_score, _, _, score_available = _api_score(
+            recommendation.health,
+            recommendation.product.domain,
+            [hit.severity.value for hit in candidate_hits],
+        )
+        if not score_available or candidate_score <= target_score:
+            continue
+        alternatives.append(
+            AlternativeProduct(
+                id=str(candidate_row.id),
+                name=candidate_row.name,
+                brand=candidate_row.brand or "",
+                category=candidate_row.category,
+                score=round(candidate_score, 1),
+                rating_tier=_rating_tier(candidate_score),
+                highlight_reason="; ".join(recommendation.why_reasons)
+                or "Higher health score",
+                mrp=_off_label_value(
+                    candidate_row.off_data,
+                    "mrp",
+                    "mrp_display",
+                    "max_retail_price",
+                    "price",
+                ),
+                net_quantity=_off_label_value(
+                    candidate_row.off_data,
+                    "quantity",
+                    "product_quantity",
+                ),
+                image_url=candidate_row.image_url,
+            )
+        )
+        selected_recommendations.append(recommendation)
+        if len(alternatives) == 3:
+            break
+    return selected_recommendations, alternatives
 
 
 def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
@@ -318,15 +651,11 @@ class EngineAdapter:
             hazard_records,
             domain,
         )
-        exact_only_hits = match_ingredients(
+        hits = _ingredient_hits(
             ingredient_list,
+            catalog,
             exact_only_catalog,
-            domain=domain,
-            allow_fuzzy=False,
-        )
-        hits = _merge_hits(
-            match_ingredients(ingredient_list, catalog, domain=domain),
-            exact_only_hits,
+            domain,
         )
         flagged = _map_hazard_hits(hits, records_by_name)
         personal_alerts = _personal_alerts(
@@ -336,29 +665,38 @@ class EngineAdapter:
             user_allergies,
             user_ingredient_preferences,
         )
+        normalized_product = _normalized_product(product, ingredients_text)
+        health = _health_result(
+            normalized_product,
+            catalog,
+            exact_only_catalog,
+            personal_alerts,
+        )
+        score, nutri_score, safety_score, score_available = _api_score(
+            health,
+            domain,
+            [item.hazard_level for item in flagged],
+        )
+        unavailable_message = (
+            "Nutri-Score unavailable because required nutrition values are missing."
+            if domain == ProductDomain.FOOD
+            else "Cosmetic safety score unavailable because ingredient data is missing."
+        )
 
-        if domain == ProductDomain.FOOD:
-            score, nutri_score, score_available = _nutri_score(product, flagged)
-            safety_score = None
-            unavailable_message = (
-                "Nutri-Score unavailable because required nutrition values are missing."
-            )
-        else:
-            score, safety_score, score_available = _cosmetic_score(
-                ingredients_text,
-                ingredient_list,
-                catalog,
-                exact_only_catalog,
-            )
-            nutri_score = None
-            unavailable_message = (
-                "Cosmetic safety score unavailable because ingredient data is missing."
-            )
-
-        # TODO(engine-hook): legal_metrology
-        legal_metrology = check_legal_metrology(ocr_text or "", product.category)
-        # TODO(engine-hook): alternatives
-        alternatives = recommend_alternatives(db, product, score)
+        legal_metrology, compliance = _legal_metrology(
+            ocr_text or "",
+            product.name,
+            domain,
+        )
+        ranked_alternatives, alternatives = _rank_and_map_alternatives(
+            db,
+            product,
+            normalized_product,
+            health,
+            score,
+            catalog,
+            exact_only_catalog,
+        )
 
         positive_points: List[str] = []
         negative_points: List[str] = []
@@ -385,8 +723,14 @@ class EngineAdapter:
         if score_available and score < 25:
             negative_points.append("Very low health score — consider a healthier alternative.")
 
-        # TODO(engine-hook): rule_based_summary
-        summary = build_summary(product.name, score, flagged, legal_metrology)
+        summary = " ".join(
+            generate_rule_based_highlights(
+                normalized_product,
+                health,
+                compliance,
+                ranked_alternatives,
+            )
+        )
         tier = _rating_tier(score)
         return ProductAnalysisResponse(
             scan_id=scan_id,
@@ -434,27 +778,38 @@ def _rating_label(tier: str) -> str:
 
 
 def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
-    # TODO(engine-hook): alternatives
-    rows = (
-        db.query(Product)
-        .filter(
-            Product.category == product.category,
-            Product.id != product.id,
-        )
-        .order_by(Product.health_score.desc())
-        .limit(5)
+    domain = ProductDomain(product.category)
+    hazard_records = (
+        db.query(HazardIngredient)
+        .filter(HazardIngredient.category == domain.value)
+        .order_by(HazardIngredient.name)
         .all()
     )
-    return [
-        AlternativeProduct(
-            id=str(candidate.id),
-            name=candidate.name,
-            brand=candidate.brand or "",
-            category=candidate.category,
-            score=round(candidate.health_score or 0, 1),
-            rating_tier=_rating_tier(candidate.health_score or 0),
-            highlight_reason=f"Score: {round(candidate.health_score or 0)}",
-            image_url=candidate.image_url,
-        )
-        for candidate in rows
-    ]
+    catalog, exact_only_catalog, _ = _hazard_catalog(hazard_records, domain)
+    normalized_product = _normalized_product(product)
+    hits = _ingredient_hits(
+        normalized_product.ingredients_list,
+        catalog,
+        exact_only_catalog,
+        domain,
+    )
+    health = _health_result(
+        normalized_product,
+        catalog,
+        exact_only_catalog,
+    )
+    score, _, _, _ = _api_score(
+        health,
+        domain,
+        [hit.severity.value for hit in hits],
+    )
+    _, alternatives = _rank_and_map_alternatives(
+        db,
+        product,
+        normalized_product,
+        health,
+        score,
+        catalog,
+        exact_only_catalog,
+    )
+    return alternatives
