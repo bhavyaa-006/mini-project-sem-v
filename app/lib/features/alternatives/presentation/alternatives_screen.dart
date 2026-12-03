@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/network/api_exception.dart';
 import '../../../core/router/routes.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_typography.dart';
@@ -45,8 +46,10 @@ class AlternativesScreen extends ConsumerWidget {
       ),
       body: alternatives.when(
         loading: () => const _AlternativesSkeleton(),
-        error: (_, __) => ErrorState(
-          message: 'Alternatives could not be loaded.',
+        error: (error, _) => ErrorState(
+          message: error is ApiException
+              ? error.message
+              : 'Alternatives could not be loaded.',
           onRetry: () =>
               ref.invalidate(alternativesProvider(productId ?? 'all')),
         ),

@@ -23,8 +23,8 @@ void main() {
     });
   });
 
-  test('mock auth provider signs in, persists fake token, and logs out', () async {
-    final storage = MockAppStorage(onboardingSeen: true, signedIn: false);
+  test('auth provider signs in and logs out with the injected test repository', () async {
+    final storage = MockAppStorage(onboardingSeen: true);
     final container = ProviderContainer(overrides: [
       appStorageProvider.overrideWithValue(storage),
       authRepositoryProvider.overrideWithValue(const MockAuthRepository()),
@@ -35,16 +35,17 @@ void main() {
     await notifier.login(const AuthCredentials(email: 'user@example.com', password: 'Longpass1'));
 
     expect(container.read(authProvider).status, AuthStatus.signedIn);
-    expect(await storage.read(AppStorageKeys.mockAuthToken), 'MOCK_FAKE_TOKEN_not_real');
+    expect(await storage.read(AppStorageKeys.authUser), isNotNull);
 
     await notifier.logout();
 
     expect(container.read(authProvider).status, AuthStatus.signedOut);
-    expect(await storage.read(AppStorageKeys.mockAuthToken), isNull);
+    expect(await storage.read(AppStorageKeys.accessToken), isNull);
+    expect(await storage.read(AppStorageKeys.authUser), isNull);
   });
 
   test('wrong mock credentials produce a friendly error', () async {
-    final storage = MockAppStorage(onboardingSeen: true, signedIn: false);
+    final storage = MockAppStorage(onboardingSeen: true);
     final container = ProviderContainer(overrides: [
       appStorageProvider.overrideWithValue(storage),
       authRepositoryProvider.overrideWithValue(const MockAuthRepository()),

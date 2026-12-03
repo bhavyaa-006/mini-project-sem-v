@@ -152,7 +152,7 @@ class IngredientDetailScreen extends ConsumerWidget {
                             const SizedBox(height: AppSpacing.sm),
                             if (ingredient.warnings.isEmpty)
                               Text(
-                                'No additional mock warnings.',
+                                'No additional warnings.',
                                 style: AppTypography.bodySmall,
                               )
                             else

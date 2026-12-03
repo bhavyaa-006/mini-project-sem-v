@@ -167,7 +167,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         pageBuilder: (context, state) => _transition(
           context,
           state,
-          ReportScreen(productId: state.pathParameters['id'] ?? ''),
+          ReportScreen(scanId: state.pathParameters['id'] ?? ''),
         ),
       ),
       if (kDebugMode) ...<RouteBase>[

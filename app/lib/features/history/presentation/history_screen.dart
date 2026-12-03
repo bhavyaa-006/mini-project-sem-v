@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/router/routes.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_spacing.dart';
+import '../../../core/config/repository_config.dart';
+import '../../../core/network/api_exception.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../shared/widgets/app_card.dart';
 import '../../../shared/widgets/empty_state.dart';
@@ -38,9 +40,7 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
           context: context,
           builder: (context) => AlertDialog(
             title: const Text('Clear all history?'),
-            content: const Text(
-              'This removes every mock scan from your history.',
-            ),
+            content: const Text('This removes every scan from your history.'),
             actions: <Widget>[
               TextButton(
                 onPressed: () => Navigator.pop(context, false),
@@ -56,8 +56,21 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
         false;
     if (!confirmed) return;
 
-    await ref.read(historyRepositoryProvider).clearHistory();
-    ref.invalidate(historyProvider);
+    try {
+      await ref.read(historyRepositoryProvider).clearHistory();
+      ref.invalidate(historyProvider);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error is ApiException
+                ? error.message
+                : 'History could not be cleared.',
+          ),
+        ),
+      );
+    }
   }
 
   @override
@@ -84,8 +97,10 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
       body: SafeArea(
         child: history.when(
           loading: () => const _HistorySkeleton(),
-          error: (_, __) => ErrorState(
-            message: 'History could not be loaded.',
+          error: (error, _) => ErrorState(
+            message: error is ApiException
+                ? error.message
+                : 'History could not be loaded.',
             onRetry: () => ref.invalidate(historyProvider),
           ),
           data: (items) {
@@ -173,25 +188,43 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
               child: const Icon(Icons.delete_outline, color: AppColors.white),
             ),
             onDismissed: (_) async {
-              await ref
-                  .read(historyRepositoryProvider)
-                  .deleteHistoryItem(item.id);
-              ref.invalidate(historyProvider);
-              if (!mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: const Text('Scan removed'),
-                  action: SnackBarAction(
-                    label: 'Undo',
-                    onPressed: () async {
-                      await ref
-                          .read(historyRepositoryProvider)
-                          .addHistoryItem(item);
-                      ref.invalidate(historyProvider);
-                    },
+              final isMock =
+                  ref.read(repositoryModeProvider) == RepositoryMode.mock;
+              try {
+                await ref
+                    .read(historyRepositoryProvider)
+                    .deleteHistoryItem(item.id);
+                ref.invalidate(historyProvider);
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: const Text('Scan removed'),
+                    action: isMock
+                        ? SnackBarAction(
+                            label: 'Undo',
+                            onPressed: () async {
+                              await ref
+                                  .read(historyRepositoryProvider)
+                                  .addHistoryItem(item);
+                              ref.invalidate(historyProvider);
+                            },
+                          )
+                        : null,
                   ),
-                ),
-              );
+                );
+              } catch (error) {
+                ref.invalidate(historyProvider);
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      error is ApiException
+                          ? error.message
+                          : 'The scan could not be removed.',
+                    ),
+                  ),
+                );
+              }
             },
             child: _HistoryTile(item: item),
           ),
@@ -256,12 +289,7 @@ class _HistoryTile extends StatelessWidget {
 
     return AppCard(
       onTap: () {
-        final id = switch (item.product.barcode) {
-          '890100100001' => 'mock-food-good',
-          '890100100004' => 'mock-cosmetic-flagged',
-          '890100100003' => 'mock-cosmetic-good',
-          _ => 'mock-food-good',
-        };
+        final id = item.resultId ?? item.id;
         context.push(AppRoutes.productResultPath(id));
       },
       child: Row(

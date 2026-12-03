@@ -8,7 +8,6 @@ enum AppStartDestination { onboarding, login, home }
 abstract interface class AppStartService {
   Future<AppStartDestination> getDestination();
   Future<void> completeOnboarding();
-  Future<void> setMockSignedIn(bool value);
 }
 
 class StorageAppStartService implements AppStartService {
@@ -21,15 +20,15 @@ class StorageAppStartService implements AppStartService {
     final onboardingSeen = await storage.read(AppStorageKeys.onboardingSeen);
     if (onboardingSeen != 'true') return AppStartDestination.onboarding;
 
-    final signedIn = await storage.read(AppStorageKeys.mockSignedIn);
-    return signedIn == 'true' ? AppStartDestination.home : AppStartDestination.login;
+    final token = await storage.read(AppStorageKeys.accessToken);
+    return token == null || token.isEmpty
+        ? AppStartDestination.login
+        : AppStartDestination.home;
   }
 
   @override
-  Future<void> completeOnboarding() => storage.write(AppStorageKeys.onboardingSeen, 'true');
-
-  @override
-  Future<void> setMockSignedIn(bool value) => storage.write(AppStorageKeys.mockSignedIn, value.toString());
+  Future<void> completeOnboarding() =>
+      storage.write(AppStorageKeys.onboardingSeen, 'true');
 
   static String routeFor(AppStartDestination destination) {
     switch (destination) {

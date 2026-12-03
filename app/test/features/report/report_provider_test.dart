@@ -12,9 +12,9 @@ class TestReportRepository implements ReportRepository {
   final bool fail;
 
   @override
-  Future<File> generateSampleReport(String productId) async {
+  Future<File> downloadPdf(String scanId) async {
     if (fail) throw Exception('MOCK report failure');
-    await file.writeAsString('SAMPLE $productId');
+    await file.writeAsString('SAMPLE $scanId');
     return file;
   }
 }
@@ -26,7 +26,13 @@ void main() {
       if (await temp.exists()) await temp.delete();
     });
 
-    final container = ProviderContainer(overrides: [reportRepositoryProvider.overrideWithValue(TestReportRepository(file: temp))]);
+    final container = ProviderContainer(
+      overrides: [
+        reportRepositoryProvider.overrideWithValue(
+          TestReportRepository(file: temp),
+        ),
+      ],
+    );
     addTearDown(container.dispose);
 
     await container.read(reportProvider.notifier).generate('mock-food-good');
@@ -36,12 +42,20 @@ void main() {
   });
 
   test('report state exposes friendly error and can reset', () async {
-    final temp = File('${Directory.systemTemp.path}/safe_scan_report_error_test.txt');
+    final temp = File(
+      '${Directory.systemTemp.path}/safe_scan_report_error_test.txt',
+    );
     addTearDown(() async {
       if (await temp.exists()) await temp.delete();
     });
 
-    final container = ProviderContainer(overrides: [reportRepositoryProvider.overrideWithValue(TestReportRepository(file: temp, fail: true))]);
+    final container = ProviderContainer(
+      overrides: [
+        reportRepositoryProvider.overrideWithValue(
+          TestReportRepository(file: temp, fail: true),
+        ),
+      ],
+    );
     addTearDown(container.dispose);
 
     await container.read(reportProvider.notifier).generate('mock-food-good');

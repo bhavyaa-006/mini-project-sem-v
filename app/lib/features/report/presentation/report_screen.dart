@@ -12,9 +12,9 @@ import '../providers/report_provider.dart';
 import 'pdf_actions_button.dart';
 
 class ReportScreen extends ConsumerWidget {
-  const ReportScreen({required this.productId, super.key});
+  const ReportScreen({required this.scanId, super.key});
 
-  final String productId;
+  final String scanId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -43,7 +43,7 @@ class ReportScreen extends ConsumerWidget {
                       Text('Report summary', style: AppTypography.headline),
                       const SizedBox(height: AppSpacing.sm),
                       Text(
-                        'The real PDF contract is not confirmed. This screen creates a clearly labelled SAMPLE text file.',
+                        'Download or share the PDF report for this saved scan.',
                         style: AppTypography.bodySmall,
                       ),
                       const SizedBox(height: AppSpacing.lg),
@@ -93,7 +93,7 @@ class ReportScreen extends ConsumerWidget {
                               ),
                               const SizedBox(height: AppSpacing.md),
                               Text(
-                                'Preparing sample report...',
+                                'Downloading PDF report...',
                                 style: AppTypography.body,
                               ),
                               const SizedBox(height: AppSpacing.sm),
@@ -119,7 +119,7 @@ class ReportScreen extends ConsumerWidget {
                                 icon: Icons.refresh,
                                 onPressed: () => ref
                                     .read(reportProvider.notifier)
-                                    .generate(productId),
+                                    .generate(scanId),
                               ),
                             ],
                           ),
@@ -140,7 +140,7 @@ class ReportScreen extends ConsumerWidget {
                                     const SizedBox(width: AppSpacing.sm),
                                     Expanded(
                                       child: Text(
-                                        'Sample report ready',
+                                        'PDF report ready',
                                         style: AppTypography.title,
                                       ),
                                     ),
@@ -155,7 +155,7 @@ class ReportScreen extends ConsumerWidget {
                                 ),
                                 const SizedBox(height: AppSpacing.md),
                               ],
-                              PdfActionsButton(productId: productId),
+                              PdfActionsButton(scanId: scanId),
                             ],
                           ),
                         ),

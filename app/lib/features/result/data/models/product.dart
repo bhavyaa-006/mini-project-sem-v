@@ -13,8 +13,10 @@ class Product {
     required this.brand,
     required this.category,
     this.imageUrl,
+    this.id,
   });
 
+  final String? id;
   final String barcode;
   final String name;
   final String brand;
@@ -22,4 +24,27 @@ class Product {
   final String? imageUrl;
 
   bool get isFood => category == ProductCategory.food;
+
+  factory Product.fromJson(Map<String, dynamic> json) => Product(
+    id: json['id']?.toString(),
+    barcode: json['barcode']?.toString() ?? '',
+    name: json['name']?.toString() ?? '',
+    brand: json['brand']?.toString() ?? '',
+    category: _categoryFromJson(json['category']),
+    imageUrl: json['image_url']?.toString(),
+  );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'barcode': barcode.isEmpty ? null : barcode,
+    'name': name,
+    'brand': brand,
+    'category': category.name,
+    'image_url': imageUrl,
+  };
 }
+
+ProductCategory _categoryFromJson(Object? value) =>
+    value?.toString().toLowerCase() == 'cosmetic'
+    ? ProductCategory.cosmetic
+    : ProductCategory.food;

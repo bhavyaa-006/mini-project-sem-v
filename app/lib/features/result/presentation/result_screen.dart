@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/router/routes.dart';
+import '../../../core/network/api_exception.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_radius.dart';
 import '../../../core/theme/app_spacing.dart';
@@ -65,10 +66,12 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
 
     return result.when(
       loading: () => const Scaffold(body: SafeArea(child: _ResultSkeleton())),
-      error: (_, __) => Scaffold(
+      error: (error, _) => Scaffold(
         appBar: AppBar(title: const Text('Product result')),
         body: ErrorState(
-          message: 'The product result could not be loaded.',
+          message: error is ApiException
+              ? error.message
+              : 'The product result could not be loaded.',
           onRetry: () => ref.invalidate(scanResultProvider(widget.id)),
         ),
       ),
@@ -506,7 +509,7 @@ class _ActionBar extends StatelessWidget {
           final actions = <Widget>[
             TextButton.icon(
               onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Saved to mock history')),
+                const SnackBar(content: Text('This scan is saved in history.')),
               ),
               icon: const Icon(Icons.bookmark_border),
               label: const Text('Save'),
@@ -517,8 +520,11 @@ class _ActionBar extends StatelessWidget {
               label: const Text('Report'),
             ),
             TextButton.icon(
-              onPressed: () =>
-                  context.push(AppRoutes.alternativesPath(result.id)),
+              onPressed: () => context.push(
+                AppRoutes.alternativesPath(
+                  result.product.id ?? result.product.barcode,
+                ),
+              ),
               icon: const Icon(Icons.compare_arrows),
               label: const Text('Alternatives'),
             ),

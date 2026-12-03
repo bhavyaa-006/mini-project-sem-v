@@ -9,7 +9,7 @@ abstract interface class AppStorage {
 
 class SecureAppStorage implements AppStorage {
   SecureAppStorage({FlutterSecureStorage? storage})
-      : _storage = storage ?? const FlutterSecureStorage();
+    : _storage = storage ?? const FlutterSecureStorage();
 
   final FlutterSecureStorage _storage;
 
@@ -17,18 +17,18 @@ class SecureAppStorage implements AppStorage {
   Future<String?> read(String key) => _storage.read(key: key);
 
   @override
-  Future<void> write(String key, String value) => _storage.write(key: key, value: value);
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
 
   @override
   Future<void> delete(String key) => _storage.delete(key: key);
 }
 
 class MockAppStorage implements AppStorage {
-  MockAppStorage({bool onboardingSeen = false, bool signedIn = false})
-      : _values = <String, String>{
-          AppStorageKeys.onboardingSeen: onboardingSeen ? 'true' : 'false',
-          AppStorageKeys.mockSignedIn: signedIn ? 'true' : 'false',
-        };
+  MockAppStorage({bool onboardingSeen = false})
+    : _values = <String, String>{
+        AppStorageKeys.onboardingSeen: onboardingSeen ? 'true' : 'false',
+      };
 
   final Map<String, String> _values;
 
@@ -44,8 +44,8 @@ class MockAppStorage implements AppStorage {
 
 abstract final class AppStorageKeys {
   static const onboardingSeen = 'onboarding_seen';
-  static const mockSignedIn = 'mock_signed_in';
-  static const mockAuthToken = 'mock_auth_token';
+  static const accessToken = 'access_token';
+  static const authUser = 'auth_user';
 }
 
 final appStorageProvider = Provider<AppStorage>((ref) => SecureAppStorage());

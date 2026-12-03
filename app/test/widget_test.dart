@@ -18,14 +18,14 @@ import 'package:safescan_app/shared/widgets/skeleton_loader.dart';
 
 void main() {
   test('First launch routes to onboarding', () async {
-    final storage = MockAppStorage(onboardingSeen: false, signedIn: false);
+    final storage = MockAppStorage(onboardingSeen: false);
     final service = StorageAppStartService(storage);
 
     expect(await service.getDestination(), AppStartDestination.onboarding);
   });
 
   test('Completing onboarding saves the seen flag', () async {
-    final storage = MockAppStorage(onboardingSeen: false, signedIn: false);
+    final storage = MockAppStorage(onboardingSeen: false);
     final service = StorageAppStartService(storage);
 
     await service.completeOnboarding();
@@ -34,14 +34,15 @@ void main() {
   });
 
   test('Seen onboarding and signed-out routes to login', () async {
-    final storage = MockAppStorage(onboardingSeen: true, signedIn: false);
+    final storage = MockAppStorage(onboardingSeen: true);
     final service = StorageAppStartService(storage);
 
     expect(await service.getDestination(), AppStartDestination.login);
   });
 
   test('Seen onboarding and signed-in routes to home', () async {
-    final storage = MockAppStorage(onboardingSeen: true, signedIn: true);
+    final storage = MockAppStorage(onboardingSeen: true);
+    await storage.write(AppStorageKeys.accessToken, 'test-access-token');
     final service = StorageAppStartService(storage);
 
     expect(await service.getDestination(), AppStartDestination.home);

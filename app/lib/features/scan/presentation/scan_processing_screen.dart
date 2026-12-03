@@ -244,7 +244,7 @@ class _NotFoundView extends ConsumerWidget {
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 Text(
-                  'We could not find this barcode in the mock catalogue.',
+                  'We could not find a product for this barcode.',
                   style: AppTypography.body,
                   textAlign: TextAlign.center,
                 ),
