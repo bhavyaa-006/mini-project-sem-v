@@ -21,10 +21,13 @@ from safescan_engines.health.ingredient_matcher import (
 from safescan_engines.health.nutri_score import calculate_nutri_score
 from safescan_engines.health.personal_flags import check_personal_flags
 from safescan_engines.legal_metrology.compliance import evaluate_legal_metrology
+from safescan_engines.legal_metrology.parsers.expiry_date import parse_dates
 from safescan_engines.legal_metrology.parsers.manufacturer_address import (
     parse_manufacturer_and_contact,
 )
 from safescan_engines.legal_metrology.parsers.mrp import parse_mrp
+from safescan_engines.legal_metrology.parsers.net_quantity import parse_net_quantity
+from safescan_engines.ocr.field_extractor import extract_label_fields
 from safescan_engines.schemas import (
     ComplianceResult,
     ComplianceStatus,
@@ -43,6 +46,7 @@ from app.schemas.analysis import (
     AlternativeProduct,
     FlaggedIngredient,
     LegalMetrology,
+    LegalMetrologyCheck,
     ProductAnalysisResponse,
 )
 
@@ -61,6 +65,69 @@ def _read_off_data(raw: object) -> Mapping[str, object]:
     except json.JSONDecodeError:
         return {}
     return parsed if isinstance(parsed, Mapping) else {}
+
+
+def _off_text(raw_off_data: object, *keys: str) -> str | None:
+    data = _read_off_data(raw_off_data)
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+def _product_name(product: Product) -> str | None:
+    return (
+        product.name.strip()
+        if isinstance(product.name, str) and product.name.strip()
+        else _off_text(product.off_data, "product_name", "product_name_en")
+    )
+
+
+def _product_brand(product: Product) -> str | None:
+    return (
+        product.brand.strip()
+        if isinstance(product.brand, str) and product.brand.strip()
+        else _off_text(product.off_data, "brands", "brand")
+    )
+
+
+def _product_category(product: Product) -> str | None:
+    data = _read_off_data(product.off_data)
+    values = (product.category, data.get("category"), data.get("product_category"))
+    for value in values:
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in {"food", "cosmetic", "cosmetics"}:
+                return "cosmetic" if normalized == "cosmetics" else normalized
+    categories = data.get("categories")
+    if isinstance(categories, str) and categories.strip().casefold() in {
+        "food",
+        "cosmetic",
+        "cosmetics",
+    }:
+        return "cosmetic" if categories.strip().casefold() == "cosmetics" else "food"
+    return None
+
+
+def _product_domain(product: Product) -> ProductDomain | None:
+    category = _product_category(product)
+    return ProductDomain(category) if category else None
+
+
+def _product_image_url(product: Product) -> str | None:
+    return (
+        product.image_url.strip()
+        if isinstance(product.image_url, str) and product.image_url.strip()
+        else _off_text(
+            product.off_data,
+            "image_url",
+            "image_front_url",
+            "image_front_small_url",
+        )
+    )
 
 
 def _number(data: Mapping[str, object], *keys: str) -> float | None:
@@ -82,64 +149,121 @@ def _nutrient_profile_from_off(raw_off_data: object) -> NutrientProfile | None:
     if not isinstance(nutriments, Mapping):
         return None
 
-    energy_kcal = _number(
-        nutriments,
-        "energy-kcal_100g",
-        "energy_kcal_100g",
-        "energy-kcal",
-        "energy_kcal",
-    )
-    if energy_kcal is None:
-        energy_kj = _number(
-            nutriments,
-            "energy-kj_100g",
-            "energy_kj_100g",
-            "energy_100g",
-            "energy-kj",
-            "energy",
-        )
-        if energy_kj is not None:
-            energy_kcal = energy_kj / 4.184
-
-    sodium_mg = _number(nutriments, "sodium-mg_100g", "sodium_mg_100g")
-    if sodium_mg is None:
-        sodium_g = _number(nutriments, "sodium_100g", "sodium")
-        if sodium_g is not None:
-            sodium_mg = sodium_g * 1000
-        else:
-            salt_g = _number(nutriments, "salt_100g", "salt")
-            if salt_g is not None:
-                sodium_mg = salt_g * 1000 / 2.5
-
+    facts = _nutrition_facts(nutriments)
     fvl_percent = _number(
         nutriments,
         "fruits-vegetables-nuts_100g",
         "fruits_vegetables_nuts_100g",
         "fruits-vegetables-nuts-estimate_100g",
+        "fruits-vegetables-legumes_100g",
     )
     if fvl_percent is not None:
         fvl_percent = min(100.0, fvl_percent)
 
     return NutrientProfile(
-        energy_kcal=energy_kcal,
-        sugars_g=_number(nutriments, "sugars_100g", "sugar_100g", "sugars"),
-        saturated_fat_g=_number(
-            nutriments,
-            "saturated-fat_100g",
-            "saturated_fat_100g",
-            "saturated-fat",
-        ),
-        sodium_mg=sodium_mg,
-        fiber_g=_number(nutriments, "fiber_100g", "fiber"),
-        protein_g=_number(
-            nutriments,
-            "proteins_100g",
-            "protein_100g",
-            "proteins",
-            "protein",
-        ),
+        energy_kcal=facts.get("energy_kcal"),
+        sugars_g=facts.get("sugars_g"),
+        saturated_fat_g=facts.get("saturated_fat_g"),
+        sodium_mg=facts.get("sodium_mg"),
+        fiber_g=facts.get("fiber_g"),
+        protein_g=facts.get("protein_g"),
         fvl_percent=fvl_percent,
     )
+
+
+def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
+    """Return recognized OFF nutrients per 100 g in consistent units."""
+    facts: dict[str, float] = {}
+
+    def add(name: str, *keys: str, factor: float = 1.0) -> float | None:
+        value = _number(nutriments, *keys)
+        if value is not None:
+            facts[name] = value * factor
+        return facts.get(name)
+
+    energy_kcal = add(
+        "energy_kcal",
+        "energy-kcal_100g",
+        "energy_kcal_100g",
+        "energy-kcal",
+        "energy_kcal",
+    )
+    energy_kj = add(
+        "energy_kj",
+        "energy-kj_100g",
+        "energy_kj_100g",
+        "energy_100g",
+        "energy-kj",
+        "energy",
+    )
+    if energy_kcal is None and energy_kj is not None:
+        energy_kcal = round(energy_kj / 4.184, 3)
+        facts["energy_kcal"] = energy_kcal
+    elif energy_kj is None and energy_kcal is not None:
+        energy_kj = round(energy_kcal * 4.184, 3)
+        facts["energy_kj"] = energy_kj
+
+    add("fat_g", "fat_100g", "total-fat_100g", "fat")
+    add(
+        "saturated_fat_g",
+        "saturated-fat_100g",
+        "saturated_fat_100g",
+        "saturated-fat",
+    )
+    add("trans_fat_g", "trans-fat_100g", "trans_fat_100g", "trans-fat")
+    add(
+        "carbohydrates_g",
+        "carbohydrates_100g",
+        "carbohydrate_100g",
+        "carbohydrates",
+        "carbohydrate",
+    )
+    add("sugars_g", "sugars_100g", "sugar_100g", "sugars", "sugar")
+    add(
+        "added_sugars_g",
+        "added-sugars_100g",
+        "added_sugars_100g",
+        "added-sugars",
+    )
+    add("fiber_g", "fiber_100g", "fibers_100g", "fiber", "fibers")
+    add("protein_g", "proteins_100g", "protein_100g", "proteins", "protein")
+
+    sodium_mg = add(
+        "sodium_mg",
+        "sodium-mg_100g",
+        "sodium_mg_100g",
+        "sodium-mg",
+        "sodium_mg",
+    )
+    if sodium_mg is None:
+        sodium_mg = add("sodium_mg", "sodium_100g", "sodium", factor=1000.0)
+    salt_g = add("salt_g", "salt_100g", "salt")
+    if salt_g is None and sodium_mg is not None:
+        salt_g = sodium_mg * 2.5 / 1000
+        facts["salt_g"] = salt_g
+    if sodium_mg is None and salt_g is not None:
+        sodium_mg = salt_g * 1000 / 2.5
+        facts["sodium_mg"] = sodium_mg
+
+    for nutrient, keys in {
+        "cholesterol_mg": ("cholesterol-mg_100g", "cholesterol_mg_100g"),
+        "potassium_mg": ("potassium-mg_100g", "potassium_mg_100g"),
+        "calcium_mg": ("calcium-mg_100g", "calcium_mg_100g"),
+        "iron_mg": ("iron-mg_100g", "iron_mg_100g"),
+        "vitamin_c_mg": ("vitamin-c-mg_100g", "vitamin_c_mg_100g"),
+    }.items():
+        add(nutrient, *keys)
+    fvl_percent = _number(
+        nutriments,
+        "fruits-vegetables-nuts_100g",
+        "fruits_vegetables_nuts_100g",
+        "fruits-vegetables-nuts-estimate_100g",
+        "fruits-vegetables-legumes_100g",
+    )
+    if fvl_percent is not None:
+        facts["fvl_percent"] = min(100.0, fvl_percent)
+
+    return facts
 
 
 def _profile_terms(values: object) -> list[str]:
@@ -265,7 +389,9 @@ def _normalized_product(
     product: Product,
     ingredients_text: str | None = None,
 ) -> NormalizedProduct:
-    domain = ProductDomain(product.category)
+    domain = _product_domain(product)
+    if domain is None:
+        raise ValueError("Cannot normalize a product without a known category")
     ingredients_text = (
         ingredients_text
         if ingredients_text is not None
@@ -273,14 +399,29 @@ def _normalized_product(
     )
     return NormalizedProduct(
         barcode=product.barcode,
-        name=product.name,
-        brand=product.brand,
+        name=_product_name(product),
+        brand=_product_brand(product),
         domain=domain,
-        category=product.category,
+        category=_product_category(product),
         ingredients_raw=ingredients_text,
         ingredients_list=split_ingredients(ingredients_text),
         nutrients=_nutrient_profile_from_off(product.off_data),
         source="obf" if domain == ProductDomain.COSMETIC else "off",
+    )
+
+
+def _ingredients_for_analysis(
+    product: Product,
+    ocr_text: str | None,
+) -> str:
+    if ocr_text and ocr_text.strip():
+        extracted = extract_label_fields(ocr_text).ingredients_text
+        if extracted:
+            return extracted
+    return (
+        product.ingredients_text
+        or _off_text(product.off_data, "ingredients_text", "ingredients_text_en")
+        or (ocr_text or "")
     )
 
 
@@ -362,19 +503,166 @@ def _manufacturer_fields(raw_text: str) -> tuple[str | None, str | None]:
     )
 
 
+def _off_metadata_value(raw_off_data: object, *keys: str) -> str | None:
+    data = _read_off_data(raw_off_data)
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text:
+                return text
+        if isinstance(value, (list, tuple)):
+            parts = [
+                str(item).strip()
+                for item in value
+                if isinstance(item, (str, int, float)) and not isinstance(item, bool)
+            ]
+            text = ", ".join(part for part in parts if part)
+            if text:
+                return text
+    return None
+
+
+def _append_unique_declaration(text: str, label: str, value: str | None) -> str:
+    if not value:
+        return text
+    normalized_text = re.sub(r"\s+", " ", text).casefold()
+    normalized_value = re.sub(r"\s+", " ", value).strip().casefold()
+    if normalized_value and normalized_value in normalized_text:
+        return text
+    addition = f"{label}: {value}"
+    return f"{text.rstrip()}\n{addition}" if text.strip() else addition
+
+
+def _legal_evidence_text(raw_text: str, product: Product) -> str:
+    text = raw_text
+    extracted = extract_label_fields(raw_text)
+    for label, value in (
+        ("Ingredients", extracted.ingredients_text),
+        ("MRP", extracted.mrp_text),
+        ("Net quantity", extracted.net_quantity_text),
+        ("Dates", extracted.dates_text),
+        ("Manufacturer/contact", extracted.manufacturer_text),
+        (
+            "Manufacturing places",
+            _off_metadata_value(product.off_data, "manufacturing_places"),
+        ),
+        ("Product labels", _off_metadata_value(product.off_data, "labels")),
+        ("Origins", _off_metadata_value(product.off_data, "origins")),
+    ):
+        text = _append_unique_declaration(text, label, value)
+
+    raw_mrp = parse_mrp(raw_text)
+    raw_quantity = parse_net_quantity(raw_text)
+    raw_dates = parse_dates(raw_text)
+    raw_manufacturer = parse_manufacturer_and_contact(raw_text)
+    raw_batch = re.search(
+        r"\b(?:Batch|Lot)(?:\s*(?:No\.?|Number))?\s*[:#\-]?\s*"
+        r"([A-Z0-9][A-Z0-9/\-]*)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    raw_license = re.search(
+        r"(?:FSSAI|Food\s+Safety\s+License|License\s*(?:No\.?|Number))"
+        r"[^\d\n]{0,40}(\d{14})\b",
+        raw_text,
+        re.IGNORECASE,
+    )
+    manufacturer_name = _off_metadata_value(
+        product.off_data,
+        "manufacturer",
+        "manufactured_by",
+        "manufacturing_company",
+    )
+    manufacturer_address = _off_metadata_value(
+        product.off_data, "manufacturer_address", "manufacturing_places"
+    )
+    manufacturer_declaration = None
+    if not raw_manufacturer.has_entity_declaration:
+        manufacturer_declaration = ", ".join(
+            value for value in (manufacturer_name, manufacturer_address) if value
+        ) or None
+    metadata = (
+        (
+            "Net quantity",
+            _off_metadata_value(product.off_data, "quantity", "product_quantity")
+            if not raw_quantity.found and not extracted.net_quantity_text
+            else None,
+        ),
+        (
+            "MRP",
+            _off_metadata_value(
+                product.off_data, "mrp", "mrp_display", "max_retail_price"
+            )
+            if not raw_mrp.found
+            else None,
+        ),
+        ("Manufactured by", manufacturer_declaration),
+        (
+            "Consumer care",
+            _off_metadata_value(
+                product.off_data, "consumer_care", "consumer_care_details"
+            )
+            if not (
+                raw_manufacturer.consumer_care_phone
+                or raw_manufacturer.consumer_care_email
+            )
+            else None,
+        ),
+        (
+            "Country of origin",
+            _off_metadata_value(
+                product.off_data, "country_of_origin", "origins"
+            )
+            if not raw_manufacturer.country_of_origin
+            else None,
+        ),
+        (
+            "MFD",
+            _off_metadata_value(
+                product.off_data, "manufacturing_date", "manufacture_date"
+            )
+            if not raw_dates.mfg_date_raw
+            else None,
+        ),
+        (
+            "EXP",
+            _off_metadata_value(product.off_data, "expiration_date", "expiry_date")
+            if not raw_dates.expiry_raw
+            else None,
+        ),
+        (
+            "Batch No",
+            _off_metadata_value(product.off_data, "batch_number", "lot_number")
+            if not raw_batch
+            else None,
+        ),
+        (
+            "FSSAI License No",
+            _off_metadata_value(product.off_data, "fssai_license_number")
+            if not raw_license
+            else None,
+        ),
+    )
+    for label, value in metadata:
+        text = _append_unique_declaration(text, label, value)
+    return text
+
+
 def _legal_metrology(
     raw_text: str,
-    product_name: str,
+    product: Product,
     domain: ProductDomain,
 ) -> tuple[LegalMetrology, ComplianceResult]:
+    evidence_text = _legal_evidence_text(raw_text, product)
     result = evaluate_legal_metrology(
-        raw_text,
+        evidence_text,
         domain=domain,
-        product_name=product_name,
+        product_name=_product_name(product),
     )
-    manufacturer_name, manufacturer_address = _manufacturer_fields(raw_text)
-    manufacturer = parse_manufacturer_and_contact(raw_text)
-    mrp = parse_mrp(raw_text)
+    manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
+    manufacturer = parse_manufacturer_and_contact(evidence_text)
+    mrp = parse_mrp(evidence_text)
     labelled_mrp_matches = [
         value
         for value in mrp.raw_matches
@@ -430,6 +718,94 @@ def _legal_metrology(
     if not notes:
         notes.append("All evaluated mandatory declarations passed.")
 
+    display_fields = {
+        "manufacturer_name": "Manufacturer",
+        "country_of_origin": "Country of origin",
+        "product_name": "Product name",
+        "net_quantity": "Net quantity",
+        "manufacture_date": "Manufacture date",
+        "expiry_date": "Expiry date",
+        "mrp": "MRP",
+        "consumer_care_details": "Consumer care details",
+        "veg_mark": "Vegetarian mark",
+    }
+    clause_fields = {
+        "6(1)(a)": "manufacturer_name",
+        "6(1)(aa)": "country_of_origin",
+        "6(1)(b)": "product_name",
+        "6(1)(c)": "net_quantity",
+        "6(1)(d)": "manufacture_date",
+        "6(1)(da)": "expiry_date",
+        "6(1)(e)": "mrp",
+        "6(2)": "consumer_care_details",
+        "6(3)": "mrp",
+        "6(8)": "veg_mark",
+    }
+    field_statuses: dict[str, str] = {}
+    checks: list[LegalMetrologyCheck] = []
+    verified_fields: list[str] = []
+    ocr_manufacturer = parse_manufacturer_and_contact(raw_text)
+    ocr_mrp = parse_mrp(raw_text)
+    ocr_quantity = parse_net_quantity(raw_text)
+    ocr_dates = parse_dates(raw_text)
+    ocr_field_present = {
+        "6(1)(a)": ocr_manufacturer.has_entity_declaration,
+        "6(1)(aa)": bool(ocr_manufacturer.country_of_origin),
+        "6(1)(b)": bool(
+            product.name and product.name.casefold() in raw_text.casefold()
+        ),
+        "6(1)(c)": ocr_quantity.found,
+        "6(1)(d)": bool(ocr_dates.mfg_date_raw),
+        "6(1)(da)": bool(ocr_dates.expiry_raw),
+        "6(1)(e)": ocr_mrp.found,
+        "6(2)": bool(
+            ocr_manufacturer.consumer_care_phone
+            or ocr_manufacturer.consumer_care_email
+        ),
+        "6(3)": ocr_mrp.found,
+        "6(8)": bool(
+            re.search(
+                r"100%\s*vegetarian|(?:^|\W)veg(?:\W|$)|green\s*(?:dot|circle)",
+                raw_text,
+                re.I,
+            )
+        ),
+    }
+    for check in result.checks:
+        field = clause_fields.get(check.clause_id)
+        label = display_fields.get(field or "")
+        status = {
+            ComplianceStatus.PASS: "compliant",
+            ComplianceStatus.FAIL: "non_compliant",
+            ComplianceStatus.UNKNOWN: "missing",
+        }[check.status]
+        if label and not (
+            check.status == ComplianceStatus.PASS and not check.extracted_value
+        ):
+            previous = field_statuses.get(label)
+            if previous != "non_compliant":
+                field_statuses[label] = status
+            if check.status == ComplianceStatus.PASS and check.extracted_value:
+                verified_fields.append(label)
+        source = None
+        if ocr_field_present.get(check.clause_id):
+            source = "ocr"
+        elif check.extracted_value or (
+            check.clause_id == "6(1)(b)" and product.name
+        ):
+            source = "product_metadata"
+        checks.append(
+            LegalMetrologyCheck(
+                clause_id=check.clause_id,
+                title=check.title,
+                status=check.status.value,
+                field=field,
+                extracted_value=check.extracted_value,
+                note=check.note or None,
+                source=source,
+            )
+        )
+
     mandatory_clause_ids = {
         "6(1)(a)", "6(1)(b)", "6(1)(c)", "6(1)(d)",
         "6(1)(da)", "6(1)(e)", "6(2)", "6(3)",
@@ -438,6 +814,7 @@ def _legal_metrology(
         check for check in result.checks
         if check.clause_id in mandatory_clause_ids
     ]
+    country_check = _check_by_clause(result, "6(1)(aa)")
     compliance_score = (
         round(
             sum(check.status == ComplianceStatus.PASS for check in mandatory_checks)
@@ -451,12 +828,12 @@ def _legal_metrology(
     license_match = re.search(
         r"(?:FSSAI|Food\s+Safety\s+License|License\s*(?:No\.?|Number))"
         r"[^\d\n]{0,40}(\d{14})\b",
-        raw_text,
+        evidence_text,
         re.IGNORECASE,
     )
     batch_match = re.search(
         r"\b(?:Batch|Lot)(?:\s*(?:No\.?|Number))?\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/\-]*)",
-        raw_text,
+        evidence_text,
         re.IGNORECASE,
     )
     legal = LegalMetrology(
@@ -487,11 +864,38 @@ def _legal_metrology(
             )
             if value
         ) or None,
-        country_of_origin=manufacturer.country_of_origin,
+        country_of_origin=(
+            manufacturer.country_of_origin
+            or _off_metadata_value(
+                product.off_data, "country_of_origin", "origins"
+            )
+        ),
         fssai_license_number=license_match.group(1) if license_match else None,
         missing_fields=missing_fields,
         compliance_score=compliance_score,
         notes=" ".join(notes),
+        mandatory_declarations=[
+            display_fields[field]
+            for field in (
+                "mrp",
+                "net_quantity",
+                "manufacturer_name",
+                "manufacture_date",
+                "expiry_date",
+                "consumer_care_details",
+                "product_name",
+            )
+        ]
+        + (
+            ["Country of origin"]
+            if country_check is not None
+            and country_check.status == ComplianceStatus.UNKNOWN
+            else []
+        )
+        + (["Vegetarian mark"] if domain == ProductDomain.COSMETIC else []),
+        verified_fields=list(dict.fromkeys(verified_fields)),
+        field_statuses=field_statuses,
+        checks=checks,
     )
     return legal, result
 
@@ -514,14 +918,16 @@ def _ingredient_hits(
 
 
 def _off_label_value(raw_off_data: object, *keys: str) -> str | None:
-    data = _read_off_data(raw_off_data)
-    for key in keys:
-        value = data.get(key)
-        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
-            text = str(value).strip()
-            if text:
-                return text
-    return None
+    return _off_text(raw_off_data, *keys)
+
+
+def _stored_nutri_grade(product: Product) -> str | None:
+    grade = (product.nutri_score or "").strip().upper()
+    if grade not in NUTRI_GRADE_SCORES:
+        grade = (
+            _off_label_value(product.off_data, "nutriscore_grade") or ""
+        ).strip().upper()
+    return grade if grade in NUTRI_GRADE_SCORES else None
 
 
 def _normalized_signature(product: NormalizedProduct) -> tuple[object, ...]:
@@ -545,7 +951,7 @@ def _rank_and_map_alternatives(
     rows = (
         db.query(Product)
         .filter(
-            Product.category == product.category,
+            Product.category == _product_category(product),
             Product.id != product.id,
         )
         .all()
@@ -587,9 +993,9 @@ def _rank_and_map_alternatives(
         alternatives.append(
             AlternativeProduct(
                 id=str(candidate_row.id),
-                name=candidate_row.name,
-                brand=candidate_row.brand or "",
-                category=candidate_row.category,
+                name=_product_name(candidate_row) or "",
+                brand=_product_brand(candidate_row) or "",
+                category=_product_category(candidate_row) or "",
                 score=round(candidate_score, 1),
                 rating_tier=_rating_tier(candidate_score),
                 highlight_reason="; ".join(recommendation.why_reasons)
@@ -606,7 +1012,7 @@ def _rank_and_map_alternatives(
                     "quantity",
                     "product_quantity",
                 ),
-                image_url=candidate_row.image_url,
+                image_url=_product_image_url(candidate_row),
             )
         )
         selected_recommendations.append(recommendation)
@@ -678,6 +1084,120 @@ def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
 
 
 class EngineAdapter:
+    def analyze_unidentified_label(
+        self,
+        *,
+        scan_id: str,
+        ocr_text: Optional[str] = None,
+        product: Optional[Product] = None,
+    ) -> ProductAnalysisResponse:
+        text = ocr_text or ""
+        evidence_text = _legal_evidence_text(text, product) if product else text
+        fields = extract_label_fields(evidence_text)
+        ingredients_text = (
+            _ingredients_for_analysis(product, ocr_text)
+            if product
+            else fields.ingredients_text
+        )
+        ingredients_list = split_ingredients(ingredients_text)
+        manufacturer = parse_manufacturer_and_contact(evidence_text)
+        manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
+        dates = parse_dates(evidence_text)
+        mrp = parse_mrp(evidence_text)
+        quantity = parse_net_quantity(evidence_text)
+        batch_match = re.search(
+            r"\b(?:Batch|Lot)(?:\s*(?:No\.?|Number))?\s*[:#\-]?\s*"
+            r"([A-Z0-9][A-Z0-9/\-]*)",
+            evidence_text,
+            re.IGNORECASE,
+        )
+        license_match = re.search(
+            r"(?:FSSAI|Food\s+Safety\s+License|License\s*(?:No\.?|Number))"
+            r"[^\d\n]{0,40}(\d{14})\b",
+            evidence_text,
+            re.IGNORECASE,
+        )
+        extracted_legal_values = {
+            "MRP": bool(fields.mrp_text),
+            "Net quantity": bool(fields.net_quantity_text),
+            "Manufacturer": bool(manufacturer_name),
+            "Manufacture date": bool(dates.mfg_date_raw),
+            "Expiry date": bool(dates.expiry_raw),
+            "Consumer care details": bool(
+                manufacturer.consumer_care_phone or manufacturer.consumer_care_email
+            ),
+        }
+        legal = LegalMetrology(
+            compliant=False,
+            mrp=", ".join(mrp.raw_matches) or fields.mrp_text,
+            net_quantity=quantity.raw_match or fields.net_quantity_text,
+            expiry_date=dates.expiry_raw,
+            manufacture_date=dates.mfg_date_raw,
+            batch_number=batch_match.group(1) if batch_match else None,
+            manufacturer_name=manufacturer_name,
+            manufacturer_address=manufacturer_address,
+            consumer_care_details=" / ".join(
+                value
+                for value in (
+                    manufacturer.consumer_care_phone,
+                    manufacturer.consumer_care_email,
+                )
+                if value
+            ) or None,
+            country_of_origin=manufacturer.country_of_origin,
+            fssai_license_number=(
+                license_match.group(1) if license_match else None
+            ),
+            notes=(
+                "Product category could not be identified. Legal-metrology "
+                "compliance checks were not run."
+            ),
+            field_statuses={
+                field: "unable_to_verify"
+                for field, present in extracted_legal_values.items()
+                if present
+            },
+        )
+        negative_points = [
+            "Product name and category are unavailable; scoring and compliance "
+            "evaluation were not run."
+        ]
+        if not ingredients_list:
+            negative_points.append("No ingredients declaration was extracted from OCR.")
+        return ProductAnalysisResponse(
+            scan_id=scan_id,
+            id=None,
+            barcode=None,
+            name=None,
+            brand=None,
+            category=None,
+            score=None,
+            rating_tier=None,
+            rating_label=None,
+            summary=(
+                "Product identity and category could not be verified from the "
+                "available label text. Extracted declarations are shown without "
+                "category-dependent scoring."
+            ),
+            image_url=None,
+            ingredients_text=ingredients_text,
+            ingredients_list=ingredients_list,
+            flagged_ingredients=[],
+            negative_points=negative_points,
+            legal_metrology=legal,
+            alternatives=[],
+            scanned_at=datetime.now(timezone.utc).isoformat(),
+            pack_verified=False,
+            nutrition_facts=(
+                _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
+                if product
+                and isinstance(
+                    _read_off_data(product.off_data).get("nutriments"), Mapping
+                )
+                else {}
+            ),
+        )
+
     def analyze_product(
         self,
         db: Session,
@@ -689,9 +1209,27 @@ class EngineAdapter:
         user_ingredient_preferences: Optional[List[str]] = None,
         user_skin_type: Optional[str] = None,
     ) -> ProductAnalysisResponse:
-        ingredients_text = ocr_text or product.ingredients_text or ""
+        ingredients_text = _ingredients_for_analysis(product, ocr_text)
         ingredient_list = split_ingredients(ingredients_text)
-        domain = ProductDomain(product.category)
+        domain = _product_domain(product)
+        if domain is None:
+            return self.analyze_unidentified_label(
+                scan_id=scan_id,
+                ocr_text=ocr_text,
+                product=product,
+            ).model_copy(update={
+                "id": str(product.id),
+                "name": _product_name(product),
+                "brand": _product_brand(product),
+                "category": _product_category(product),
+                "image_url": _product_image_url(product),
+            })
+        nutriments = _read_off_data(product.off_data).get("nutriments")
+        nutrition_facts = (
+            _nutrition_facts(nutriments)
+            if isinstance(nutriments, Mapping)
+            else {}
+        )
 
         hazard_records = (
             db.query(HazardIngredient)
@@ -737,7 +1275,7 @@ class EngineAdapter:
 
         legal_metrology, compliance = _legal_metrology(
             ocr_text or "",
-            product.name,
+            product,
             domain,
         )
         ranked_alternatives, alternatives = _rank_and_map_alternatives(
@@ -788,16 +1326,16 @@ class EngineAdapter:
             scan_id=scan_id,
             id=str(product.id),
             barcode=product.barcode,
-            name=product.name,
-            brand=product.brand or "",
-            category=product.category,
+            name=_product_name(product),
+            brand=_product_brand(product),
+            category=_product_category(product),
             score=round(score, 1),
             rating_tier=tier,
             rating_label=_rating_label(tier),
-            nutri_score=nutri_score,
+            nutri_score=nutri_score or _stored_nutri_grade(product),
             safety_score=round(safety_score, 1) if safety_score is not None else None,
             summary=summary,
-            image_url=product.image_url,
+            image_url=_product_image_url(product),
             ingredients_text=ingredients_text,
             ingredients_list=ingredient_list,
             flagged_ingredients=flagged,
@@ -807,6 +1345,7 @@ class EngineAdapter:
             alternatives=alternatives,
             scanned_at=datetime.now(timezone.utc).isoformat(),
             pack_verified=legal_metrology.compliant,
+            nutrition_facts=nutrition_facts,
         )
 
 
@@ -830,7 +1369,9 @@ def _rating_label(tier: str) -> str:
 
 
 def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
-    domain = ProductDomain(product.category)
+    domain = _product_domain(product)
+    if domain is None:
+        return []
     hazard_records = (
         db.query(HazardIngredient)
         .filter(HazardIngredient.category == domain.value)

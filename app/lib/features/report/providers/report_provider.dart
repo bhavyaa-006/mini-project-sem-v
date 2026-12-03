@@ -2,7 +2,6 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../data/report_repository.dart';
@@ -42,10 +41,7 @@ class ReportNotifier extends Notifier<ReportState> {
 }
 
 final reportRepositoryProvider = Provider<ReportRepository>((ref) {
-  final mode = ref.watch(repositoryModeProvider);
-  return mode == RepositoryMode.mock
-      ? const MockReportRepository()
-      : RealReportRepository(ref.watch(dioProvider));
+  return RealReportRepository(ref.watch(dioProvider));
 });
 final reportProvider = NotifierProvider<ReportNotifier, ReportState>(
   ReportNotifier.new,

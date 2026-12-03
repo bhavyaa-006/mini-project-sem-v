@@ -23,6 +23,7 @@ import '../data/models/product.dart';
 import '../data/models/scan_result.dart';
 import '../../profile/providers/profile_provider.dart';
 import '../../profile/services/personal_warning_service.dart';
+import '../../alternatives/data/models/alternative_product.dart';
 import '../providers/result_provider.dart';
 
 class ResultScreen extends ConsumerStatefulWidget {
@@ -118,7 +119,9 @@ class _ResultDataView extends StatelessWidget {
                     bottom: 12,
                   ),
                   title: Text(
-                    result.product.name,
+                    result.product.name.isNotEmpty
+                        ? result.product.name
+                        : 'Product name not identified',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTypography.title,
@@ -166,9 +169,14 @@ class _ResultDataView extends StatelessWidget {
                           const SizedBox(height: AppSpacing.md),
                           if (result.product.category == ProductCategory.food)
                             _FoodScoreSection(result: result)
-                          else
+                          else if (result.product.category ==
+                              ProductCategory.cosmetic)
                             _CosmeticScoreSection(result: result),
                           const SizedBox(height: AppSpacing.md),
+                          if (result.alternatives.isNotEmpty) ...<Widget>[
+                            _AlternativesSection(result: result),
+                            const SizedBox(height: AppSpacing.md),
+                          ],
                           _WarningSection(result: result),
                           const SizedBox(height: AppSpacing.lg),
                           _ActionBar(result: result),
@@ -212,9 +220,19 @@ class _ProductIdentity extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(result.product.name, style: AppTypography.headline),
+        Text(
+          result.product.name.isNotEmpty
+              ? result.product.name
+              : 'Product name not identified',
+          style: AppTypography.headline,
+        ),
         const SizedBox(height: AppSpacing.xs),
-        Text(result.product.brand, style: AppTypography.bodySmall),
+        Text(
+          result.product.brand.isNotEmpty
+              ? result.product.brand
+              : 'Brand not identified',
+          style: AppTypography.bodySmall,
+        ),
         const SizedBox(height: AppSpacing.sm),
         Container(
           padding: const EdgeInsets.symmetric(
@@ -225,12 +243,11 @@ class _ProductIdentity extends StatelessWidget {
             color: AppColors.mint,
             borderRadius: BorderRadius.circular(AppRadius.pill),
           ),
-          child: Text(
-            result.product.category == ProductCategory.food
-                ? 'Food'
-                : 'Cosmetic',
-            style: AppTypography.label.copyWith(color: AppColors.primary),
-          ),
+          child: Text(switch (result.product.category) {
+            ProductCategory.food => 'Food',
+            ProductCategory.cosmetic => 'Cosmetic',
+            ProductCategory.unknown => 'Category not identified',
+          }, style: AppTypography.label.copyWith(color: AppColors.primary)),
         ),
       ],
     );
@@ -254,13 +271,21 @@ class _SafetySection extends StatelessWidget {
 
     final summary = switch (result.safetyClassification) {
       SafetyClassification.safe =>
-        'This mock result indicates a generally safe choice.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'No listed hazards were matched in the available ingredient and product data.',
       SafetyClassification.needsAttention =>
-        'Some details need attention before use.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'Some details need attention before use.',
       SafetyClassification.flagged =>
-        'This mock result contains points to review.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'This result contains points to review.',
       SafetyClassification.unknown =>
-        'The available information is incomplete.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'The available information is incomplete.',
     };
 
     return AppCard(
@@ -311,27 +336,129 @@ class _FoodScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (result.nutriScore == null) return const SizedBox.shrink();
-    final grade = result.nutriScore!.name.toUpperCase();
+    if (result.nutriScore == null && result.nutritionFacts.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final grade = result.nutriScore?.name.toUpperCase();
+    const labels = <String, String>{
+      'energy_kcal': 'Energy (kcal / 100 g)',
+      'proteins_g': 'Protein (g / 100 g)',
+      'fat_g': 'Fat (g / 100 g)',
+      'saturated_fat_g': 'Saturated fat (g / 100 g)',
+      'carbohydrates_g': 'Carbohydrates (g / 100 g)',
+      'sugars_g': 'Sugars (g / 100 g)',
+      'fiber_g': 'Fibre (g / 100 g)',
+      'salt_g': 'Salt (g / 100 g)',
+      'sodium_mg': 'Sodium (mg / 100 g)',
+    };
 
     return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          if (grade != null)
+            Row(
+              children: <Widget>[
+                NutriScoreBadge(grade: grade),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('Nutri-Score', style: AppTypography.title),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'Grade $grade — overall food nutritional rating.',
+                        style: AppTypography.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          if (grade != null && result.nutritionFacts.isNotEmpty)
+            const SizedBox(height: AppSpacing.md),
+          if (result.nutritionFacts.isNotEmpty) ...<Widget>[
+            Text('Nutrition per 100 g', style: AppTypography.title),
+            const SizedBox(height: AppSpacing.sm),
+            for (final entry in result.nutritionFacts.entries)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        labels[entry.key] ?? entry.key.replaceAll('_', ' '),
+                        style: AppTypography.bodySmall,
+                      ),
+                    ),
+                    Text(
+                      entry.value.toStringAsFixed(1),
+                      style: AppTypography.label,
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AlternativesSection extends StatelessWidget {
+  const _AlternativesSection({required this.result});
+
+  final ScanResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text('Recommended alternatives', style: AppTypography.title),
+          const SizedBox(height: AppSpacing.sm),
+          for (final alternative in result.alternatives)
+            _AlternativeRow(alternative: alternative),
+          TextButton(
+            onPressed: () => context.push(
+              AppRoutes.alternativesPath(
+                result.product.id ?? result.product.barcode,
+              ),
+            ),
+            child: const Text('Compare alternatives'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AlternativeRow extends StatelessWidget {
+  const _AlternativeRow({required this.alternative});
+
+  final AlternativeProduct alternative;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
       child: Row(
         children: <Widget>[
-          NutriScoreBadge(grade: grade),
-          const SizedBox(width: AppSpacing.md),
+          ProductImage(imageUrl: alternative.product.imageUrl, size: 48),
+          const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('Nutri-Score', style: AppTypography.title),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  'Grade $grade — overall food nutritional rating.',
-                  style: AppTypography.bodySmall,
-                ),
+                Text(alternative.product.name, style: AppTypography.label),
+                Text(alternative.reason, style: AppTypography.bodySmall),
               ],
             ),
           ),
+          const SizedBox(width: AppSpacing.sm),
+          Text('${alternative.safetyScore}', style: AppTypography.title),
         ],
       ),
     );
@@ -345,7 +472,8 @@ class _CosmeticScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final score = result.cosmeticSafetyScore?.value ?? 0;
+    final score = result.cosmeticSafetyScore?.value;
+    if (score == null) return const SizedBox.shrink();
 
     return AppCard(
       child: Row(
@@ -359,7 +487,7 @@ class _CosmeticScoreSection extends StatelessWidget {
                 Text('Cosmetic Safety Score', style: AppTypography.title),
                 const SizedBox(height: AppSpacing.xs),
                 Text(
-                  '$score out of 100 — based on mock ingredient and skin-risk data.',
+                  '$score out of 100 — based on ingredient and cosmetic safety analysis.',
                   style: AppTypography.bodySmall,
                 ),
               ],

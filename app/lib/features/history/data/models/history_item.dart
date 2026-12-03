@@ -13,12 +13,15 @@ class HistoryItem {
   final String id;
   final String? resultId;
   final Product product;
-  final int safetyScore;
+  final int? safetyScore;
   final SafetyClassification classification;
   final DateTime scannedAt;
 
   factory HistoryItem.fromJson(Map<String, dynamic> json) {
-    final score = ((json['score'] as num?) ?? 0).round().clamp(0, 100);
+    final rawScore = json['score'];
+    final score = rawScore is num && rawScore.isFinite
+        ? rawScore.round().clamp(0, 100)
+        : null;
     return HistoryItem(
       id: json['id']?.toString() ?? '',
       resultId: json['id']?.toString(),
@@ -27,13 +30,17 @@ class HistoryItem {
         barcode: '',
         name: json['product_name']?.toString() ?? '',
         brand: json['brand']?.toString() ?? '',
-        category: json['category']?.toString().toLowerCase() == 'cosmetic'
-            ? ProductCategory.cosmetic
-            : ProductCategory.food,
+        category: switch (json['category']?.toString().toLowerCase()) {
+          'food' => ProductCategory.food,
+          'cosmetic' => ProductCategory.cosmetic,
+          _ => ProductCategory.unknown,
+        },
         imageUrl: json['thumbnail_url']?.toString(),
       ),
       safetyScore: score,
-      classification: score >= 80
+      classification: score == null
+          ? SafetyClassification.unknown
+          : score >= 80
           ? SafetyClassification.safe
           : score >= 60
           ? SafetyClassification.needsAttention
@@ -62,7 +69,9 @@ class HistoryItem {
   };
 }
 
-String _ratingTier(int score) => score >= 75
+String? _ratingTier(int? score) => score == null
+    ? null
+    : score >= 75
     ? 'excellent'
     : score >= 50
     ? 'good'
@@ -70,9 +79,10 @@ String _ratingTier(int score) => score >= 75
     ? 'mediocre'
     : 'poor';
 
-String _ratingLabel(int score) => switch (_ratingTier(score)) {
+String? _ratingLabel(int? score) => switch (_ratingTier(score)) {
   'excellent' => 'Excellent',
   'good' => 'Good',
   'mediocre' => 'Mediocre',
-  _ => 'Poor / Risky',
+  'poor' => 'Poor / Risky',
+  _ => null,
 };

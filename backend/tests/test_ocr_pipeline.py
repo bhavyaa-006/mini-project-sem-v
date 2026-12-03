@@ -7,7 +7,7 @@ import pytesseract
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from app.models import HazardIngredient, Product, Result, Scan, User
+from app.models import HazardIngredient, Result, Scan, User
 from app.services.engine_adapter import extract_text_from_image
 from tests.conftest import TestingSession
 
@@ -74,6 +74,49 @@ def test_missing_tesseract_binary_returns_none(monkeypatch):
     assert extract_text_from_image(image_bytes) is None
 
 
+def test_upload_without_identity_returns_unavailable_fields(
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_text_from_image",
+        lambda _: "Ingredients: Sugar, Salt\nMRP Rs. 50.00",
+    )
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    email, headers = _register_and_login(client)
+
+    response = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("label.jpg", b"mock image bytes", "image/jpeg")},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] is None
+    assert body["name"] is None
+    assert body["brand"] is None
+    assert body["category"] is None
+    assert body["image_url"] is None
+    assert body["score"] is None
+    assert body["ingredients_text"] == "Sugar, Salt"
+    assert body["ingredients_list"] == ["Sugar", "Salt"]
+    assert body["legal_metrology"]["mrp"] is not None
+    assert body["legal_metrology"]["compliant"] is False
+    assert "category could not be verified" in body["summary"].lower()
+
+    with TestingSession() as db:
+        scan = db.query(Scan).filter(Scan.id == uuid.UUID(body["scan_id"])).one()
+        assert scan.product_id is None
+        assert scan.result is not None
+        db.delete(scan.result)
+        db.delete(scan)
+        db.flush()
+        db.query(User).filter(User.email == email).delete(synchronize_session=False)
+        db.commit()
+
+
 @pytest.mark.skipif(not OCR_AVAILABLE, reason="System Tesseract is not installed")
 def test_synthetic_label_upload_runs_ocr_hazard_and_compliance(
     client,
@@ -114,31 +157,26 @@ def test_synthetic_label_upload_runs_ocr_hazard_and_compliance(
         response_body = response.json()
 
         assert "Tartrazine" in response_body["ingredients_text"]
-        assert hazard_name in {
-            item["name"] for item in response_body["flagged_ingredients"]
-        }
-        assert response_body["score"] == 50.0
+        assert response_body["flagged_ingredients"] == []
+        assert response_body["score"] is None
+        assert response_body["name"] is None
+        assert response_body["category"] is None
         assert response_body["legal_metrology"]["mrp"] is not None
         assert response_body["legal_metrology"]["net_quantity"] is not None
         assert response_body["legal_metrology"]["fssai_license_number"] == (
             "10012011000000"
         )
-        assert response_body["legal_metrology"]["compliant"] is True
+        assert response_body["legal_metrology"]["compliant"] is False
         assert response_body["alternatives"] == []
-        assert "Legal Metrology: Compliant" in response_body["summary"]
-        assert "Insufficient nutrition/ingredient data" in response_body["summary"]
+        assert "category could not be identified" in response_body["summary"].lower()
     finally:
         with TestingSession() as db:
             if response_body is not None:
                 scan_id = uuid.UUID(response_body["scan_id"])
-                product_id = uuid.UUID(response_body["id"])
                 db.query(Result).filter(Result.scan_id == scan_id).delete(
                     synchronize_session=False
                 )
                 db.query(Scan).filter(Scan.id == scan_id).delete(
-                    synchronize_session=False
-                )
-                db.query(Product).filter(Product.id == product_id).delete(
                     synchronize_session=False
                 )
             db.query(User).filter(User.email == email).delete(

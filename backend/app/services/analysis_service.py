@@ -81,6 +81,47 @@ def persist_analysis(
         raise
 
 
+def persist_unidentified_analysis(
+    db: Session,
+    user: User,
+    *,
+    ocr_text: Optional[str] = None,
+    image_path: Optional[str] = None,
+) -> ProductAnalysisResponse:
+    """Persist an OCR scan without inventing a linked product."""
+    scan = Scan(
+        user_id=user.id,
+        product_id=None,
+        barcode=None,
+        image_path=image_path,
+    )
+    db.add(scan)
+    try:
+        db.flush()
+        response = EngineAdapter().analyze_unidentified_label(
+            scan_id=str(scan.id),
+            ocr_text=ocr_text,
+        )
+        db.add(
+            Result(
+                scan_id=scan.id,
+                health_score=None,
+                rating_tier=None,
+                nutri_score=None,
+                safety_score=None,
+                is_compliant=False,
+                compliance_score=None,
+                missing_fields=json.dumps(response.legal_metrology.missing_fields),
+                report_json=response.model_dump_json(),
+            )
+        )
+        db.commit()
+        return response
+    except Exception:
+        db.rollback()
+        raise
+
+
 def get_persisted_analysis(
     db: Session,
     scan: Scan,

@@ -6,24 +6,35 @@ import '../../core/theme/app_sizing.dart';
 import '../../core/theme/app_typography.dart';
 
 class ScoreRing extends StatefulWidget {
-  const ScoreRing({required this.score, this.label = 'Safety score', super.key});
+  const ScoreRing({
+    required this.score,
+    this.label = 'Safety score',
+    super.key,
+  });
 
-  final int score;
+  final int? score;
   final String label;
 
   @override
   State<ScoreRing> createState() => _ScoreRingState();
 }
 
-class _ScoreRingState extends State<ScoreRing> with SingleTickerProviderStateMixin {
+class _ScoreRingState extends State<ScoreRing>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late Animation<double> _animation;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 700));
-    _animation = Tween<double>(begin: 0, end: widget.score.clamp(0, 100).toDouble()).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 700),
+    );
+    _animation = Tween<double>(
+      begin: 0,
+      end: (widget.score ?? 0).clamp(0, 100).toDouble(),
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
     _controller.forward();
   }
 
@@ -31,7 +42,13 @@ class _ScoreRingState extends State<ScoreRing> with SingleTickerProviderStateMix
   void didUpdateWidget(ScoreRing oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.score != widget.score) {
-      _animation = Tween<double>(begin: _animation.value, end: widget.score.clamp(0, 100).toDouble()).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
+      _animation =
+          Tween<double>(
+            begin: _animation.value,
+            end: (widget.score ?? 0).clamp(0, 100).toDouble(),
+          ).animate(
+            CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+          );
       _controller
         ..value = 0
         ..forward();
@@ -45,7 +62,7 @@ class _ScoreRingState extends State<ScoreRing> with SingleTickerProviderStateMix
   }
 
   Color get _color {
-    final score = widget.score.clamp(0, 100);
+    final score = (widget.score ?? 0).clamp(0, 100);
     if (score >= 80) return AppScoreColors.safetyBands[80]!;
     if (score >= 60) return AppScoreColors.safetyBands[60]!;
     if (score >= 40) return AppScoreColors.safetyBands[40]!;
@@ -75,8 +92,15 @@ class _ScoreRingState extends State<ScoreRing> with SingleTickerProviderStateMix
               Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text('$score', style: AppTypography.display),
-                  Text(widget.label, textAlign: TextAlign.center, style: AppTypography.bodySmall),
+                  Text(
+                    widget.score == null ? '—' : '$score',
+                    style: AppTypography.display,
+                  ),
+                  Text(
+                    widget.label,
+                    textAlign: TextAlign.center,
+                    style: AppTypography.bodySmall,
+                  ),
                 ],
               ),
             ],

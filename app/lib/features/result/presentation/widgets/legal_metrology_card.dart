@@ -33,18 +33,24 @@ class LegalMetrologyCard extends StatelessWidget {
       'Net quantity': legal.netQuantity,
       'Manufacturer': legal.manufacturer,
       'Expiry date': legal.expiryDate,
+      'Manufacture date': legal.manufactureDate,
+      'Batch number': legal.batchNumber,
+      'Manufacturer address': legal.manufacturerAddress,
+      'Consumer care': legal.consumerCareDetails,
+      'Country of origin': legal.countryOfOrigin,
+      'FSSAI license': legal.fssaiLicenseNumber,
     };
 
     final statuses = legal.fieldStatuses.values;
     final overall = legal.isCompliant
         ? AppStatus.compliant
         : statuses.contains(LegalFieldStatus.nonCompliant)
-            ? AppStatus.nonCompliant
-            : statuses.contains(LegalFieldStatus.missing)
-                ? AppStatus.informationMissing
-                : statuses.contains(LegalFieldStatus.unableToVerify)
-                    ? AppStatus.unableToVerify
-                    : AppStatus.needsAttention;
+        ? AppStatus.nonCompliant
+        : statuses.contains(LegalFieldStatus.missing)
+        ? AppStatus.informationMissing
+        : statuses.contains(LegalFieldStatus.unableToVerify)
+        ? AppStatus.unableToVerify
+        : AppStatus.needsAttention;
 
     return AppCard(
       child: Column(
@@ -52,7 +58,9 @@ class LegalMetrologyCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Expanded(child: Text('Legal Metrology', style: AppTypography.title)),
+              Expanded(
+                child: Text('Legal Metrology', style: AppTypography.title),
+              ),
               StatusBadge(status: overall),
             ],
           ),
@@ -61,7 +69,8 @@ class LegalMetrologyCard extends StatelessWidget {
             _LegalField(
               label: entry.key,
               value: entry.value,
-              status: legal.fieldStatuses[entry.key] ?? LegalFieldStatus.missing,
+              status:
+                  legal.fieldStatuses[entry.key] ?? LegalFieldStatus.missing,
             ),
             const SizedBox(height: AppSpacing.sm),
           ],
@@ -73,20 +82,84 @@ class LegalMetrologyCard extends StatelessWidget {
             children: <Widget>[
               for (final declaration in legal.mandatoryDeclarations)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
-                  decoration: BoxDecoration(color: AppColors.surfaceVariant, borderRadius: BorderRadius.circular(AppRadius.pill)),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.sm,
+                    vertical: AppSpacing.xs,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceVariant,
+                    borderRadius: BorderRadius.circular(AppRadius.pill),
+                  ),
                   child: Text(declaration, style: AppTypography.label),
                 ),
             ],
           ),
+          if (legal.verifiedFields.isNotEmpty) ...<Widget>[
+            const SizedBox(height: AppSpacing.md),
+            Text('Verified declarations', style: AppTypography.label),
+            const SizedBox(height: AppSpacing.xs),
+            for (final field in legal.verifiedFields)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                child: Text('• $field', style: AppTypography.bodySmall),
+              ),
+          ],
+          if (legal.checks.isNotEmpty) ...<Widget>[
+            const SizedBox(height: AppSpacing.md),
+            Text('Clause checks', style: AppTypography.label),
+            const SizedBox(height: AppSpacing.xs),
+            for (final check in legal.checks)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            check.title.isEmpty ? check.clauseId : check.title,
+                            style: AppTypography.bodySmall,
+                          ),
+                        ),
+                        StatusBadge(status: _checkBadge(check.status)),
+                      ],
+                    ),
+                    if (check.extractedValue?.isNotEmpty == true)
+                      Text(
+                        check.extractedValue!,
+                        style: AppTypography.bodySmall,
+                      ),
+                    if (check.note?.isNotEmpty == true)
+                      Text(check.note!, style: AppTypography.bodySmall),
+                  ],
+                ),
+              ),
+          ],
+          if (legal.notes?.isNotEmpty == true) ...<Widget>[
+            const SizedBox(height: AppSpacing.sm),
+            Text(legal.notes!, style: AppTypography.bodySmall),
+          ],
         ],
       ),
     );
   }
+
+  AppStatus _checkBadge(String status) =>
+      switch (status.toLowerCase().replaceAll('_', '')) {
+        'pass' || 'compliant' || 'verified' => AppStatus.compliant,
+        'fail' || 'noncompliant' => AppStatus.nonCompliant,
+        'missing' => AppStatus.informationMissing,
+        _ => AppStatus.unableToVerify,
+      };
 }
 
 class _LegalField extends StatelessWidget {
-  const _LegalField({required this.label, required this.value, required this.status});
+  const _LegalField({
+    required this.label,
+    required this.value,
+    required this.status,
+  });
 
   final String label;
   final String? value;
@@ -97,16 +170,44 @@ class _LegalField extends StatelessWidget {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(AppSpacing.sm),
-      decoration: BoxDecoration(color: AppColors.surfaceVariant, borderRadius: BorderRadius.circular(AppRadius.md)),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceVariant,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final fieldName = Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[Text(label, style: AppTypography.label), const SizedBox(height: AppSpacing.xs), Text(value == null || value!.trim().isEmpty ? 'Not available' : value!, style: AppTypography.bodySmall)]);
+          final fieldName = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(label, style: AppTypography.label),
+              const SizedBox(height: AppSpacing.xs),
+              Text(
+                value == null || value!.trim().isEmpty
+                    ? 'Not available'
+                    : value!,
+                style: AppTypography.bodySmall,
+              ),
+            ],
+          );
           final badge = StatusBadge(status: LegalMetrologyCard._badge(status));
 
           if (constraints.maxWidth < 420) {
-            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[fieldName, const SizedBox(height: AppSpacing.sm), badge]);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                fieldName,
+                const SizedBox(height: AppSpacing.sm),
+                badge,
+              ],
+            );
           }
-          return Row(children: <Widget>[Expanded(child: fieldName), const SizedBox(width: AppSpacing.sm), badge]);
+          return Row(
+            children: <Widget>[
+              Expanded(child: fieldName),
+              const SizedBox(width: AppSpacing.sm),
+              badge,
+            ],
+          );
         },
       ),
     );

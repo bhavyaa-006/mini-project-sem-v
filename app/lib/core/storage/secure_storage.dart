@@ -24,24 +24,6 @@ class SecureAppStorage implements AppStorage {
   Future<void> delete(String key) => _storage.delete(key: key);
 }
 
-class MockAppStorage implements AppStorage {
-  MockAppStorage({bool onboardingSeen = false})
-    : _values = <String, String>{
-        AppStorageKeys.onboardingSeen: onboardingSeen ? 'true' : 'false',
-      };
-
-  final Map<String, String> _values;
-
-  @override
-  Future<String?> read(String key) async => _values[key];
-
-  @override
-  Future<void> write(String key, String value) async => _values[key] = value;
-
-  @override
-  Future<void> delete(String key) async => _values.remove(key);
-}
-
 abstract final class AppStorageKeys {
   static const onboardingSeen = 'onboarding_seen';
   static const accessToken = 'access_token';

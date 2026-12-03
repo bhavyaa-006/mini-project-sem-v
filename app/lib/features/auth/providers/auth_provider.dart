@@ -88,8 +88,6 @@ class AuthNotifier extends Notifier<AuthState> {
       state = AuthState.signedIn(user);
     } on ApiException catch (error) {
       state = AuthState.error(error.message);
-    } on MockAuthException catch (error) {
-      state = AuthState.error(error.message);
     } catch (_) {
       state = const AuthState.error('Something went wrong. Please try again.');
     }
@@ -102,8 +100,6 @@ class AuthNotifier extends Notifier<AuthState> {
       await _storage.write(AppStorageKeys.authUser, jsonEncode(user.toJson()));
       state = AuthState.signedIn(user);
     } on ApiException catch (error) {
-      state = AuthState.error(error.message);
-    } on MockAuthException catch (error) {
       state = AuthState.error(error.message);
     } catch (_) {
       state = const AuthState.error('Something went wrong. Please try again.');

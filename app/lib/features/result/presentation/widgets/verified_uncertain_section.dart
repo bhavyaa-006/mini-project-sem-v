@@ -24,9 +24,18 @@ class VerifiedUncertainSection extends StatelessWidget {
             children: <Widget>[
               Text('Verified vs uncertain', style: AppTypography.headline),
               const SizedBox(height: AppSpacing.sm),
-              Text('Verified items are clearly read or confirmed from the available mock label. Uncertain items could not be fully confirmed and may need manual checking.', style: AppTypography.body),
+              Text(
+                'Verified items come from the supplied label or product record. Uncertain items were missing or could not be confirmed by the available checks.',
+                style: AppTypography.body,
+              ),
               const SizedBox(height: AppSpacing.lg),
-              SizedBox(width: double.infinity, child: ElevatedButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Got it'))),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Got it'),
+                ),
+              ),
             ],
           ),
         ),
@@ -40,11 +49,35 @@ class VerifiedUncertainSection extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(children: <Widget>[Expanded(child: Text('Verified vs uncertain', style: AppTypography.title)), IconButton(onPressed: () => _openInfoSheet(context), tooltip: 'What these terms mean', icon: const Icon(Icons.info_outline))]),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  'Verified vs uncertain',
+                  style: AppTypography.title,
+                ),
+              ),
+              IconButton(
+                onPressed: () => _openInfoSheet(context),
+                tooltip: 'What these terms mean',
+                icon: const Icon(Icons.info_outline),
+              ),
+            ],
+          ),
           const SizedBox(height: AppSpacing.sm),
-          _InformationGroup(title: 'Verified', icon: Icons.verified_outlined, color: AppColors.success, items: explanation.verifiedItems),
+          _InformationGroup(
+            title: 'Verified',
+            icon: Icons.verified_outlined,
+            color: AppColors.success,
+            items: explanation.verifiedItems,
+          ),
           const SizedBox(height: AppSpacing.sm),
-          _InformationGroup(title: 'Uncertain', icon: Icons.help_outline, color: AppColors.warning, items: explanation.uncertainItems),
+          _InformationGroup(
+            title: 'Uncertain',
+            icon: Icons.help_outline,
+            color: AppColors.warning,
+            items: explanation.uncertainItems,
+          ),
         ],
       ),
     );
@@ -52,7 +85,12 @@ class VerifiedUncertainSection extends StatelessWidget {
 }
 
 class _InformationGroup extends StatelessWidget {
-  const _InformationGroup({required this.title, required this.icon, required this.color, required this.items});
+  const _InformationGroup({
+    required this.title,
+    required this.icon,
+    required this.color,
+    required this.items,
+  });
 
   final String title;
   final IconData icon;
@@ -64,16 +102,29 @@ class _InformationGroup extends StatelessWidget {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(AppSpacing.sm),
-      decoration: BoxDecoration(color: color.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(AppRadius.md)),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(children: <Widget>[Icon(icon, size: 18, color: color), const SizedBox(width: AppSpacing.xs), Text(title, style: AppTypography.label.copyWith(color: color))]),
+          Row(
+            children: <Widget>[
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: AppSpacing.xs),
+              Text(title, style: AppTypography.label.copyWith(color: color)),
+            ],
+          ),
           const SizedBox(height: AppSpacing.xs),
           if (items.isEmpty)
             Text('None listed', style: AppTypography.bodySmall)
           else
-            for (final item in items) Padding(padding: const EdgeInsets.only(bottom: AppSpacing.xs), child: Text('• $item', style: AppTypography.bodySmall)),
+            for (final item in items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                child: Text('• $item', style: AppTypography.bodySmall),
+              ),
         ],
       ),
     );

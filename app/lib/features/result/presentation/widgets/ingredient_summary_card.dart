@@ -46,35 +46,31 @@ class IngredientSummaryCard extends ConsumerWidget {
         children: <Widget>[
           Text('Ingredients', style: AppTypography.title),
           const SizedBox(height: AppSpacing.md),
-          if (ingredients.isEmpty)
+          Wrap(
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.sm,
+            children: <Widget>[
+              _CountBadge(
+                label: '$safe Safe',
+                badge: StatusBadge(status: AppStatus.safe),
+              ),
+              _CountBadge(
+                label: '$attention Needs attention',
+                badge: StatusBadge(status: AppStatus.needsAttention),
+              ),
+              _CountBadge(
+                label: '$flagged Flagged',
+                badge: StatusBadge(status: AppStatus.flagged),
+              ),
+            ],
+          ),
+          if (ingredients.isEmpty) ...<Widget>[
+            const SizedBox(height: AppSpacing.md),
             Text(
-              'Ingredient data is not available for this mock result.',
+              'No ingredients were returned for this product.',
               style: AppTypography.bodySmall,
-            )
-          else
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final counts = <Widget>[
-                  StatusBadge(status: AppStatus.safe),
-                  StatusBadge(status: AppStatus.needsAttention),
-                  StatusBadge(status: AppStatus.flagged),
-                ];
-                final labels = <String>[
-                  '$safe Safe',
-                  '$attention Needs attention',
-                  '$flagged Flagged',
-                ];
-
-                return Wrap(
-                  spacing: AppSpacing.sm,
-                  runSpacing: AppSpacing.sm,
-                  children: <Widget>[
-                    for (var i = 0; i < counts.length; i++)
-                      _CountBadge(label: labels[i], badge: counts[i]),
-                  ],
-                );
-              },
             ),
+          ],
           const SizedBox(height: AppSpacing.lg),
           PrimaryButton(
             label: 'View all ingredients',

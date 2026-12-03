@@ -5,12 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/permissions/camera_permission.dart';
 
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
-import '../../result/data/models/mock_scan_data.dart';
 import '../../result/data/models/scan_result.dart';
-import '../../history/data/models/history_item.dart';
+import '../../home/providers/home_provider.dart';
 import '../../history/providers/history_provider.dart';
 import '../../result/providers/result_provider.dart';
 import '../data/scan_repository.dart';
@@ -18,10 +16,7 @@ import '../data/scan_repository.dart';
 final productLookupRepositoryProvider = Provider<ProductLookupRepository>((
   ref,
 ) {
-  final mode = ref.watch(repositoryModeProvider);
-  return mode == RepositoryMode.mock
-      ? const MockProductLookupRepository()
-      : RealProductLookupRepository(ref.watch(dioProvider));
+  return RealProductLookupRepository(ref.watch(dioProvider));
 });
 
 final barcodeLookupProvider = FutureProvider.family<ScanResult?, String>((
@@ -30,10 +25,6 @@ final barcodeLookupProvider = FutureProvider.family<ScanResult?, String>((
 ) {
   return ref.watch(productLookupRepositoryProvider).lookupByBarcode(barcode);
 });
-
-final mockScanResultsProvider = Provider<Map<String, ScanResult>>(
-  (ref) => buildMockScanResults(),
-);
 
 enum BarcodeScanStatus { idle, detected, error }
 
@@ -267,8 +258,8 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
         return;
       }
 
-      await _saveHistory(analysed);
       if (_cancelled) return;
+      _refreshHistory();
       state = ScanProcessingState(
         status: ProcessingStatus.success,
         result: analysed,
@@ -296,14 +287,21 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
 
     try {
       final labelState = ref.read(labelScanProvider);
+      if (labelState.result == null && labelState.imagePath == null) {
+        state = const ScanProcessingState(
+          status: ProcessingStatus.error,
+          message: 'Choose a label photo before starting the analysis.',
+        );
+        return;
+      }
       final result =
           labelState.result ??
           await ref
               .read(productLookupRepositoryProvider)
-              .analyseLabel(labelState.imagePath ?? 'mock-label');
+              .analyseLabel(labelState.imagePath!);
       if (_cancelled) return;
 
-      await _saveHistory(result);
+      _refreshHistory();
       if (_cancelled) return;
       state = ScanProcessingState(
         status: ProcessingStatus.success,
@@ -324,20 +322,9 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
     }
   }
 
-  Future<void> _saveHistory(ScanResult result) async {
-    if (ref.read(repositoryModeProvider) == RepositoryMode.real) return;
-    await ref
-        .read(historyRepositoryProvider)
-        .addHistoryItem(
-          HistoryItem(
-            id: 'mock-history-${result.id}-${DateTime.now().millisecondsSinceEpoch}',
-            resultId: result.id,
-            product: result.product,
-            safetyScore: result.overallSafetyScore,
-            classification: result.safetyClassification,
-            scannedAt: DateTime.now(),
-          ),
-        );
+  void _refreshHistory() {
+    ref.invalidate(historyProvider);
+    ref.invalidate(homeDashboardProvider);
   }
 
   void cancel() {

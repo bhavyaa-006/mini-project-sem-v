@@ -17,6 +17,7 @@ import '../../../shared/widgets/secondary_button.dart';
 import '../../../shared/widgets/section_header.dart';
 import '../../../shared/widgets/skeleton_loader.dart';
 import '../../../shared/widgets/status_badge.dart';
+import '../../profile/providers/profile_provider.dart';
 import '../models/recent_scan.dart';
 import '../providers/home_provider.dart';
 
@@ -48,13 +49,13 @@ class HomeScreen extends ConsumerWidget {
   }
 }
 
-class _HomeDataView extends StatelessWidget {
+class _HomeDataView extends ConsumerWidget {
   const _HomeDataView({required this.data});
 
   final HomeDashboardData data;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return SingleChildScrollView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(AppSpacing.md),
@@ -81,7 +82,7 @@ class _HomeDataView extends StatelessWidget {
                   child: EmptyState(
                     title: 'No recent scans',
                     message:
-                        'Scan or upload a product to build your safety history.',
+                        'No scans yet — scan a barcode or upload a label to start.',
                     icon: Icons.document_scanner_outlined,
                   ),
                 )
@@ -118,71 +119,55 @@ class _HomeDataView extends StatelessWidget {
   }
 }
 
-class _Header extends StatelessWidget {
-  void _openNotifications(BuildContext context) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(AppSpacing.lg),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const Icon(
-                Icons.notifications_none_outlined,
-                size: AppSizing.iconLg,
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              Text('No notifications', style: AppTypography.headline),
-              const SizedBox(height: AppSpacing.xs),
-              Text(
-                'You are all caught up.',
-                style: AppTypography.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: AppSpacing.lg),
-              PrimaryButton(
-                label: 'Done',
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+class _Header extends ConsumerWidget {
+  String _greeting(DateTime now) {
+    final hour = now.hour;
+    if (hour >= 21 || hour < 5) return 'Good night';
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final profile = ref.watch(profileProvider).asData?.value;
+    final profileName = profile?.name.trim() ?? '';
+    final email = profile?.email.trim() ?? '';
+    final displayName = profileName.isNotEmpty
+        ? profileName
+        : email.split('@').first;
+    final initial = displayName.isNotEmpty
+        ? displayName.substring(0, 1).toUpperCase()
+        : null;
+
     return Row(
       children: <Widget>[
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Text('Good morning', style: AppTypography.bodySmall),
+              Text(_greeting(DateTime.now()), style: AppTypography.bodySmall),
               const SizedBox(height: AppSpacing.xs),
-              Text('Aarav', style: AppTypography.headline),
+              Text(
+                displayName.isEmpty ? 'Welcome' : displayName,
+                style: AppTypography.headline,
+              ),
             ],
           ),
         ),
-        IconButton(
-          tooltip: 'Notifications',
-          onPressed: () => _openNotifications(context),
-          icon: const Icon(Icons.notifications_none_outlined),
-        ),
-        const SizedBox(width: AppSpacing.xs),
         Semantics(
           button: true,
           label: 'Open profile',
           child: InkResponse(
             onTap: () => context.push(AppRoutes.profile),
             radius: AppSizing.iconLg,
-            child: const CircleAvatar(
+            child: CircleAvatar(
               radius: 22,
               backgroundColor: AppColors.mint,
               foregroundColor: AppColors.primary,
-              child: Text('A'),
+              child: initial == null
+                  ? const Icon(Icons.person_outline)
+                  : Text(initial),
             ),
           ),
         ),
@@ -259,8 +244,10 @@ class _Statistics extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final width = (constraints.maxWidth - AppSpacing.sm * 2) / 3;
-        return Row(
+        final width = (constraints.maxWidth - AppSpacing.sm) / 2;
+        return Wrap(
+          spacing: AppSpacing.sm,
+          runSpacing: AppSpacing.sm,
           children: <Widget>[
             SizedBox(
               width: width,
@@ -271,7 +258,6 @@ class _Statistics extends StatelessWidget {
                 color: AppColors.primary,
               ),
             ),
-            const SizedBox(width: AppSpacing.sm),
             SizedBox(
               width: width,
               child: _StatTile(
@@ -281,7 +267,6 @@ class _Statistics extends StatelessWidget {
                 color: AppColors.success,
               ),
             ),
-            const SizedBox(width: AppSpacing.sm),
             SizedBox(
               width: width,
               child: _StatTile(
@@ -289,6 +274,15 @@ class _Statistics extends StatelessWidget {
                 label: 'Attention',
                 icon: Icons.warning_amber_rounded,
                 color: AppColors.warning,
+              ),
+            ),
+            SizedBox(
+              width: width,
+              child: _StatTile(
+                value: '${data.flaggedProducts}',
+                label: 'Flagged',
+                icon: Icons.cancel_outlined,
+                color: AppColors.danger,
               ),
             ),
           ],
@@ -352,7 +346,7 @@ class _RecentScanTile extends StatelessWidget {
         ),
         child: Row(
           children: <Widget>[
-            const ProductImage(size: 56),
+            ProductImage(imageUrl: scan.imageUrl, size: 56),
             const SizedBox(width: AppSpacing.sm),
             Expanded(
               child: Column(
@@ -370,7 +364,7 @@ class _RecentScanTile extends StatelessWidget {
               ),
             ),
             const SizedBox(width: AppSpacing.sm),
-            Text('${scan.score}', style: AppTypography.title),
+            Text(scan.score?.toString() ?? '—', style: AppTypography.title),
             const SizedBox(width: AppSpacing.xs),
             const Icon(Icons.chevron_right, color: AppColors.secondaryText),
           ],

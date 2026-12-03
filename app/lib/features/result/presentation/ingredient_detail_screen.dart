@@ -280,7 +280,7 @@ class _VerificationCard extends StatelessWidget {
 
     final explanation = switch (status) {
       VerificationStatus.verified =>
-        'Verified means the mock label text clearly supports this ingredient entry.',
+        'This ingredient was present in the product information used for analysis.',
       VerificationStatus.uncertain =>
         'Uncertain means the source or classification could not be fully confirmed.',
       VerificationStatus.missing =>

@@ -3,8 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:safescan_app/core/permissions/camera_permission.dart';
 import 'package:safescan_app/features/scan/providers/scan_provider.dart';
 
-class MockCameraPermissionService implements CameraPermissionService {
-  MockCameraPermissionService(this.permission);
+class FakeCameraPermissionService implements CameraPermissionService {
+  FakeCameraPermissionService(this.permission);
 
   final CameraPermissionStatus permission;
 
@@ -27,7 +27,10 @@ void main() {
     await notifier.detect('890100100001');
     await Future<void>.delayed(const Duration(milliseconds: 400));
 
-    expect(container.read(barcodeScanProvider).status, BarcodeScanStatus.detected);
+    expect(
+      container.read(barcodeScanProvider).status,
+      BarcodeScanStatus.detected,
+    );
     expect(container.read(barcodeScanProvider).barcode, '890100100001');
 
     await notifier.detect('890100100002');
@@ -48,9 +51,13 @@ void main() {
   });
 
   test('permission states map through the injectable service', () async {
-    final container = ProviderContainer(overrides: [
-      cameraPermissionServiceProvider.overrideWithValue(MockCameraPermissionService(CameraPermissionStatus.permanentlyDenied)),
-    ]);
+    final container = ProviderContainer(
+      overrides: [
+        cameraPermissionServiceProvider.overrideWithValue(
+          FakeCameraPermissionService(CameraPermissionStatus.permanentlyDenied),
+        ),
+      ],
+    );
     addTearDown(container.dispose);
 
     final service = container.read(cameraPermissionServiceProvider);

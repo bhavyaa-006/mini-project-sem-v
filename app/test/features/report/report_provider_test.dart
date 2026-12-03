@@ -13,7 +13,7 @@ class TestReportRepository implements ReportRepository {
 
   @override
   Future<File> downloadPdf(String scanId) async {
-    if (fail) throw Exception('MOCK report failure');
+    if (fail) throw Exception('Report generation failed.');
     await file.writeAsString('SAMPLE $scanId');
     return file;
   }
@@ -35,7 +35,7 @@ void main() {
     );
     addTearDown(container.dispose);
 
-    await container.read(reportProvider.notifier).generate('mock-food-good');
+    await container.read(reportProvider.notifier).generate('scan-food-1');
 
     expect(container.read(reportProvider).status, ReportStatus.success);
     expect(await temp.exists(), isTrue);
@@ -58,7 +58,7 @@ void main() {
     );
     addTearDown(container.dispose);
 
-    await container.read(reportProvider.notifier).generate('mock-food-good');
+    await container.read(reportProvider.notifier).generate('scan-food-1');
 
     expect(container.read(reportProvider).status, ReportStatus.error);
     expect(container.read(reportProvider).message, contains('could not'));

@@ -3,17 +3,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:safescan_app/core/router/routes.dart';
-import 'package:safescan_app/features/history/data/history_repository.dart';
 import 'package:safescan_app/features/history/presentation/history_screen.dart';
 import 'package:safescan_app/features/history/providers/history_provider.dart';
-import 'package:safescan_app/features/home/data/home_repository.dart';
 import 'package:safescan_app/features/home/presentation/home_screen.dart';
 import 'package:safescan_app/features/home/providers/home_provider.dart';
-import 'package:safescan_app/features/result/data/analysis_repository.dart';
+import 'package:safescan_app/features/result/data/models/scan_result.dart';
 import 'package:safescan_app/features/result/providers/result_provider.dart';
-import 'package:safescan_app/features/scan/data/scan_repository.dart';
 import 'package:safescan_app/features/scan/presentation/scan_processing_screen.dart';
 import 'package:safescan_app/features/scan/providers/scan_provider.dart';
+import 'package:safescan_app/features/profile/providers/profile_provider.dart';
+import 'package:safescan_app/features/home/models/recent_scan.dart';
+import 'package:safescan_app/features/history/data/models/history_item.dart';
+import 'package:safescan_app/shared/widgets/status_badge.dart';
+import '../support/test_doubles.dart';
 
 void main() {
   testWidgets('Home to History and back preserves the Home route', (
@@ -43,10 +45,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Scanner'), findsOneWidget);
 
-    await tester.tap(find.text('Start mock scan'));
+    await tester.tap(find.text('Start barcode analysis'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 1500));
-    expect(find.text('Saved report: mock-food-good'), findsOneWidget);
+    expect(find.text('Saved report: scan-food-1'), findsOneWidget);
 
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
@@ -58,29 +60,28 @@ void main() {
     router.dispose();
   });
 
-  testWidgets(
-    'Back during loading cancels the mock scan and returns to Scanner',
-    (tester) async {
-      final router = _testRouter();
-      await tester.pumpWidget(_app(router));
-      await tester.pump(const Duration(milliseconds: 750));
+  testWidgets('Back during loading cancels the scan and returns to Scanner', (
+    tester,
+  ) async {
+    final router = _testRouter();
+    await tester.pumpWidget(_app(router));
+    await tester.pump(const Duration(milliseconds: 750));
 
-      await tester.tap(find.text('Scan Barcode'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Start mock scan'));
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('Processing scan'), findsOneWidget);
+    await tester.tap(find.text('Scan Barcode'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start barcode analysis'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('Processing scan'), findsOneWidget);
 
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-      expect(find.text('Scanner'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Scanner'), findsOneWidget);
 
-      await tester.pump(const Duration(seconds: 2));
-      expect(find.text('Saved report: mock-food-good'), findsNothing);
-      expect(find.text('Scanner'), findsOneWidget);
-      router.dispose();
-    },
-  );
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('Saved report: scan-food-1'), findsNothing);
+    expect(find.text('Scanner'), findsOneWidget);
+    router.dispose();
+  });
 
   testWidgets('Saved report opened from History returns to History', (
     tester,
@@ -89,48 +90,57 @@ void main() {
     await tester.pumpWidget(_app(router));
     await tester.pump(const Duration(milliseconds: 450));
 
-    await tester.tap(find.text('MOCK Wholegrain Breakfast Oats').first);
+    await tester.tap(find.text('Test Product').first);
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('Saved report: mock-food-good'), findsOneWidget);
+    expect(find.text('Saved report: scan-food-1'), findsOneWidget);
 
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('History'), findsOneWidget);
     router.dispose();
   });
-
-  testWidgets('Back closes a Home bottom sheet without leaving Home', (
-    tester,
-  ) async {
-    final router = _testRouter();
-    await tester.pumpWidget(_app(router));
-    await tester.pump(const Duration(milliseconds: 750));
-
-    await tester.tap(find.byTooltip('Notifications'));
-    await tester.pumpAndSettle();
-    expect(find.text('No notifications'), findsOneWidget);
-
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(find.text('No notifications'), findsNothing);
-    expect(find.text('Your products.\nYour safety.'), findsOneWidget);
-    router.dispose();
-  });
 }
 
 Widget _app(GoRouter router) {
+  final result = scanResultFixture();
   return ProviderScope(
     overrides: [
-      homeRepositoryProvider.overrideWithValue(const MockHomeRepository()),
+      homeRepositoryProvider.overrideWithValue(
+        FakeHomeRepository(
+          homeDashboardFixture(
+            recentScans: const <RecentScan>[
+              RecentScan(
+                id: 'scan-food-1',
+                name: 'Test Product',
+                score: 82,
+                status: AppStatus.safe,
+              ),
+            ],
+            safe: 1,
+          ),
+        ),
+      ),
       historyRepositoryProvider.overrideWithValue(
-        const MockHistoryRepository(delay: Duration.zero),
+        FakeHistoryRepository(<HistoryItem>[
+          HistoryItem(
+            id: 'scan-food-1',
+            resultId: 'scan-food-1',
+            product: result.product,
+            safetyScore: result.overallSafetyScore,
+            classification: result.safetyClassification,
+            scannedAt: result.timestamp,
+          ),
+        ]),
       ),
       productLookupRepositoryProvider.overrideWithValue(
-        const MockProductLookupRepository(delay: Duration.zero),
+        FakeProductLookupRepository(result: result),
       ),
       analysisRepositoryProvider.overrideWithValue(
-        const MockAnalysisRepository(delay: Duration.zero),
+        FakeAnalysisRepository(
+          results: <String, ScanResult>{result.id: result},
+        ),
       ),
+      profileRepositoryProvider.overrideWithValue(FakeProfileRepository()),
     ],
     child: MaterialApp.router(routerConfig: router),
   );
@@ -157,7 +167,7 @@ GoRouter _testRouter({String initialLocation = AppRoutes.home}) {
               child: ElevatedButton(
                 onPressed: () =>
                     context.push(AppRoutes.scanProcessingPath('890100100001')),
-                child: const Text('Start mock scan'),
+                child: const Text('Start barcode analysis'),
               ),
             ),
           ),
