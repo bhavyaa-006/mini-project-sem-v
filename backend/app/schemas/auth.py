@@ -21,6 +21,14 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class AuthenticatedUser(BaseModel):
+    id: str
+    name: str
+    email: EmailStr
+    role: str
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    user: AuthenticatedUser

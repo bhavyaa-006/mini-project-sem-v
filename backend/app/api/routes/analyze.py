@@ -1,11 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
 from app.services.product_service import get_or_fetch_product
-from app.services.analysis_service import analyze_product
+from app.services.analysis_service import get_latest_product_analysis, persist_analysis
 from app.models.product import Product
 from app.models.user import User
 
@@ -29,8 +29,7 @@ async def analyze(
                 category=payload.category or "food",
             )
             db.add(product)
-            db.commit()
-            db.refresh(product)
+            db.flush()
     elif payload.product_name:
         # No barcode – create inline product from OCR text / name
         product = Product(
@@ -39,15 +38,11 @@ async def analyze(
             ingredients_text=payload.ocr_text,
         )
         db.add(product)
-        db.commit()
-        db.refresh(product)
+        db.flush()
     else:
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
 
-    result = analyze_product(
-        db, product,
-        ocr_text=payload.ocr_text,
-        user_allergies=current_user.allergies,
-        user_skin_type=current_user.skin_type,
-    )
-    return result
+    existing = get_latest_product_analysis(db, current_user, product)
+    if existing is not None:
+        return existing
+    return persist_analysis(db, current_user, product, ocr_text=payload.ocr_text)

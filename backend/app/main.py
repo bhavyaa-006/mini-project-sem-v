@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from fastapi.responses import JSONResponse
@@ -14,8 +17,10 @@ import app.models  # noqa: F401 - ensure all models are registered in SQLAlchemy
 
 # Import all route modules
 from app.api.routes import (
-    health, auth, product, analyze, scan, profile, history, report, alternatives, admin
+    health, auth, product, analyze, scan, profile, history, report, alternatives, admin, results
 )
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -44,7 +49,44 @@ app.add_middleware(SlowAPIMiddleware)
 
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request, exc):
-    return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Try again later."})
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Rate limit exceeded. Try again later.", "code": "rate_limit_exceeded"},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": "Request validation failed", "code": "validation_error"},
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(request, exc: StarletteHTTPException):
+    codes = {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        422: "validation_error",
+    }
+    detail = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    return JSONResponse(
+        status_code=exc.status_code,
+        headers=exc.headers,
+        content={"detail": detail, "code": codes.get(exc.status_code, "http_error")},
+    )
+
+
+@app.exception_handler(Exception)
+async def internal_error_handler(request, exc: Exception):
+    logger.exception("Unhandled API error")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "code": "internal_server_error"},
+    )
 
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
@@ -66,6 +108,7 @@ app.include_router(analyze.router, prefix=API_PREFIX)
 app.include_router(scan.router, prefix=API_PREFIX)
 app.include_router(profile.router, prefix=API_PREFIX)
 app.include_router(history.router, prefix=API_PREFIX)
+app.include_router(results.router, prefix=API_PREFIX)
 app.include_router(report.router)             # /report/{scan_id}/pdf (matches React client)
 app.include_router(alternatives.router, prefix=API_PREFIX)
 app.include_router(admin.router, prefix=API_PREFIX)

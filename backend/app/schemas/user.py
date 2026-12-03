@@ -11,6 +11,7 @@ class UserProfileResponse(BaseModel):
     skin_type: Optional[str] = None
     dietary_preferences: List[str] = []
     allergies: List[str] = []
+    ingredient_preferences: List[str] = []
     scans_count: int = 0
     created_at: str
 
@@ -22,3 +23,4 @@ class UpdateProfileRequest(BaseModel):
     skin_type: Optional[str] = None
     dietary_preferences: Optional[List[str]] = None
     allergies: Optional[List[str]] = None
+    ingredient_preferences: Optional[List[str]] = None

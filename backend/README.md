@@ -11,10 +11,13 @@ cp .env.example .env
 # 2. Start services
 docker compose up -d
 
-# 3. Seed hazard ingredients database
+# 3. Apply database migrations
+docker compose exec api alembic upgrade head
+
+# 4. Seed hazard ingredients database
 docker compose exec api python -m scripts.seed_hazard_ingredients
 
-# 4. Access API docs
+# 5. Access API docs
 open http://localhost:8000/docs
 ```
 
@@ -48,5 +51,8 @@ pytest tests/ -v
 | GET  | `/api/v1/user/profile` | Get user profile |
 | PUT  | `/api/v1/user/profile` | Update preferences/allergies |
 | GET  | `/api/v1/history/` | Scan history |
+| DELETE | `/api/v1/history/{scan_id}` | Delete one scan |
+| DELETE | `/api/v1/history/` | Clear scan history |
+| GET  | `/api/v1/results/{scan_id}` | Fetch a persisted analysis |
 | GET  | `/report/{scan_id}/pdf` | Download PDF audit report |
 | GET  | `/api/v1/alternatives/{product_id}` | Get alternative products |

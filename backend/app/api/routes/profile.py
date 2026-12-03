@@ -22,6 +22,7 @@ def get_profile(
         skin_type=current_user.skin_type,
         dietary_preferences=current_user.dietary_preferences or [],
         allergies=current_user.allergies or [],
+        ingredient_preferences=current_user.ingredient_preferences or [],
         scans_count=scans_count,
         created_at=current_user.created_at.isoformat(),
     )
@@ -41,6 +42,8 @@ def update_profile(
         current_user.dietary_preferences = payload.dietary_preferences
     if payload.allergies is not None:
         current_user.allergies = payload.allergies
+    if payload.ingredient_preferences is not None:
+        current_user.ingredient_preferences = payload.ingredient_preferences
     db.commit()
     db.refresh(current_user)
 
@@ -52,6 +55,7 @@ def update_profile(
         skin_type=current_user.skin_type,
         dietary_preferences=current_user.dietary_preferences or [],
         allergies=current_user.allergies or [],
+        ingredient_preferences=current_user.ingredient_preferences or [],
         scans_count=current_user.scans.count(),
         created_at=current_user.created_at.isoformat(),
     )

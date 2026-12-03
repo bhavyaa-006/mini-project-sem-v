@@ -19,9 +19,9 @@ def download_report(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        scan_uuid = uuid.UUID(scan_id) if isinstance(scan_id, str) else scan_id
-    except (ValueError, TypeError):
-        scan_uuid = scan_id
+        scan_uuid = uuid.UUID(scan_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Scan not found")
 
     scan = db.query(Scan).filter(
         Scan.id == scan_uuid,

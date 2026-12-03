@@ -1,12 +1,12 @@
 """
 Scan history service – retrieve past scans for a user.
 """
+import json
 from typing import List
+from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.models.scan import Scan
-from app.models.result import Result
-from app.models.product import Product
 from app.schemas.history import ScanHistoryItem
 
 
@@ -15,7 +15,7 @@ def _rating_label(tier: str) -> str:
             "mediocre": "Mediocre", "poor": "Poor / Risky"}.get(tier or "", "Unknown")
 
 
-def get_user_history(db: Session, user_id: str) -> List[ScanHistoryItem]:
+def get_user_history(db: Session, user_id: UUID) -> List[ScanHistoryItem]:
     scans = (
         db.query(Scan)
         .filter(Scan.user_id == user_id)
@@ -40,9 +40,18 @@ def get_user_history(db: Session, user_id: str) -> List[ScanHistoryItem]:
                 rating_tier=result.rating_tier or "poor",
                 rating_label=_rating_label(result.rating_tier),
                 is_compliant=result.is_compliant,
-                flagged_count=0,  # simplified
+                flagged_count=_flagged_count(result.report_json),
                 timestamp=scan.scanned_at.isoformat(),
                 thumbnail_url=product.image_url,
             )
         )
     return items
+
+
+def _flagged_count(report_json: str | None) -> int:
+    if not report_json:
+        return 0
+    try:
+        return len(json.loads(report_json).get("flagged_ingredients", []))
+    except (TypeError, ValueError):
+        return 0

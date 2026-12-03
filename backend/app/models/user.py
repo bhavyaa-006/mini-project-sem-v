@@ -18,6 +18,7 @@ class User(Base):
     skin_type = Column(String(50), nullable=True)
     dietary_preferences = Column(JSON, nullable=False, default=list)
     allergies = Column(JSON, nullable=False, default=list)
+    ingredient_preferences = Column(JSON, nullable=False, default=list)
 
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

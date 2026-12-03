@@ -45,6 +45,7 @@ class AlternativeProduct(BaseModel):
 
 
 class ProductAnalysisResponse(BaseModel):
+    scan_id: str
     id: str
     barcode: Optional[str] = None
     name: str
