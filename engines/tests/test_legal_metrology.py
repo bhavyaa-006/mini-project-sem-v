@@ -33,9 +33,11 @@ def test_fully_compliant_indian_food_pack():
     assert check(result, "6(1)(da)").extracted_value is not None
 
 
-def test_missing_tax_clause_fails():
-    result = evaluate_legal_metrology("MRP Rs. 85.00", product_name="Test Snack")
-    assert check(result, "6(1)(e)").status == ComplianceStatus.FAIL
+def test_valid_mrp_without_tax_clause_passes_and_missing_is_unknown():
+    result = evaluate_legal_metrology("MRP: ₹330.00", product_name="Test Snack")
+    assert check(result, "6(1)(e)").status == ComplianceStatus.PASS
+    missing = evaluate_legal_metrology("Net Wt: 100 g", product_name="Test Snack")
+    assert check(missing, "6(1)(e)").status == ComplianceStatus.UNKNOWN
 
 
 def test_non_si_quantity_fails():

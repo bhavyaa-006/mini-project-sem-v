@@ -26,7 +26,7 @@ _BOUNDARY_RE = re.compile(
     re.IGNORECASE,
 )
 _PRICE_RE = re.compile(
-    r"(?:₹|Rs\.?|INR)?[\s:\-]{0,6}(\d{1,5}(?:\.\d{1,2})?)(?:\s*/-)?"
+    r"[\s:\-]{0,4}(?:(?:₹|Rs\.?|INR)[\s:\-\.]{0,4})?(\d{1,5}(?:\.\d{1,2})?)(?:\s*/-)?"
     r"(?![\d.])(?!\s*/\s*(?:g|gm|gms|kg|ml|l|ltr|unit|pc|pcs|\d)\b)",
     re.IGNORECASE,
 )

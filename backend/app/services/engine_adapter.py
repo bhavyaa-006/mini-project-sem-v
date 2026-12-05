@@ -243,30 +243,41 @@ def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
         energy_kj = round(energy_kcal * 4.184, 3)
         facts["energy_kj"] = energy_kj
 
-    add("fat_g", "fat_100g", "total-fat_100g", "fat")
+    add("fat_g", "fat_100g", "total-fat_100g", "total_fat_g", "fat_g", "fat")
     add(
         "saturated_fat_g",
         "saturated-fat_100g",
         "saturated_fat_100g",
+        "saturated_fat_g",
         "saturated-fat",
     )
-    add("trans_fat_g", "trans-fat_100g", "trans_fat_100g", "trans-fat")
+    add("trans_fat_g", "trans-fat_100g", "trans_fat_100g", "trans_fat_g", "trans-fat")
     add(
         "carbohydrates_g",
         "carbohydrates_100g",
         "carbohydrate_100g",
+        "carbohydrates_g",
         "carbohydrates",
         "carbohydrate",
     )
-    add("sugars_g", "sugars_100g", "sugar_100g", "sugars", "sugar")
+    add("sugars_g", "sugars_100g", "sugar_100g", "sugars_g", "sugars", "sugar")
     add(
         "added_sugars_g",
         "added-sugars_100g",
         "added_sugars_100g",
+        "added_sugars_g",
         "added-sugars",
     )
-    add("fiber_g", "fiber_100g", "fibers_100g", "fiber", "fibers")
-    add("protein_g", "proteins_100g", "protein_100g", "proteins", "protein")
+    add("fiber_g", "fiber_100g", "fibers_100g", "fiber_g", "fiber", "fibers")
+    add(
+        "protein_g",
+        "proteins_100g",
+        "protein_100g",
+        "proteins_g",
+        "protein_g",
+        "proteins",
+        "protein",
+    )
 
     sodium_mg = add(
         "sodium_mg",
@@ -739,6 +750,9 @@ def _should_upgrade_with_ai(
         return False
     if not current_value or not current_value.strip():
         return True
+    if field == "mrp" and parse_mrp(ai_value).found:
+        if "tax" in ai_value.casefold() and "tax" not in current_value.casefold():
+            return True
     if field == "manufacturer_address":
         current_has_pin = bool(re.search(r"\b\d{6}\b", current_value))
         ai_has_pin = bool(re.search(r"\b\d{6}\b", ai_value))
@@ -760,6 +774,80 @@ def _should_upgrade_with_ai(
         if len(ai_value.strip()) > len(current_value.strip()) + 3:
             return True
     return False
+
+
+def _vision_nutrition_and_score(
+    vision: Optional[VisionLabelExtraction],
+) -> tuple[dict[str, float], Optional[str], Optional[float]]:
+    if vision is None or not vision.nutrition_facts:
+        return {}, None, None
+    facts = _nutrition_facts(vision.nutrition_facts)
+    domain_is_food = vision.category == "food" or (
+        vision.category is None and len(facts) >= 3
+    )
+    core_keys = ("energy_kcal", "sugars_g", "saturated_fat_g", "sodium_mg", "protein_g")
+    if domain_is_food and all(key in facts for key in core_keys):
+        profile = NutrientProfile(
+            energy_kcal=facts["energy_kcal"],
+            sugars_g=facts["sugars_g"],
+            saturated_fat_g=facts["saturated_fat_g"],
+            sodium_mg=facts["sodium_mg"],
+            fiber_g=facts.get("fiber_g", 0.0),
+            protein_g=facts["protein_g"],
+            fvl_percent=facts.get("fvl_percent", 0.0),
+        )
+        health = calculate_nutri_score(profile)
+        grade = health.nutri_grade.value if health.nutri_grade is not None else None
+        if health.status == DataStatus.OK and grade in NUTRI_GRADE_SCORES:
+            return facts, grade, NUTRI_GRADE_SCORES[grade]
+    return facts, None, None
+
+
+def sync_explanation_with_legal_metrology(
+    legal: LegalMetrology,
+    *,
+    positive_points: Sequence[str],
+    negative_points: Sequence[str],
+    ingredients_count: int = 0,
+) -> tuple[list[str], list[str]]:
+    """Keep Verified/Uncertain explanation bullets aligned with merged Legal Metrology."""
+    pos = [
+        item
+        for item in positive_points
+        if not item.startswith("Verified label declarations:")
+        and not item.startswith("All mandatory label fields present")
+        and not item.startswith("Extracted ")
+    ]
+    neg = [
+        item
+        for item in negative_points
+        if not item.startswith("Missing label fields:")
+    ]
+
+    verified_labels = list(
+        dict.fromkeys(
+            [
+                *legal.verified_fields,
+                *(
+                    label
+                    for label, status in legal.field_statuses.items()
+                    if status.casefold().replace("_", "") in {"compliant", "verified", "pass"}
+                ),
+            ]
+        )
+    )
+    if legal.compliant:
+        pos.append("All mandatory label fields present (Legal Metrology compliant).")
+    elif verified_labels:
+        pos.append(f"Verified label declarations: {', '.join(verified_labels)}.")
+
+    if ingredients_count > 0 and not pos:
+        pos.append(f"Extracted {ingredients_count} declared ingredient(s) from label.")
+
+    if legal.missing_fields:
+        neg.append(f"Missing label fields: {', '.join(legal.missing_fields[:3])}.")
+
+    return list(dict.fromkeys(pos)), list(dict.fromkeys(neg))
 
 
 AI_UNSET = object()
@@ -837,23 +925,34 @@ def _apply_openrouter_enrichment(
         target_status = "unable_to_verify" if unidentified else "compliant"
         target_check_status = "unable_to_verify" if unidentified else "pass"
 
+        matching_indices = [
+            index
+            for index, check in enumerate(checks)
+            if check.field == field
+            and not (
+                check.clause_id == "6(3)"
+                and check.status.casefold() in {"fail", "non_compliant"}
+            )
+        ]
+        valid_ai_mrp = field == "mrp" and parse_mrp(ai_value).found
+        if valid_ai_mrp:
+            target_status = "unable_to_verify" if unidentified else "compliant"
+            target_check_status = "unable_to_verify" if unidentified else "pass"
         if unidentified:
             field_statuses[label] = "unable_to_verify"
-        elif field_statuses.get(label) != "non_compliant":
+        elif valid_ai_mrp or field_statuses.get(label) != "non_compliant":
             field_statuses[label] = "compliant"
             verified_fields.append(label)
             resolved_fields.add(field)
 
-        matching_indices = [
-            index for index, check in enumerate(checks) if check.field == field
-        ]
         if matching_indices:
             for index in matching_indices:
                 check = checks[index]
-                if unidentified or check.status.casefold() not in {
-                    "fail",
-                    "non_compliant",
-                }:
+                if (
+                    unidentified
+                    or valid_ai_mrp
+                    or check.status.casefold() not in {"fail", "non_compliant"}
+                ):
                     checks[index] = check.model_copy(
                         update={
                             "status": target_check_status,
@@ -1773,22 +1872,37 @@ class EngineAdapter:
             if value
         ]
         field_statuses = {
-            labels[field]: "unable_to_verify"
+            labels[field]: "compliant"
+            if vision is not None and legal_values.get(field)
+            else "unable_to_verify"
             for field, value in legal_values.items()
             if value
         }
+        verified_fields: list[str] = [
+            labels[field]
+            for field, value in legal_values.items()
+            if value
+        ]
         _apply_openrouter_enrichment(
             text,
             legal_values=legal_values,
             checks=checks,
             field_statuses=field_statuses,
-            verified_fields=[],
+            verified_fields=verified_fields,
             missing_fields=[],
             display_fields=labels,
             off_verified_fields={},
             unidentified=True,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
+        )
+        verified_fields = list(
+            dict.fromkeys(
+                [
+                    *verified_fields,
+                    *(labels[field] for field, value in legal_values.items() if value),
+                ]
+            )
         )
         legal = LegalMetrology(
             compliant=False,
@@ -1797,25 +1911,15 @@ class EngineAdapter:
                 "Product category could not be identified. Legal-metrology "
                 "compliance checks were not run."
             ),
+            verified_fields=verified_fields,
+            verified_declarations=verified_fields,
             field_statuses=field_statuses,
             checks=checks,
             clause_checks=checks,
             raw_ocr_text=text or None,
         )
-        negative_points = [
-            "Product name and category are unavailable; scoring and compliance "
-            "evaluation were not run."
-        ]
-        if vision is not None and vision.allergens:
-            negative_points.append(
-                f"Allergens declared: {', '.join(vision.allergens)}."
-            )
-        if not ingredients_list:
-            negative_points.append("No ingredients declaration was extracted from OCR.")
-        vision_nutrition = (
-            dict(vision.nutrition_facts)
-            if vision is not None and vision.nutrition_facts
-            else {}
+        vision_nutrition, vision_nutri_grade, vision_score = _vision_nutrition_and_score(
+            vision
         )
         off_nutrition = (
             _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
@@ -1825,6 +1929,33 @@ class EngineAdapter:
             )
             else {}
         )
+        merged_nutrition = {**vision_nutrition, **off_nutrition}
+
+        negative_points: list[str] = []
+        if vision is None or not (vision.product_name or vision.category):
+            negative_points.append(
+                "Product name and category are unavailable; scoring and compliance "
+                "evaluation were not run."
+            )
+        if vision is not None and vision.allergens:
+            negative_points.append(
+                f"Allergens declared: {', '.join(vision.allergens)}."
+            )
+        if not ingredients_list:
+            negative_points.append("No ingredients declaration was extracted from OCR.")
+
+        positive_points: list[str] = []
+        if vision_nutri_grade in ("A", "B"):
+            positive_points.append(
+                f"Nutri-Score grade {vision_nutri_grade} — nutritionally strong."
+            )
+        positive_points, negative_points = sync_explanation_with_legal_metrology(
+            legal,
+            positive_points=positive_points,
+            negative_points=negative_points,
+            ingredients_count=len(ingredients_list),
+        )
+        tier = _rating_tier(vision_score) if vision_score is not None else None
         return ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
@@ -1832,13 +1963,14 @@ class EngineAdapter:
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
             category=vision.category if vision is not None else None,
-            score=None,
-            rating_tier=None,
-            rating_label=None,
+            score=round(vision_score, 1) if vision_score is not None else None,
+            rating_tier=tier,
+            rating_label=_rating_label(tier) if tier is not None else None,
+            nutri_score=vision_nutri_grade,
             summary=(
-                "Extracted product declarations and ingredients directly from the "
-                "label image without database category-dependent scoring."
-                if vision is not None and (vision.product_name or vision.category)
+                "Extracted product declarations, nutrition table, and ingredients "
+                "directly from the label image."
+                if vision is not None and (vision.product_name or vision.category or merged_nutrition)
                 else "Product identity and category could not be verified from the "
                 "available label text. Extracted declarations are shown without "
                 "category-dependent scoring."
@@ -1847,12 +1979,13 @@ class EngineAdapter:
             ingredients_text=ingredients_text,
             ingredients_list=ingredients_list,
             flagged_ingredients=[],
+            positive_points=positive_points,
             negative_points=negative_points,
             legal_metrology=legal,
             alternatives=[],
             scanned_at=datetime.now(timezone.utc).isoformat(),
             pack_verified=False,
-            nutrition_facts=vision_nutrition or off_nutrition,
+            nutrition_facts=merged_nutrition,
         )
 
     def analyze_product(
@@ -1892,11 +2025,21 @@ class EngineAdapter:
                 "nova_group": _off_int(product.off_data, "nova_group"),
             })
         nutriments = _read_off_data(product.off_data).get("nutriments")
-        nutrition_facts = (
+        off_nutrition_facts = (
             _nutrition_facts(nutriments)
             if isinstance(nutriments, Mapping)
             else {}
         )
+        vision_input = (
+            precomputed_ai_fields
+            if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+            else None
+        )
+        vision_nutrition_facts, vision_nutri_grade, vision_score = (
+            _vision_nutrition_and_score(vision_input)
+        )
+        # Preserve existing OFF nutrition keys; fill missing ones from Vision label table.
+        nutrition_facts = {**vision_nutrition_facts, **off_nutrition_facts}
 
         hazard_records = (
             db.query(HazardIngredient)
@@ -1959,12 +2102,21 @@ class EngineAdapter:
 
         positive_points: List[str] = []
         negative_points: List[str] = []
-        if score_available and score >= 75:
+        effective_nutri_score = nutri_score or _stored_nutri_grade(product) or vision_nutri_grade
+        effective_score = score
+        if not score_available and vision_score is not None and domain == ProductDomain.FOOD:
+            deductions = sum(
+                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+            )
+            effective_score = max(0.0, min(100.0, vision_score - deductions))
+            score_available = True
+
+        if score_available and effective_score >= 75:
             positive_points.append("Overall health score is excellent.")
-        if nutri_score in ("A", "B"):
-            positive_points.append(f"Nutri-Score grade {nutri_score} — nutritionally strong.")
-        if legal_metrology.compliant:
-            positive_points.append("All mandatory label fields present (Legal Metrology compliant).")
+        if effective_nutri_score in ("A", "B"):
+            positive_points.append(
+                f"Nutri-Score grade {effective_nutri_score} — nutritionally strong."
+            )
 
         high_hazards = [item for item in flagged if item.hazard_level == "high"]
         if high_hazards:
@@ -1975,12 +2127,15 @@ class EngineAdapter:
         if not score_available:
             negative_points.append(unavailable_message)
         negative_points.extend(personal_alerts)
-        if legal_metrology.missing_fields:
-            negative_points.append(
-                f"Missing label fields: {', '.join(legal_metrology.missing_fields[:3])}."
-            )
-        if score_available and score < 25:
+        if score_available and effective_score < 25:
             negative_points.append("Very low health score — consider a healthier alternative.")
+
+        positive_points, negative_points = sync_explanation_with_legal_metrology(
+            legal_metrology,
+            positive_points=positive_points,
+            negative_points=negative_points,
+            ingredients_count=len(ingredient_list),
+        )
 
         summary = " ".join(
             generate_rule_based_highlights(
@@ -1990,7 +2145,7 @@ class EngineAdapter:
                 ranked_alternatives,
             )
         )
-        tier = _rating_tier(score)
+        tier = _rating_tier(effective_score)
         return ProductAnalysisResponse(
             scan_id=scan_id,
             id=str(product.id),
@@ -1998,10 +2153,10 @@ class EngineAdapter:
             name=_product_name(product),
             brand=_product_brand(product),
             category=_product_category(product),
-            score=round(score, 1),
+            score=round(effective_score, 1),
             rating_tier=tier,
             rating_label=_rating_label(tier),
-            nutri_score=nutri_score or _stored_nutri_grade(product),
+            nutri_score=effective_nutri_score,
             safety_score=round(safety_score, 1) if safety_score is not None else None,
             summary=summary,
             image_url=_product_image_url(product),

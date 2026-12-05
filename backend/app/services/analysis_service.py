@@ -14,7 +14,11 @@ from app.schemas.analysis import (
     LegalMetrologyCheck,
     ProductAnalysisResponse,
 )
-from app.services.engine_adapter import AI_UNSET, EngineAdapter
+from app.services.engine_adapter import (
+    AI_UNSET,
+    EngineAdapter,
+    sync_explanation_with_legal_metrology,
+)
 
 
 def _latest_product_scan(db: Session, user: User, product: Product) -> Optional[Scan]:
@@ -261,17 +265,55 @@ def _merge_legal_metrology(
         "country_of_origin": "country_of_origin",
         "fssai_license_number": "fssai_license_number",
     }
+    field_labels = {
+        "mrp": "MRP",
+        "net_quantity": "Net quantity",
+        "expiry_date": "Expiry date",
+        "manufacture_date": "Manufacture date",
+        "batch_number": "Batch number",
+        "manufacturer_name": "Manufacturer",
+        "manufacturer_address": "Manufacturer address",
+        "consumer_care_details": "Consumer care",
+        "country_of_origin": "Country of origin",
+        "fssai_license_number": "FSSAI license",
+    }
+    for field, val in merged_values.items():
+        if val:
+            label = field_labels[field]
+            cur_status = statuses.get(label, "").casefold().replace("_", "")
+            if cur_status in {"", "missing"}:
+                statuses[label] = "compliant"
+
     resolved_by_check = {
         check.field
         for check in checks
         if check.field and check.status.casefold() in {"pass", "compliant", "verified"}
     }
+    verified_labels = list(
+        dict.fromkeys(
+            [
+                *previous.verified_fields,
+                *current.verified_fields,
+                *(
+                    label
+                    for label, status in statuses.items()
+                    if status.casefold().replace("_", "") in {"compliant", "verified", "pass"}
+                ),
+                *(
+                    field_labels[field]
+                    for field in resolved_by_check
+                    if field in field_labels
+                ),
+            ]
+        )
+    )
     missing_fields = list(
         dict.fromkeys(
             field
             for field in (*current.missing_fields, *previous.missing_fields)
             if not merged_values.get(field_keys.get(field, field))
             and field not in resolved_by_check
+            and field_labels.get(field) not in verified_labels
         )
     )
     current_has_failure = any(
@@ -314,21 +356,10 @@ def _merge_legal_metrology(
             "compliance_score": compliance_score,
             "missing_fields": missing_fields,
             "field_statuses": statuses,
-            "verified_fields": list(
-                dict.fromkeys((*previous.verified_fields, *current.verified_fields))
-            ),
+            "verified_fields": verified_labels,
             "checks": checks,
             "clause_checks": checks,
-            "verified_declarations": list(
-                dict.fromkeys(
-                    (
-                        *previous.verified_declarations,
-                        *previous.verified_fields,
-                        *current.verified_declarations,
-                        *current.verified_fields,
-                    )
-                )
-            ),
+            "verified_declarations": verified_labels,
             "raw_ocr_text": current.raw_ocr_text or previous.raw_ocr_text,
             "notes": " ".join(notes) or None,
         }
@@ -380,8 +411,55 @@ def update_existing_scan_analysis(
                 previous.legal_metrology,
                 response.legal_metrology,
             )
+            merged_nutrition = {
+                **(response.nutrition_facts or {}),
+                **(previous.nutrition_facts or {}),
+            }
+            merged_ingredients_list = (
+                response.ingredients_list
+                if response.ingredients_list
+                else previous.ingredients_list
+            )
+            pos_points, neg_points = sync_explanation_with_legal_metrology(
+                merged_legal,
+                positive_points=list(
+                    dict.fromkeys((*previous.positive_points, *response.positive_points))
+                ),
+                negative_points=response.negative_points,
+                ingredients_count=len(merged_ingredients_list or []),
+            )
             response = response.model_copy(
                 update={
+                    "name": previous.name or response.name,
+                    "brand": previous.brand or response.brand,
+                    "category": previous.category or response.category,
+                    "image_url": previous.image_url or response.image_url,
+                    "quantity": previous.quantity or response.quantity,
+                    "categories_tags": previous.categories_tags or response.categories_tags,
+                    "labels_tags": previous.labels_tags or response.labels_tags,
+                    "nova_group": (
+                        previous.nova_group
+                        if previous.nova_group is not None
+                        else response.nova_group
+                    ),
+                    "nutri_score": previous.nutri_score or response.nutri_score,
+                    "safety_score": (
+                        previous.safety_score
+                        if previous.safety_score is not None
+                        else response.safety_score
+                    ),
+                    "score": (
+                        previous.score
+                        if previous.score is not None
+                        else response.score
+                    ),
+                    "rating_tier": previous.rating_tier or response.rating_tier,
+                    "rating_label": previous.rating_label or response.rating_label,
+                    "ingredients_text": response.ingredients_text or previous.ingredients_text,
+                    "ingredients_list": merged_ingredients_list,
+                    "nutrition_facts": merged_nutrition,
+                    "positive_points": pos_points,
+                    "negative_points": neg_points,
                     "legal_metrology": merged_legal,
                     "pack_verified": merged_legal.compliant
                     if scan.product is not None
@@ -511,8 +589,18 @@ def confirm_legal_metrology_field(
             "clause_checks": clause_checks,
         }
     )
+    pos_points, neg_points = sync_explanation_with_legal_metrology(
+        updated_legal,
+        positive_points=analysis.positive_points,
+        negative_points=analysis.negative_points,
+        ingredients_count=len(analysis.ingredients_list or []),
+    )
     updated_analysis = analysis.model_copy(
-        update={"legal_metrology": updated_legal}
+        update={
+            "legal_metrology": updated_legal,
+            "positive_points": pos_points,
+            "negative_points": neg_points,
+        }
     )
 
     try:

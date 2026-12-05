@@ -537,7 +537,9 @@ class _FoodScoreSection extends StatelessWidget {
     const labels = <String, String>{
       'energy_kcal': 'Energy (kcal / 100 g)',
       'proteins_g': 'Protein (g / 100 g)',
+      'protein_g': 'Protein (g / 100 g)',
       'fat_g': 'Fat (g / 100 g)',
+      'total_fat_g': 'Fat (g / 100 g)',
       'saturated_fat_g': 'Saturated fat (g / 100 g)',
       'carbohydrates_g': 'Carbohydrates (g / 100 g)',
       'sugars_g': 'Sugars (g / 100 g)',

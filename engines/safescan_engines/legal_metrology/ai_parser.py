@@ -9,7 +9,7 @@ import re
 from typing import Any, Mapping, Optional
 
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,9 @@ Return a single JSON object with these keys:
 - "product_name": Product name if clearly shown, else null.
 - "brand": Brand name if clearly shown, else null.
 - "category": "food", "cosmetic", or null.
-- "mrp": Clean retail price (e.g. "₹95.00"), ignoring unit prices like "/g" or "/ml".
+- "mrp": Clean printed MRP (preserve "inclusive of all taxes" / "Incl. of all taxes" if visible on pack, else e.g. "MRP: ₹330.00"), ignoring unit prices like "/g" or "/ml".
+- "mrp_value": Numeric MRP float if printed (e.g. 330.0), else null.
+- "mrp_raw": Exact verbatim MRP string printed on the pack including tax wording if present (e.g. "MRP ₹330.00 (Incl. of all taxes)"), else null.
 - "net_quantity": Net weight/volume/count (e.g. "200 g", "500 ml").
 - "manufacture_date": PKD / MFD / Mfg / Packed date as printed.
 - "expiry_date": EXP / Use By / Best Before date or shelf-life statement.
@@ -69,8 +71,8 @@ Return a single JSON object with these keys:
 - "cdsco_license_number": CDSCO / cosmetic manufacturing license number if visible.
 - "ingredients": Array of ingredient strings in label order (empty array if not visible).
 - "allergens": Array of allergen strings if stated (empty array if none).
-- "nutrition_facts": Object mapping standard keys ("energy_kcal", "fat_g", "saturated_fat_g", "carbohydrates_g", "sugars_g", "protein_g", "fiber_g", "salt_g", "sodium_mg") to numeric values if nutrition table is visible, else {}.
-- "raw_ocr_text": Full plain-text transcription of all visible label text (preserving lines).
+- "nutrition_facts": Extract the Nutrition Facts / Nutritional Information table (per 100g/100ml or per serving if shown) mapping keys ("energy_kcal", "protein_g", "carbohydrates_g", "sugars_g", "total_fat_g", "saturated_fat_g", "sodium_mg", "salt_g", "fiber_g") to numeric values, else {}.
+- "raw_ocr_text": Full plain-text transcription of all visible label text (preserving lines, including "inclusive of all taxes" if printed).
 
 Rules:
 - Never guess or invent unreadable values; use null / [] / {} when missing."""
@@ -116,16 +118,38 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
     product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    mrp_value: Optional[float] = None
+    mrp_raw: Optional[str] = None
     cdsco_license_number: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
     allergens: list[str] = Field(default_factory=list)
     nutrition_facts: dict[str, float] = Field(default_factory=dict)
     raw_ocr_text: Optional[str] = None
 
-    @field_validator("product_name", "brand", "cdsco_license_number", mode="before")
+    @field_validator("product_name", "brand", "mrp_raw", "cdsco_license_number", mode="before")
     @classmethod
     def _clean_identity_fields(cls, value: Any) -> Optional[str]:
         return _clean_scalar(value)
+
+    @field_validator("mrp_value", mode="before")
+    @classmethod
+    def _clean_mrp_value(cls, value: Any) -> Optional[float]:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            num = float(re.sub(r"[^\d.]", "", str(value))) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if num > 0 else None
+
+    @model_validator(mode="after")
+    def _backfill_mrp(self) -> "VisionLabelExtraction":
+        if not self.mrp:
+            if self.mrp_raw:
+                self.mrp = self.mrp_raw
+            elif self.mrp_value is not None:
+                self.mrp = f"₹{self.mrp_value:.2f}"
+        return self
 
     @field_validator("category", mode="before")
     @classmethod

@@ -107,6 +107,24 @@ class ScanResult {
       json['alternatives'],
     ).map(AlternativeProduct.fromJson).toList(growable: false);
 
+    final legalMetrology = LegalMetrologyInfo.fromJson(
+      _map(json['legal_metrology']),
+    );
+    final rawPositive = _stringList(json['positive_points']);
+    final rawNegative = _stringList(json['negative_points']);
+    final verifiedItems = rawPositive.isNotEmpty
+        ? rawPositive
+        : legalMetrology.verifiedFields.isNotEmpty
+        ? <String>[
+            'Verified label declarations: ${legalMetrology.verifiedFields.join(', ')}.',
+          ]
+        : const <String>[];
+    final uncertainItems = legalMetrology.missingFields.isEmpty
+        ? rawNegative
+              .where((item) => !item.startsWith('Missing label fields:'))
+              .toList(growable: false)
+        : rawNegative;
+
     return ScanResult(
       id: json['scan_id']?.toString() ?? '',
       product: Product(
@@ -144,13 +162,11 @@ class ScanResult {
           : null,
       ingredients: ingredients,
       flaggedIngredients: flags,
-      legalMetrology: LegalMetrologyInfo.fromJson(
-        _map(json['legal_metrology']),
-      ),
+      legalMetrology: legalMetrology,
       explanation: ScoreExplanation(
         why: json['summary']?.toString() ?? '',
-        verifiedItems: _stringList(json['positive_points']),
-        uncertainItems: _stringList(json['negative_points']),
+        verifiedItems: verifiedItems,
+        uncertainItems: uncertainItems,
       ),
       summary: json['summary']?.toString() ?? '',
       ratingTier: json['rating_tier']?.toString(),
@@ -158,8 +174,8 @@ class ScanResult {
       safetyScore: (json['safety_score'] as num?)?.round(),
       ingredientsText: json['ingredients_text']?.toString(),
       packVerified: json['pack_verified'] as bool?,
-      positivePoints: _stringList(json['positive_points']),
-      negativePoints: _stringList(json['negative_points']),
+      positivePoints: verifiedItems,
+      negativePoints: uncertainItems,
       nutritionFacts: _numberMap(json['nutrition_facts']),
       alternatives: alternatives,
     );

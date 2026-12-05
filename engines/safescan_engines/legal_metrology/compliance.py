@@ -171,12 +171,21 @@ def evaluate_legal_metrology(
     ))
 
     if mrp.found:
-        mrp_status = ComplianceStatus.PASS if mrp.has_tax_inclusive_text else ComplianceStatus.FAIL
+        valid_price = mrp.primary_price is not None and mrp.primary_price > 0
+        mrp_status = ComplianceStatus.PASS if valid_price else ComplianceStatus.FAIL
         mrp_value = ", ".join(str(price) for price in mrp.prices)
+        mrp_note = (
+            "MRP and inclusive-of-all-taxes declaration found."
+            if mrp.has_tax_inclusive_text
+            else "Valid printed MRP detected."
+            if valid_price
+            else "Malformed MRP declaration."
+        )
     else:
         mrp_status = ComplianceStatus.UNKNOWN
         mrp_value = None
-    checks.append(_check("6(1)(e)", mrp_status, mrp_value, field="mrp"))
+        mrp_note = ""
+    checks.append(_check("6(1)(e)", mrp_status, mrp_value, mrp_note, field="mrp"))
 
     care_value = manufacturer.consumer_care_phone or manufacturer.consumer_care_email
     care_status = ComplianceStatus.PASS if care_value else ComplianceStatus.UNKNOWN

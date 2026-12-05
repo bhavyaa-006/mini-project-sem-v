@@ -563,7 +563,7 @@ def test_scan_upload_uses_vision_direct_and_falls_back_to_tesseract(
     assert body["brand"] == "CrunchBrand"
     assert body["category"] == "food"
     assert body["ingredients_list"] == ["Peanuts", "Edible Salt"]
-    assert body["nutrition_facts"] == {"energy_kcal": 580.0}
+    assert body["nutrition_facts"]["energy_kcal"] == 580.0
     assert body["legal_metrology"]["mrp"] == "MRP Rs 50.00"
     assert body["legal_metrology"]["net_quantity"] == "150 g"
     assert body["legal_metrology"]["fssai_license_number"] == "10012011000888"
@@ -601,3 +601,142 @@ def test_scan_upload_uses_vision_direct_and_falls_back_to_tesseract(
     fb = fallback_resp.json()
     assert fb["ingredients_list"] == ["Corn", "Salt"]
     assert fb["legal_metrology"]["mrp"] == "MRP Rs. 30.00"
+
+
+def test_mrp_compliant_nutrition_table_and_merged_verified_card(
+    client, monkeypatch, tmp_path
+):
+    from io import BytesIO
+    from PIL import Image
+    from safescan_engines.legal_metrology.ai_parser import (
+        VisionExtractionOutcome,
+        VisionLabelExtraction,
+    )
+
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+
+    img = Image.new("RGB", (400, 300), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    img_bytes = buf.getvalue()
+
+    headers = _register_and_login(client)
+
+    # 1) Direct label scan (no barcode): MRP: ₹330.00 (no tax words) + nutrition table
+    async def fake_direct_label(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                product_name="Protein Granola",
+                brand="GrainCraft",
+                category="food",
+                mrp=None,
+                mrp_value=330.0,
+                mrp_raw="MRP: ₹330.00",
+                net_quantity="400 g",
+                manufacture_date="10/2026",
+                expiry_date="09/2027",
+                manufacturer_name="GrainCraft Foods Pvt Ltd",
+                manufacturer_address="Bengaluru 560064",
+                ingredients=["Rolled Oats", "Almonds"],
+                nutrition_facts={
+                    "energy_kcal": 410.0,
+                    "protein_g": 14.0,
+                    "carbohydrates_g": 58.0,
+                    "sugars_g": 12.0,
+                    "total_fat_g": 11.0,
+                    "saturated_fat_g": 2.0,
+                    "sodium_mg": 120.0,
+                    "fiber_g": 8.0,
+                },
+                raw_ocr_text="Protein Granola\nMRP: ₹330.00\nNet Wt 400 g",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_direct_label,
+    )
+    direct = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("direct.jpg", img_bytes, "image/jpeg")},
+    )
+    assert direct.status_code == 200, direct.text
+    direct_body = direct.json()
+    assert direct_body["nutri_score"] is not None
+    assert direct_body["score"] is not None
+    assert direct_body["nutrition_facts"]["fat_g"] == 11.0
+    assert direct_body["nutrition_facts"]["protein_g"] == 14.0
+    assert direct_body["legal_metrology"]["mrp"] == "MRP: ₹330.00"
+    assert direct_body["legal_metrology"]["field_statuses"]["MRP"] == "compliant"
+    assert any("Verified label declarations:" in p for p in direct_body["positive_points"])
+
+    # 2) Barcode scan -> back-label verification merges legal fields and preserves OFF nutrition
+    async def fake_fetch_product(barcode, category):
+        return {
+            "product_name": "Crunch Granola",
+            "brands": "CrunchBrand",
+            "ingredients_text": "oats, honey",
+            "nutriments": {
+                "energy-kcal_100g": 450,
+                "sugars_100g": 8,
+                "saturated-fat_100g": 1.5,
+                "sodium_100g": 0.1,
+                "fiber_100g": 9,
+                "proteins_100g": 15,
+                "fruits-vegetables-nuts_100g": 50,
+            },
+        }
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_product)
+    analyzed = client.post(
+        "/api/v1/analyze/",
+        json={"barcode": "8908888777766", "category": "food"},
+        headers=headers,
+    )
+    assert analyzed.status_code == 200
+    scan_id = analyzed.json()["scan_id"]
+    off_energy = analyzed.json()["nutrition_facts"]["energy_kcal"]
+    off_grade = analyzed.json()["nutri_score"]
+
+    async def fake_back_label(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                mrp="MRP: ₹330.00",
+                net_quantity="400 g",
+                manufacture_date="10/2026",
+                expiry_date="09/2027",
+                batch_number="G99",
+                manufacturer_name="CrunchBrand Foods Pvt Ltd",
+                manufacturer_address="Plot 5, Bengaluru 560064",
+                consumer_care_details="1800-555-0100",
+                country_of_origin="India",
+                fssai_license_number="10012011000888",
+                nutrition_facts={"energy_kcal": 999.0},
+                raw_ocr_text="MRP: ₹330.00\nNet Wt 400 g\nMFD 10/2026\nEXP 09/2027",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_back_label,
+    )
+    verified = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"scan_id": scan_id, "barcode": "8908888777766"},
+        files={"file": ("back.jpg", img_bytes, "image/jpeg")},
+    )
+    assert verified.status_code == 200, verified.text
+    vb = verified.json()
+    assert vb["name"] == "Crunch Granola"
+    assert vb["nutrition_facts"]["energy_kcal"] == off_energy  # OFF nutrition preserved
+    assert vb["nutri_score"] == off_grade
+    assert vb["legal_metrology"]["field_statuses"]["MRP"] == "compliant"
+    assert vb["legal_metrology"]["compliant"] is True
+    assert vb["legal_metrology"]["missing_fields"] == []
+    assert not any(n.startswith("Missing label fields:") for n in vb["negative_points"])
+    assert any("All mandatory label fields present" in p for p in vb["positive_points"])
