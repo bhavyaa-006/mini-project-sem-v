@@ -423,8 +423,6 @@ class _ResultDataView extends StatelessWidget {
                           const SizedBox(height: AppSpacing.md),
                           _WarningSection(result: result),
                           const SizedBox(height: AppSpacing.md),
-                          _ActionBar(result: result),
-                          const SizedBox(height: AppSpacing.md),
                           LegalMetrologyCard(
                             legal: result.legalMetrology,
                             category: result.product.category,
@@ -1137,56 +1135,6 @@ class _WarningSection extends ConsumerWidget {
                     ),
                   ),
             ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _ActionBar extends StatelessWidget {
-  const _ActionBar({required this.result});
-
-  final ScanResult result;
-
-  @override
-  Widget build(BuildContext context) {
-    return AppCard(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final actions = <Widget>[
-            TextButton.icon(
-              onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('This scan is saved in history.')),
-              ),
-              icon: const Icon(Icons.bookmark_border),
-              label: const Text('Save'),
-            ),
-            TextButton.icon(
-              onPressed: () => context.push(AppRoutes.pdfReportPath(result.id)),
-              icon: const Icon(Icons.picture_as_pdf_outlined),
-              label: const Text('Report'),
-            ),
-            TextButton.icon(
-              onPressed: () => context.push(
-                AppRoutes.alternativesPath(
-                  result.product.id ?? result.product.barcode,
-                ),
-              ),
-              icon: const Icon(Icons.compare_arrows),
-              label: const Text('Alternatives'),
-            ),
-          ];
-
-          if (constraints.maxWidth < 420) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[for (final action in actions) action],
-            );
-          }
-          return Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: actions,
           );
         },
       ),

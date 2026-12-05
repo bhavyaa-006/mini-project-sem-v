@@ -268,13 +268,21 @@ def _nutrient_profile_from_off(raw_off_data: object) -> NutrientProfile | None:
     )
     if fvl_percent is not None:
         fvl_percent = min(100.0, fvl_percent)
+    core_keys = ("energy_kcal", "sugars_g", "saturated_fat_g", "sodium_mg", "protein_g")
+    has_core = all(facts.get(key) is not None for key in core_keys)
+    fiber_g = facts.get("fiber_g")
+    if has_core:
+        if fvl_percent is None:
+            fvl_percent = 0.0
+        if fiber_g is None:
+            fiber_g = 0.0
 
     return NutrientProfile(
         energy_kcal=facts.get("energy_kcal"),
         sugars_g=facts.get("sugars_g"),
         saturated_fat_g=facts.get("saturated_fat_g"),
         sodium_mg=facts.get("sodium_mg"),
-        fiber_g=facts.get("fiber_g"),
+        fiber_g=fiber_g,
         protein_g=facts.get("protein_g"),
         fvl_percent=fvl_percent,
     )
@@ -723,6 +731,7 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
     metadata_manufacturer = _off_metadata_value(
         product.off_data,
         "manufacturer",
+        "manufacturer_name",
         "manufactured_by",
         "manufacturing_company",
         "brand_owner",
@@ -1188,6 +1197,7 @@ def _build_product_legal_context(
     metadata_manufacturer = _off_metadata_value(
         product.off_data,
         "manufacturer",
+        "manufacturer_name",
         "manufactured_by",
         "manufacturing_company",
         "brand_owner",

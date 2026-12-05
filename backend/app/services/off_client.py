@@ -140,33 +140,17 @@ async def _fetch_single_db(
 
 
 async def fetch_product(barcode: str, category: str = "auto") -> Optional[dict]:
-    """Query OFF and OBF in parallel (plus OPF on miss/stub) and coalesce non-destructively."""
+    """Query OFF, OBF, and OPF concurrently (timeout=6.0s) and coalesce all returned fields."""
     async with httpx.AsyncClient(timeout=6.0, headers=HEADERS) as client:
-        off_raw, obf_raw = await asyncio.gather(
+        off_raw, obf_raw, opf_raw = await asyncio.gather(
             _fetch_single_db(client, OFF_BASE, barcode),
             _fetch_single_db(client, OBF_BASE, barcode),
+            _fetch_single_db(client, OPF_BASE, barcode),
         )
         if off_raw is not None:
             off_raw.setdefault(SOURCE_KEY, "off")
         if obf_raw is not None:
             obf_raw.setdefault(SOURCE_KEY, "obf")
-
-        combined_primary = _combine_waterfall_candidates(
-            off_raw=off_raw,
-            obf_raw=obf_raw,
-            opf_raw=None,
-            requested_category=category,
-        )
-        needs_opf = (
-            combined_primary is None
-            or not str(
-                combined_primary.get("ingredients_text")
-                or combined_primary.get("ingredients_text_en")
-                or ""
-            ).strip()
-            or detect_product_type(combined_primary) is None
-        )
-        opf_raw = await _fetch_single_db(client, OPF_BASE, barcode) if needs_opf else None
         if opf_raw is not None:
             opf_raw.setdefault(SOURCE_KEY, "opf")
 

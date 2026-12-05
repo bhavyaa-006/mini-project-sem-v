@@ -689,3 +689,170 @@ def test_shampoo_barcode_stub_from_off_checks_obf_and_web_lookup_and_classifies_
     assert fixed_resp.json()["product_type"] == "cosmetics"
     assert fixed_resp.json()["category"] == "cosmetic"
     assert fixed_resp.json()["nutri_score"] is None
+
+
+def test_partial_off_hit_triggers_web_enrichment_and_returns_complete_scored_payload(
+    client, db_session, monkeypatch
+):
+    from safescan_engines.web_lookup import build_web_search_queries
+    from app.services.product_service import needs_web_enrichment
+
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-key")
+
+    # Verify query builder combines barcode + discovered brand + product_name on Query #1.
+    queries = build_web_search_queries(
+        barcode="8901491101837",
+        brand="Lay's",
+        product_name="India's Magic Masala Chips",
+    )
+    assert queries[0] == '"8901491101837" Lay\'s India\'s Magic Masala Chips ingredients nutrition mrp'
+
+    # Partial record missing ingredients, macros, mrp, net_quantity, manufacturer_name triggers enrichment.
+    assert needs_web_enrichment(
+        {"product_name": "India's Magic Masala Chips", "brands": "Lay's", "ingredients_text": "", "nutriments": {}},
+        "food",
+    ) is True
+    # Record with ingredients + macros still triggers when mrp or manufacturer_name is missing.
+    assert needs_web_enrichment(
+        {
+            "product_name": "Test Oats",
+            "brands": "GrainCo",
+            "ingredients_text": "Oats",
+            "nutriments": {"energy-kcal_100g": 370, "proteins_100g": 12, "carbohydrates_g": 60, "fat_g": 7},
+            "quantity": "400 g",
+        },
+        "food",
+    ) is True
+
+    tavily_queries: list[str] = []
+
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None):
+            req = httpx.Request("GET", url)
+            if "openfoodfacts.org" in url and "8901491101837" in url:
+                # Partial stub: ONLY product_name and brand, empty ingredients and empty nutriments.
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "status": 1,
+                        "product": {
+                            "code": "8901491101837",
+                            "product_name": "India's Magic Masala Chips",
+                            "brands": "Lay's",
+                            "nutriments": {},
+                        },
+                    },
+                )
+            return httpx.Response(200, request=req, json={"status": 0})
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            body = dict(json or {})
+            if "api.tavily.com" in url:
+                tavily_queries.append(body.get("query", ""))
+                assert body["search_depth"] == "basic"
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "results": [
+                            {
+                                "title": "Lay's India's Magic Masala Potato Chips 50g MRP 20",
+                                "url": "https://www.bigbasket.com/pd/lays-magic-masala-50g",
+                                "content": "Ingredients: Potato, Edible Vegetable Oil, Spices & Condiments, Sugar, Salt. Per 100g: Energy 535 kcal, Protein 6.7g, Carbohydrates 53g, Total Fat 33g, Saturated Fat 14.5g, Sugars 3.2g, Sodium 690mg. Net Wt 50 g. MRP Rs 20.00. Mfd by PepsiCo India Holdings Pvt Ltd.",
+                            }
+                        ]
+                    },
+                )
+            # OpenRouter grounded extraction response
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json_lib.dumps(
+                                    {
+                                        "product_name": "Lay's Magic Masala",
+                                        "brand": "Lay's",
+                                        "product_type": "food",
+                                        "net_quantity": "50 g",
+                                        "mrp": "₹20.00",
+                                        "manufacturer_name": "PepsiCo India Holdings Pvt Ltd",
+                                        "ingredients": [
+                                            "Potato",
+                                            "Edible Vegetable Oil",
+                                            "Spices & Condiments",
+                                            "Sugar",
+                                            "Salt",
+                                        ],
+                                        "nutrition_per_100g": {
+                                            "energy_kcal": 535.0,
+                                            "protein_g": 6.7,
+                                            "carbohydrates_g": 53.0,
+                                            "total_fat_g": 33.0,
+                                            "saturated_fat_g": 14.5,
+                                            "sugars_g": 3.2,
+                                            "sodium_mg": 690.0,
+                                            "fiber_g": 4.2,
+                                        },
+                                        "source_urls": [
+                                            "https://www.bigbasket.com/pd/lays-magic-masala-50g"
+                                        ],
+                                        "match_confidence": "high",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+    import json as json_lib
+
+    monkeypatch.setattr("app.services.off_client.httpx.AsyncClient", FakeHttpClient)
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", FakeHttpClient)
+
+    headers = _auth_headers(client, "partial-web")
+    resp = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"barcode": "8901491101837", "category": "auto"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert len(tavily_queries) == 1
+    assert "8901491101837" in tavily_queries[0]
+    assert "Lay's" in tavily_queries[0]
+    # DB identity preserved while missing ingredients, nutrition, mrp, net_quantity, manufacturer filled.
+    assert body["name"] == "India's Magic Masala Chips"
+    assert body["brand"] == "Lay's"
+    assert body["product_type"] == "food"
+    assert body["nutri_score"] is not None
+    assert body["nutrition_facts"]["energy_kcal"] == 535.0
+    assert body["nutrition_facts"]["protein_g"] == 6.7
+    assert body["ingredients_list"] == [
+        "Potato",
+        "Edible Vegetable Oil",
+        "Spices & Condiments",
+        "Sugar",
+        "Salt",
+    ]
+    assert body["legal_metrology"]["mrp"] is not None
+    assert body["legal_metrology"]["net_quantity"] is not None
+    assert body["legal_metrology"]["manufacturer_name"] == "PepsiCo India Holdings Pvt Ltd"
+    assert body["source"] == "web_search"
+    assert body["source_urls"] == ["https://www.bigbasket.com/pd/lays-magic-masala-50g"]

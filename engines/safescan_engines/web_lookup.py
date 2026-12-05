@@ -37,6 +37,7 @@ Return a single JSON object with keys:
 - "category": "food", "cosmetics", or null
 - "net_quantity": string or null (e.g. "200 g", "100 ml")
 - "mrp": string or null (e.g. "₹150.00")
+- "manufacturer_name": string or null (manufacturer, marketer, or importer company name if stated)
 - "ingredients": array of ingredient strings ONLY if an ingredient/composition list appears in the snippets (never prices, dates, batch codes, or URLs; [] if absent)
 - "nutrition_per_100g": object mapping numeric keys ("energy_kcal", "energy_kj", "fat_g", "saturated_fat_g", "carbohydrates_g", "sugars_g", "protein_g", "fiber_g", "salt_g", "sodium_g", "sodium_mg") to numbers if nutrition per 100g/100ml is stated, else {}
 - "source_urls": array of supporting URL strings from the provided search results
@@ -53,12 +54,13 @@ class WebProductExtraction(BaseModel):
     product_type: Optional[Literal["food", "cosmetics"]] = None
     net_quantity: Optional[str] = None
     mrp: Optional[str] = None
+    manufacturer_name: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
     nutrition_per_100g: dict[str, float] = Field(default_factory=dict)
     source_urls: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "none"] = "none"
 
-    @field_validator("product_name", "brand", "net_quantity", "mrp", mode="before")
+    @field_validator("product_name", "brand", "net_quantity", "mrp", "manufacturer_name", mode="before")
     @classmethod
     def _clean_text(cls, value: Any) -> Optional[str]:
         return _clean_scalar(value)
@@ -293,14 +295,28 @@ def build_web_search_queries(
     product_name: Optional[str] = None,
 ) -> list[str]:
     queries: list[str] = []
-    if barcode and barcode.strip():
-        clean_code = barcode.strip()
-        queries.append(f'"{clean_code}" ingredients OR composition')
+    clean_code = barcode.strip() if barcode and barcode.strip() else ""
+    clean_brand = brand.strip() if brand and brand.strip() else ""
+    clean_name = (
+        product_name.strip()
+        if product_name
+        and product_name.strip()
+        and product_name.strip().casefold() not in {"unknown", "unknown product"}
+        else ""
+    )
+
+    if clean_code and (clean_brand or clean_name):
+        # Single high-recall primary query combining barcode + discovered identity for 1-credit Tavily searches.
+        identity = " ".join(part for part in (clean_brand, clean_name) if part)
+        queries.append(f'"{clean_code}" {identity} ingredients nutrition mrp')
+    elif clean_code:
+        queries.append(f'"{clean_code}" ingredients nutrition mrp')
+
+    if clean_code:
         queries.append(f'"{clean_code}"')
-    if product_name and product_name.strip():
-        clean_name = product_name.strip()
-        if brand and brand.strip():
-            queries.append(f'"{brand.strip()}" "{clean_name}" ingredients nutrition')
+    if clean_name:
+        if clean_brand:
+            queries.append(f'"{clean_brand}" "{clean_name}" ingredients nutrition')
         else:
             queries.append(f'"{clean_name}" ingredients nutrition')
     return queries
@@ -373,7 +389,14 @@ async def extract_web_product_with_openrouter(
         parsed = parsed.model_copy(
             update={"source_urls": [s["url"] for s in snippets if s.get("url")][:5]}
         )
-    if not (parsed.product_name or parsed.ingredients or parsed.nutrition_per_100g):
+    if not (
+        parsed.product_name
+        or parsed.ingredients
+        or parsed.nutrition_per_100g
+        or parsed.net_quantity
+        or parsed.mrp
+        or parsed.manufacturer_name
+    ):
         return None
     return parsed
 
@@ -417,6 +440,8 @@ def web_extraction_to_off_payload(
         "product_type": extraction.product_type,
         "quantity": extraction.net_quantity,
         "mrp": extraction.mrp,
+        "manufacturer": extraction.manufacturer_name,
+        "manufacturer_name": extraction.manufacturer_name,
         "ingredients_text": ", ".join(extraction.ingredients) if extraction.ingredients else None,
         "nutriments": nutriments,
         "_safescan_source": "web_search",
