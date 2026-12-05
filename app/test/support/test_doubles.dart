@@ -131,7 +131,10 @@ class FakeProductLookupRepository implements ProductLookupRepository {
       analyseLabels(<String>[labelImagePath]);
 
   @override
-  Future<ScanResult> analyseLabels(List<String> labelImagePaths) async {
+  Future<ScanResult> analyseLabels(
+    List<String> labelImagePaths, {
+    String? category,
+  }) async {
     if (delay > Duration.zero) await Future<void>.delayed(delay);
     return result ?? scanResultFixture(id: 'scan-label-1');
   }

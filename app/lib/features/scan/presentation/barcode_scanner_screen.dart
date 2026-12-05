@@ -33,6 +33,7 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen>
   CameraPermissionStatus _permission = CameraPermissionStatus.denied;
   bool _permissionLoading = true;
   bool _isCurrentRoute = true;
+  bool _isProcessing = false;
   ModalRoute<void>? _route;
 
   @override
@@ -80,15 +81,41 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen>
   @override
   void didPushNext() {
     _isCurrentRoute = false;
-    _controller.stop();
+    _stopController();
   }
 
   @override
   void didPopNext() {
     _isCurrentRoute = true;
-    if (_permission == CameraPermissionStatus.granted) {
-      _controller.start();
+    _resetAndRestartScanner();
+  }
+
+  Future<void> _stopController() async {
+    try {
+      await _controller.stop();
+    } catch (_) {
+      // Ignore camera already-stopped state on platform transitions.
     }
+  }
+
+  Future<void> _startController() async {
+    if (!mounted ||
+        !_isCurrentRoute ||
+        _permission != CameraPermissionStatus.granted) {
+      return;
+    }
+    try {
+      await _controller.start();
+    } catch (_) {
+      // Ignore camera already-started state on platform transitions.
+    }
+  }
+
+  Future<void> _resetAndRestartScanner() async {
+    if (!mounted) return;
+    _isProcessing = false;
+    ref.read(barcodeScanProvider.notifier).reset();
+    await _startController();
   }
 
   Future<void> _requestPermission() async {
@@ -103,29 +130,37 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_permission != CameraPermissionStatus.granted || !_isCurrentRoute)
+    if (_permission != CameraPermissionStatus.granted || !_isCurrentRoute) {
       return;
+    }
     if (state == AppLifecycleState.resumed) {
-      _controller.start();
+      _startController();
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      _controller.stop();
+      _stopController();
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_route != null) {
+      appRouteObserver.unsubscribe(this);
+      _route = null;
+    }
     _frameController.dispose();
     _controller.stop();
     _controller.dispose();
     super.dispose();
   }
 
-  void _onDetected(BarcodeCapture capture) {
-    if (ref.read(barcodeScanProvider).status == BarcodeScanStatus.detected)
+  Future<void> _onDetected(BarcodeCapture capture) async {
+    if (_isProcessing ||
+        !_isCurrentRoute ||
+        ref.read(barcodeScanProvider).status == BarcodeScanStatus.detected) {
       return;
+    }
     final value = capture.barcodes.isEmpty
         ? null
         : capture.barcodes.first.rawValue;
@@ -138,18 +173,26 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen>
       return;
     }
 
-    ref.read(barcodeScanProvider.notifier).detect(value);
-    _controller.stop();
+    _isProcessing = true;
+    await ref.read(barcodeScanProvider.notifier).detect(value);
+    await _stopController();
     HapticFeedback.mediumImpact();
 
-    Future<void>.delayed(const Duration(milliseconds: 350), () {
-      if (!mounted) return;
-      final result = ref.read(barcodeScanProvider);
-      if (result.status == BarcodeScanStatus.detected &&
-          result.barcode != null) {
-        context.push(AppRoutes.scanProcessingPath(result.barcode!));
-      }
-    });
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    final result = ref.read(barcodeScanProvider);
+    if (result.status == BarcodeScanStatus.detected &&
+        result.barcode != null) {
+      _isCurrentRoute = false;
+      await context.push(AppRoutes.scanProcessingPath(result.barcode!)).then((
+        _,
+      ) {
+        _isCurrentRoute = true;
+        _resetAndRestartScanner();
+      });
+    } else {
+      _isProcessing = false;
+    }
   }
 
   Future<void> _pickImage() async {

@@ -101,6 +101,7 @@ class LabelScanState {
   const LabelScanState({
     this.status = LabelScanStatus.idle,
     this.imagePaths = const <String>[],
+    this.categoryHint,
     this.result,
     this.message,
     this.progress = 0,
@@ -109,6 +110,7 @@ class LabelScanState {
   final LabelScanStatus status;
   final List<String> imagePaths;
   String? get imagePath => imagePaths.isEmpty ? null : imagePaths.first;
+  final String? categoryHint;
   final ScanResult? result;
   final String? message;
   final double progress;
@@ -141,19 +143,41 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
 
   Future<bool> selectImage(String path) => selectImages(<String>[path]);
 
+  void setCategoryHint(String? category) {
+    final normalized = category?.trim().toLowerCase();
+    final mapped = normalized == 'cosmetics' || normalized == 'cosmetic'
+        ? 'cosmetic'
+        : normalized == 'food'
+        ? 'food'
+        : null;
+    state = LabelScanState(
+      status: state.status,
+      imagePaths: state.imagePaths,
+      categoryHint: mapped,
+      result: state.result,
+      message: state.message,
+      progress: state.progress,
+    );
+  }
+
   Future<bool> selectImages(List<String> paths) async {
     final limited = paths.take(maxPanels).toList(growable: false);
     if (limited.isEmpty) return false;
     for (final path in limited) {
       final error = await _validateImage(path);
       if (error != null) {
-        state = LabelScanState(status: LabelScanStatus.error, message: error);
+        state = LabelScanState(
+          status: LabelScanStatus.error,
+          categoryHint: state.categoryHint,
+          message: error,
+        );
         return false;
       }
     }
     state = LabelScanState(
       status: LabelScanStatus.selected,
       imagePaths: limited,
+      categoryHint: state.categoryHint,
     );
     return true;
   }
@@ -189,22 +213,25 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
     state = LabelScanState(
       status: LabelScanStatus.processing,
       imagePaths: paths,
+      categoryHint: state.categoryHint,
       progress: 0.15,
     );
     await Future<void>.delayed(const Duration(milliseconds: 250));
     state = LabelScanState(
       status: LabelScanStatus.processing,
       imagePaths: paths,
+      categoryHint: state.categoryHint,
       progress: 0.72,
     );
 
     try {
       final result = await ref
           .read(productLookupRepositoryProvider)
-          .analyseLabels(paths);
+          .analyseLabels(paths, category: state.categoryHint);
       state = LabelScanState(
         status: LabelScanStatus.success,
         imagePaths: paths,
+        categoryHint: state.categoryHint,
         result: result,
         progress: 1,
       );
@@ -212,6 +239,7 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
       state = LabelScanState(
         status: LabelScanStatus.error,
         imagePaths: paths,
+        categoryHint: state.categoryHint,
         message: error.message,
         progress: 0,
       );
@@ -219,6 +247,7 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
       state = LabelScanState(
         status: LabelScanStatus.error,
         imagePaths: paths,
+        categoryHint: state.categoryHint,
         message:
             'The label could not be uploaded (${error.runtimeType}). Please retry or scan the barcode instead.',
         progress: 0,
@@ -228,6 +257,7 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
         state = LabelScanState(
           status: LabelScanStatus.error,
           imagePaths: paths,
+          categoryHint: state.categoryHint,
           message: 'Label upload did not finish cleanly. Please retry.',
           progress: 0,
         );
@@ -334,7 +364,10 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
           labelState.result ??
           await ref
               .read(productLookupRepositoryProvider)
-              .analyseLabels(labelState.imagePaths);
+              .analyseLabels(
+                labelState.imagePaths,
+                category: labelState.categoryHint,
+              );
       if (_cancelled) return;
 
       _refreshHistory();

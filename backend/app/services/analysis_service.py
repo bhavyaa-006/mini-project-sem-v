@@ -1,10 +1,21 @@
 """Persistence orchestration for product analysis and scan results."""
+from collections.abc import Mapping
 import json
 import time
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from safescan_engines.data_sources.normalizer import (
+    merge_product_records,
+    normalize_nutrition_units,
+)
+from safescan_engines.health.ingredient_matcher import (
+    filter_ingredient_tokens,
+    split_ingredients,
+)
+from safescan_engines.legal_metrology.ai_parser import VisionLabelExtraction
+from safescan_engines.ocr.field_extractor import extract_label_fields
 from app.models.product import Product
 from app.models.result import Result
 from app.models.scan import Scan
@@ -163,6 +174,7 @@ def persist_unidentified_analysis(
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
+    category_hint: Optional[str] = None,
 ) -> ProductAnalysisResponse:
     """Persist an OCR scan without inventing a linked product."""
     started = time.perf_counter()
@@ -181,6 +193,7 @@ def persist_unidentified_analysis(
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
             db=db,
+            category_hint=category_hint,
         )
         db.add(
             Result(
@@ -368,6 +381,105 @@ def _merge_legal_metrology(
     )
 
 
+def _coalesce_ocr_into_product(
+    product: Product,
+    *,
+    ocr_text: Optional[str],
+    precomputed_ai_fields: Any,
+    previous: Optional[ProductAnalysisResponse] = None,
+) -> None:
+    """Coalesce Tier 3 Vision/OCR data into a sparse DB product without overwriting Tier 1/2 facts."""
+    existing_off: dict[str, Any] = {}
+    if isinstance(product.off_data, str) and product.off_data.strip():
+        try:
+            parsed = json.loads(product.off_data)
+            if isinstance(parsed, Mapping):
+                existing_off = dict(parsed)
+        except json.JSONDecodeError:
+            existing_off = {}
+    elif isinstance(product.off_data, Mapping):
+        existing_off = dict(product.off_data)
+
+    vision = (
+        precomputed_ai_fields
+        if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+        else None
+    )
+    incoming_tokens: list[str] = []
+    if previous and previous.ingredients_list:
+        incoming_tokens.extend(previous.ingredients_list)
+    if vision is not None and vision.ingredients:
+        incoming_tokens.extend(vision.ingredients)
+    if ocr_text and ocr_text.strip():
+        extracted_ing = extract_label_fields(ocr_text).ingredients_text
+        if extracted_ing:
+            incoming_tokens.extend(split_ingredients(extracted_ing))
+
+    incoming_nutriments: dict[str, float] = {}
+    nutr_raw: dict[str, Any] = {}
+    if previous and previous.nutrition_facts:
+        nutr_raw.update(previous.nutrition_facts)
+    if vision is not None and vision.nutrition_facts:
+        nutr_raw.update(vision.nutrition_facts)
+    if nutr_raw:
+        norm = normalize_nutrition_units(nutr_raw)
+        key_map = {
+            "energy_kcal": "energy-kcal_100g",
+            "energy_kj": "energy-kj_100g",
+            "sugars_g": "sugars_100g",
+            "saturated_fat_g": "saturated-fat_100g",
+            "sodium_mg": "sodium-mg_100g",
+            "salt_g": "salt_100g",
+            "fiber_g": "fiber_100g",
+            "protein_g": "proteins_100g",
+            "fat_g": "fat_100g",
+            "carbohydrates_g": "carbohydrates_100g",
+            "fvl_percent": "fruits-vegetables-nuts_100g",
+        }
+        for src_key, dst_key in key_map.items():
+            if src_key in norm:
+                incoming_nutriments[dst_key] = norm[src_key]
+
+    existing_ing_tokens = split_ingredients(product.ingredients_text)
+    filtered_incoming_tokens = filter_ingredient_tokens(incoming_tokens)
+    incoming_off: dict[str, Any] = {}
+    if filtered_incoming_tokens:
+        incoming_off["ingredients_text"] = ", ".join(filtered_incoming_tokens)
+    if incoming_nutriments:
+        incoming_off["nutriments"] = incoming_nutriments
+    if vision is not None:
+        if vision.product_name:
+            incoming_off["product_name"] = vision.product_name
+        if vision.brand:
+            incoming_off["brands"] = vision.brand
+        if vision.net_quantity:
+            incoming_off["quantity"] = vision.net_quantity
+        if vision.category in {"food", "cosmetic"}:
+            incoming_off["_safescan_inferred_category"] = vision.category
+
+    # Ensure existing DB ingredients_text is included in merge_product_records seed.
+    if product.ingredients_text and not existing_off.get("ingredients_text"):
+        existing_off["ingredients_text"] = product.ingredients_text
+
+    if incoming_off:
+        merged_off = merge_product_records(existing_off, incoming_off)
+        product.off_data = json.dumps(merged_off)
+        merged_ing_tokens = filter_ingredient_tokens(
+            [
+                *existing_ing_tokens,
+                *split_ingredients(str(merged_off.get("ingredients_text") or "")),
+            ]
+        )
+        if merged_ing_tokens:
+            product.ingredients_text = ", ".join(merged_ing_tokens)
+        if (not product.name or product.name == "Unknown") and merged_off.get("product_name"):
+            product.name = str(merged_off["product_name"])
+        if not product.brand and merged_off.get("brands"):
+            product.brand = str(merged_off["brands"])
+        if (not product.category or product.category == "unknown") and merged_off.get("_safescan_inferred_category"):
+            product.category = str(merged_off["_safescan_inferred_category"])
+
+
 def update_existing_scan_analysis(
     db: Session,
     user: User,
@@ -381,8 +493,15 @@ def update_existing_scan_analysis(
     """Merge a new label photo into an existing user's scan and report."""
     started = time.perf_counter()
     try:
+        previous = get_persisted_analysis(db, scan)
         adapter = EngineAdapter()
         if scan.product is not None:
+            _coalesce_ocr_into_product(
+                scan.product,
+                ocr_text=ocr_text,
+                precomputed_ai_fields=precomputed_ai_fields,
+                previous=previous,
+            )
             response = adapter.analyze_product(
                 db,
                 scan.product,
@@ -408,7 +527,6 @@ def update_existing_scan_analysis(
             scan.product.nutri_score = response.nutri_score
             scan.product.safety_score = response.safety_score
 
-        previous = get_persisted_analysis(db, scan)
         if previous is not None:
             merged_legal = _merge_legal_metrology(
                 previous.legal_metrology,
@@ -418,24 +536,35 @@ def update_existing_scan_analysis(
                 **(response.nutrition_facts or {}),
                 **(previous.nutrition_facts or {}),
             }
-            merged_ingredients_list = (
-                response.ingredients_list
-                if response.ingredients_list
-                else previous.ingredients_list
+            merged_ingredients_list = filter_ingredient_tokens(
+                [*(previous.ingredients_list or []), *(response.ingredients_list or [])]
             )
-            merged_nutri_score = previous.nutri_score or response.nutri_score
+            merged_nutri_score = response.nutri_score or previous.nutri_score
             merged_safety_score = (
-                previous.safety_score
-                if previous.safety_score is not None
-                else response.safety_score
+                response.safety_score
+                if response.safety_score is not None
+                else previous.safety_score
+            )
+            has_current_real_score = response.score is not None and (
+                bool(response.nutri_score) or response.safety_score is not None
             )
             merged_score = (
-                previous.score
-                if previous.score is not None
-                else response.score
+                response.score
+                if has_current_real_score
+                else (previous.score if previous.score is not None else response.score)
+            )
+            merged_rating_tier = (
+                response.rating_tier
+                if has_current_real_score
+                else (previous.rating_tier or response.rating_tier)
+            )
+            merged_rating_label = (
+                response.rating_label
+                if has_current_real_score
+                else (previous.rating_label or response.rating_label)
             )
             merged_category = previous.category or response.category
-            base_negatives = response.negative_points
+            base_negatives = list(dict.fromkeys(response.negative_points))
             if (
                 merged_category == "food"
                 and merged_nutri_score
@@ -486,11 +615,17 @@ def update_existing_scan_analysis(
                     "nutri_score": merged_nutri_score,
                     "safety_score": merged_safety_score,
                     "score": merged_score,
-                    "rating_tier": previous.rating_tier or response.rating_tier,
-                    "rating_label": previous.rating_label or response.rating_label,
+                    "rating_tier": merged_rating_tier,
+                    "rating_label": merged_rating_label,
                     "summary": merged_summary,
-                    "ingredients_text": response.ingredients_text or previous.ingredients_text,
+                    "ingredients_text": ", ".join(merged_ingredients_list)
+                    if merged_ingredients_list
+                    else (response.ingredients_text or previous.ingredients_text),
                     "ingredients_list": merged_ingredients_list,
+                    "source": response.source or previous.source,
+                    "source_urls": list(
+                        dict.fromkeys([*(previous.source_urls or []), *(response.source_urls or [])])
+                    ),
                     "nutrition_facts": merged_nutrition,
                     "positive_points": pos_points,
                     "negative_points": neg_points,

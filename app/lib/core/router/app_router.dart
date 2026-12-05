@@ -94,10 +94,16 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         AppRoutes.barcodeScannerName,
         const BarcodeScannerScreen(),
       ),
-      _route(
-        AppRoutes.labelScanner,
-        AppRoutes.labelScannerName,
-        const LabelCaptureScreen(),
+      GoRoute(
+        name: AppRoutes.labelScannerName,
+        path: AppRoutes.labelScanner,
+        pageBuilder: (context, state) => _transition(
+          context,
+          state,
+          LabelCaptureScreen(
+            initialCategory: state.uri.queryParameters['category'],
+          ),
+        ),
       ),
       GoRoute(
         name: AppRoutes.scanProcessingName,

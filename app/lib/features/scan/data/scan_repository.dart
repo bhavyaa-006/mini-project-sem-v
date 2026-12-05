@@ -12,7 +12,10 @@ import 'label_image_helper.dart';
 abstract interface class ProductLookupRepository {
   Future<ScanResult?> lookupByBarcode(String barcode);
   Future<ScanResult> analyseLabel(String labelImagePath);
-  Future<ScanResult> analyseLabels(List<String> labelImagePaths);
+  Future<ScanResult> analyseLabels(
+    List<String> labelImagePaths, {
+    String? category,
+  });
   Future<ScanResult> verifyDataSide({
     required String labelImagePath,
     required String scanId,
@@ -33,24 +36,21 @@ class RealProductLookupRepository implements ProductLookupRepository {
   @override
   Future<ScanResult?> lookupByBarcode(String barcode) => apiCall(() async {
     Map<String, dynamic>? product;
-    for (final category in const <String>['food', 'cosmetic']) {
-      try {
-        final response = await _dio.get<Map<String, dynamic>>(
-          ApiEndpoints.product(barcode),
-          queryParameters: <String, String>{'category': category},
-        );
-        product = response.data;
-        break;
-      } on DioException catch (error) {
-        if (error.response?.statusCode != 404) rethrow;
-      }
+    try {
+      final response = await _dio.get<Map<String, dynamic>>(
+        ApiEndpoints.product(barcode),
+        queryParameters: const <String, String>{'category': 'auto'},
+      );
+      product = response.data;
+    } on DioException catch (error) {
+      if (error.response?.statusCode != 404) rethrow;
     }
 
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.analyze,
       data: <String, dynamic>{
         'barcode': barcode,
-        'category': product?['category']?.toString() ?? 'food',
+        'category': product?['category']?.toString() ?? 'auto',
         if (product?['name'] != null) 'product_name': product!['name'],
       },
     );
@@ -62,10 +62,18 @@ class RealProductLookupRepository implements ProductLookupRepository {
       analyseLabels(<String>[labelImagePath]);
 
   @override
-  Future<ScanResult> analyseLabels(List<String> labelImagePaths) => apiCall(() async {
+  Future<ScanResult> analyseLabels(
+    List<String> labelImagePaths, {
+    String? category,
+  }) => apiCall(() async {
     final form = await _multiImageForm(labelImagePaths);
+    if (category != null && category.trim().isNotEmpty) {
+      form.fields.add(MapEntry<String, String>('category', category.trim()));
+    }
     final targetUrl = '${_dio.options.baseUrl}${ApiEndpoints.scanUpload}';
-    debugPrint('OCR upload (primary panels=${labelImagePaths.length}) -> $targetUrl');
+    debugPrint(
+      'OCR upload (primary panels=${labelImagePaths.length} category=$category) -> $targetUrl',
+    );
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,

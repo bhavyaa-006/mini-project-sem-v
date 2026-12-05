@@ -61,7 +61,7 @@ class NormalizedProduct(BaseModel):
     ingredients_raw: str | None = None
     ingredients_list: list[str] = Field(default_factory=list)
     nutrients: NutrientProfile | None = None
-    source: Literal["off", "obf", "ocr", "manual"] = "off"
+    source: Literal["off", "obf", "opf", "web_search", "ocr", "manual"] = "off"
 
 
 class IngredientHit(BaseModel):

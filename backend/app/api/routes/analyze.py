@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_current_user
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
+from app.services.off_client import normalize_category_value
 from app.services.product_service import get_or_fetch_product
 from app.services.analysis_service import (
     get_latest_product_analysis,
@@ -27,22 +28,23 @@ async def analyze(
     current_user: User = Depends(get_current_user),
 ):
     """Full product analysis: health scoring + legal metrology."""
+    requested_category = normalize_category_value(payload.category) or "auto"
     if payload.barcode:
-        product = await get_or_fetch_product(db, payload.barcode, payload.category or "food")
+        product = await get_or_fetch_product(db, payload.barcode, requested_category)
         if not product:
-            # Create a placeholder product from provided name
+            fallback_cat = "cosmetic" if requested_category == "cosmetic" else "food"
             product = Product(
                 barcode=payload.barcode,
                 name=payload.product_name or "Unknown Product",
-                category=payload.category or "food",
+                category=fallback_cat,
             )
             db.add(product)
             db.flush()
     elif payload.product_name:
-        # No barcode – create inline product from OCR text / name
+        inline_cat = "cosmetic" if requested_category == "cosmetic" else "food"
         product = Product(
             name=payload.product_name,
-            category=payload.category or "food",
+            category=inline_cat,
             ingredients_text=payload.ocr_text,
         )
         db.add(product)

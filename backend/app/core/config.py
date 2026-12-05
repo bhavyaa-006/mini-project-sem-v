@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     OPENROUTER_FALLBACK_MODEL: str = "openrouter/free"
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
+    # Optional Web Search Providers (Tier 2 fallback before zero-key ddgs)
+    TAVILY_API_KEY: Optional[str] = None
+    SERPER_API_KEY: Optional[str] = None
+
     @property
     def cors_origins_list(self) -> List[str]:
         raw = self.ALLOWED_ORIGINS if self.ALLOWED_ORIGINS is not None else self.CORS_ORIGINS

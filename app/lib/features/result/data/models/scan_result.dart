@@ -25,6 +25,8 @@ class ScanResult {
     this.negativePoints = const <String>[],
     this.nutritionFacts = const <String, double>{},
     this.alternatives = const <AlternativeProduct>[],
+    this.source,
+    this.sourceUrls = const <String>[],
   }) : assert(
          overallSafetyScore == null ||
              (overallSafetyScore >= 0 && overallSafetyScore <= 100),
@@ -51,6 +53,8 @@ class ScanResult {
   final List<String> negativePoints;
   final Map<String, double> nutritionFacts;
   final List<AlternativeProduct> alternatives;
+  final String? source;
+  final List<String> sourceUrls;
 
   factory ScanResult.fromJson(Map<String, dynamic> json) {
     final productId = json['id']?.toString();
@@ -178,6 +182,8 @@ class ScanResult {
       negativePoints: uncertainItems,
       nutritionFacts: _numberMap(json['nutrition_facts']),
       alternatives: alternatives,
+      source: json['source']?.toString(),
+      sourceUrls: _stringList(json['source_urls']),
     );
   }
 
@@ -207,6 +213,8 @@ class ScanResult {
     'alternatives': alternatives.map((item) => item.toJson()).toList(),
     'scanned_at': timestamp.toIso8601String(),
     'pack_verified': packVerified,
+    'source': source,
+    'source_urls': sourceUrls,
   };
 
   SafetyClassification get scoreBand {

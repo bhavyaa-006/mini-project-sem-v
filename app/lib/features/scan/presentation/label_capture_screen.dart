@@ -19,12 +19,31 @@ import '../../../shared/widgets/secondary_button.dart';
 import '../data/label_image_helper.dart';
 import '../providers/scan_provider.dart';
 
-class LabelCaptureScreen extends ConsumerWidget {
-  const LabelCaptureScreen({super.key});
+class LabelCaptureScreen extends ConsumerStatefulWidget {
+  const LabelCaptureScreen({this.initialCategory, super.key});
+
+  final String? initialCategory;
+
+  @override
+  ConsumerState<LabelCaptureScreen> createState() => _LabelCaptureScreenState();
+}
+
+class _LabelCaptureScreenState extends ConsumerState<LabelCaptureScreen> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialCategory != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref
+            .read(labelScanProvider.notifier)
+            .setCategoryHint(widget.initialCategory);
+      });
+    }
+  }
 
   Future<void> _pick(
     BuildContext context,
-    WidgetRef ref,
     ImageSource source, {
     bool append = false,
   }) async {
@@ -59,7 +78,7 @@ class LabelCaptureScreen extends ConsumerWidget {
     }
   }
 
-  Future<void> _analyse(BuildContext context, WidgetRef ref) async {
+  Future<void> _analyse(BuildContext context) async {
     await ref.read(labelScanProvider.notifier).analyse();
     final state = ref.read(labelScanProvider);
     if (!context.mounted) return;
@@ -70,12 +89,15 @@ class LabelCaptureScreen extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final state = ref.watch(labelScanProvider);
+    final isCosmeticMode =
+        state.categoryHint == 'cosmetic' ||
+        (widget.initialCategory?.toLowerCase().startsWith('cosmetic') ?? false);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Scan label'),
+        title: Text(isCosmeticMode ? 'Scan Cosmetic Label' : 'Scan label'),
         leading: IconButton(
           tooltip: 'Back',
           onPressed: () => safeGoBack(context, AppRoutes.scanHub),
@@ -96,7 +118,7 @@ class LabelCaptureScreen extends ConsumerWidget {
                             state.imagePath != null
                       ? _ErrorWithImageView(
                           state: state,
-                          onRetry: () => _analyse(context, ref),
+                          onRetry: () => _analyse(context),
                           onRetake: () =>
                               ref.read(labelScanProvider.notifier).reset(),
                         )
@@ -105,7 +127,7 @@ class LabelCaptureScreen extends ConsumerWidget {
                           onRetry: () =>
                               ref.read(labelScanProvider.notifier).reset(),
                           onGallery: () =>
-                              _pick(context, ref, ImageSource.gallery),
+                              _pick(context, ImageSource.gallery),
                           onBarcode: () =>
                               context.push(AppRoutes.barcodeScanner),
                         )
@@ -114,20 +136,21 @@ class LabelCaptureScreen extends ConsumerWidget {
                       ? _PreviewView(
                           imagePaths: state.imagePaths,
                           onAddCamera: () =>
-                              _pick(context, ref, ImageSource.camera, append: true),
+                              _pick(context, ImageSource.camera, append: true),
                           onAddGallery: () =>
-                              _pick(context, ref, ImageSource.gallery, append: true),
+                              _pick(context, ImageSource.gallery, append: true),
                           onRemoveAt: (index) =>
                               ref.read(labelScanProvider.notifier).removeImageAt(index),
                           onRetake: () =>
                               ref.read(labelScanProvider.notifier).reset(),
-                          onAnalyse: () => _analyse(context, ref),
+                          onAnalyse: () => _analyse(context),
                         )
                       : _CaptureChoiceView(
+                          isCosmeticMode: isCosmeticMode,
                           onCamera: () =>
-                              _pick(context, ref, ImageSource.camera),
+                              _pick(context, ImageSource.camera),
                           onGallery: () =>
-                              _pick(context, ref, ImageSource.gallery),
+                              _pick(context, ImageSource.gallery),
                         ),
                 ),
               ),
@@ -140,8 +163,13 @@ class LabelCaptureScreen extends ConsumerWidget {
 }
 
 class _CaptureChoiceView extends StatelessWidget {
-  const _CaptureChoiceView({required this.onCamera, required this.onGallery});
+  const _CaptureChoiceView({
+    required this.isCosmeticMode,
+    required this.onCamera,
+    required this.onGallery,
+  });
 
+  final bool isCosmeticMode;
   final VoidCallback onCamera;
   final VoidCallback onGallery;
 
@@ -150,6 +178,23 @@ class _CaptureChoiceView extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
+        if (isCosmeticMode) ...<Widget>[
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSpacing.sm,
+              vertical: AppSpacing.xs,
+            ),
+            decoration: BoxDecoration(
+              color: AppColors.mint,
+              borderRadius: BorderRadius.circular(AppRadius.pill),
+            ),
+            child: Text(
+              'Category: Cosmetics (CDSCO / INCI)',
+              style: AppTypography.label.copyWith(color: AppColors.primary),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+        ],
         Text('Choose label photos', style: AppTypography.headline),
         const SizedBox(height: AppSpacing.xs),
         Text(

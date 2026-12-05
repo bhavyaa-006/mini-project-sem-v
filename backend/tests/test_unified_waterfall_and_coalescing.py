@@ -1,0 +1,346 @@
+"""Regression tests for Phase 2-4 unified resolution waterfall, web lookup, and coalescing."""
+
+import asyncio
+import json
+import sys
+from io import BytesIO
+from types import ModuleType
+
+import httpx
+from PIL import Image
+
+from safescan_engines.data_sources.normalizer import (
+    merge_product_records,
+    normalize_nutrition_units,
+)
+from safescan_engines.legal_metrology.ai_parser import (
+    VisionExtractionOutcome,
+    VisionLabelExtraction,
+)
+from safescan_engines.web_lookup import (
+    WebProductExtraction,
+    lookup_product_on_web_async,
+    search_web_snippets,
+    web_extraction_to_off_payload,
+)
+from app.core.config import settings
+from app.models.product import Product
+from app.services.engine_adapter import EngineAdapter
+from app.services.off_client import (
+    fetch_product,
+    parse_product_fields,
+)
+from app.services.product_service import get_or_fetch_product
+
+
+def _auth_headers(client, email_prefix: str = "waterfall"):
+    import uuid
+
+    email = f"{email_prefix}-{uuid.uuid4().hex[:8]}@example.com"
+    client.post(
+        "/api/v1/auth/register",
+        json={"name": "SafeScan Tester", "email": email, "password": "Password123!"},
+    )
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": "Password123!"},
+    )
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def test_cosmetics_waterfall_off_obf_opf_and_nutriscore_suppression(db_session, monkeypatch):
+    called_urls: list[str] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None):
+            called_urls.append(url)
+            req = httpx.Request("GET", url)
+            if "openfoodfacts.org" in url:
+                return httpx.Response(200, request=req, json={"status": 0})
+            if "openbeautyfacts.org" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "status": 1,
+                        "product": {
+                            "code": "8901112223334",
+                            "product_name": "Gentle Hydrating Cleanser",
+                            "brands": "Cetaphil",
+                            "ingredients_text": "Aqua, Glycerin, Cetyl Alcohol",
+                            "categories_tags": ["en:skin-care", "en:face-washes"],
+                            "nutriscore_grade": "d",
+                        },
+                    },
+                )
+            return httpx.Response(404, request=req, json={"status": 0})
+
+    monkeypatch.setattr("app.services.off_client.httpx.AsyncClient", FakeAsyncClient)
+
+    raw = asyncio.run(fetch_product("8901112223334", "auto"))
+    assert raw is not None
+    assert raw["_safescan_source"] == "obf"
+    assert raw["_safescan_inferred_category"] == "cosmetic"
+    assert any("openfoodfacts.org" in u for u in called_urls)
+    assert any("openbeautyfacts.org" in u for u in called_urls)
+
+    parsed = parse_product_fields(raw, "8901112223334", "auto")
+    assert parsed["category"] == "cosmetic"
+    assert parsed["nutri_score"] is None
+
+    product = Product(**parsed)
+    db_session.add(product)
+    db_session.flush()
+    analysis = EngineAdapter().analyze_product(db_session, product, scan_id="cos-1")
+    assert analysis.category == "cosmetic"
+    assert analysis.nutri_score is None
+
+
+def test_web_lookup_ddgs_fallback_and_confidence_guard(monkeypatch):
+    # Mock `ddgs` module because offline test venv may not have ddgs installed.
+    fake_ddgs_mod = ModuleType("ddgs")
+
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query: str, max_results: int = 5):
+            return [
+                {
+                    "title": "Pintola All Natural Peanut Butter 350g",
+                    "href": "https://www.pintola.in/products/classic-peanut-butter",
+                    "body": "Ingredients: 100% Roasted Peanuts. Energy 625 kcal per 100g. MRP Rs 225.",
+                }
+            ]
+
+    fake_ddgs_mod.DDGS = FakeDDGS
+    monkeypatch.setitem(sys.modules, "ddgs", fake_ddgs_mod)
+
+    snippets = asyncio.run(search_web_snippets(['"8904000000001"'], max_results=3))
+    assert len(snippets) == 1
+    assert snippets[0]["url"] == "https://www.pintola.in/products/classic-peanut-butter"
+
+    confidence_to_return = {"value": "high"}
+
+    class FakeOpenRouterClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            payload = {
+                "product_name": "All Natural Peanut Butter",
+                "brand": "Pintola",
+                "category": "food",
+                "net_quantity": "350 g",
+                "mrp": "₹225",
+                "ingredients": ["Roasted Peanuts", "MRP: ₹225"],
+                "nutrition_per_100g": {"energy_kcal": 625.0, "protein_g": 30.0},
+                "source_urls": ["https://www.pintola.in/products/classic-peanut-butter"],
+                "match_confidence": confidence_to_return["value"],
+            }
+            import json as _json
+
+            return httpx.Response(
+                200,
+                request=req,
+                json={"choices": [{"message": {"content": _json.dumps(payload)}}]},
+            )
+
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", FakeOpenRouterClient)
+
+    extraction = asyncio.run(
+        lookup_product_on_web_async(
+            barcode="8904000000001",
+            openrouter_api_key="sk-or-test",
+        )
+    )
+    assert extraction is not None
+    assert extraction.product_name == "All Natural Peanut Butter"
+    # Non-ingredient MRP metadata must be filtered out.
+    assert extraction.ingredients == ["Roasted Peanuts"]
+    off_payload = web_extraction_to_off_payload(extraction, barcode="8904000000001")
+    assert off_payload["_safescan_source"] == "web_search"
+    assert off_payload["_safescan_source_urls"] == [
+        "https://www.pintola.in/products/classic-peanut-butter"
+    ]
+
+    # Guardrail: match_confidence == "none" must be rejected.
+    confidence_to_return["value"] = "none"
+    rejected = asyncio.run(
+        lookup_product_on_web_async(
+            barcode="8904000000001",
+            openrouter_api_key="sk-or-test",
+        )
+    )
+    assert rejected is None
+
+
+def test_get_or_fetch_product_triggers_web_lookup_and_exposes_provenance(client, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+
+    async def fake_fetch_miss(barcode, category):
+        return None
+
+    async def fake_web_lookup(**kwargs):
+        return WebProductExtraction(
+            product_name="Himalaya Purifying Neem Face Wash",
+            brand="Himalaya",
+            category="cosmetic",
+            net_quantity="150 ml",
+            ingredients=["Aqua", "Neem Leaf Extract", "Turmeric"],
+            source_urls=["https://himalayawellness.in/products/neem-face-wash"],
+            match_confidence="high",
+        )
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_miss)
+    monkeypatch.setattr("app.services.product_service.lookup_product_on_web_async", fake_web_lookup)
+
+    product = asyncio.run(get_or_fetch_product(db_session, "8901138831234", "auto"))
+    assert product is not None
+    assert product.name == "Himalaya Purifying Neem Face Wash"
+    assert product.category == "cosmetic"
+
+    headers = _auth_headers(client, "webprov")
+    resp = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"barcode": "8901138831234", "category": "auto"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["source"] == "web_search"
+    assert body["source_urls"] == ["https://himalayawellness.in/products/neem-face-wash"]
+    assert body["category"] == "cosmetic"
+    assert body["nutri_score"] is None
+
+
+def test_nutrition_unit_normalization_and_non_destructive_coalescing():
+    normalized = normalize_nutrition_units(
+        {"sodium_g": 0.4, "energy_kj": 1673.6, "sugars_g": 5.0}
+    )
+    assert normalized["sodium_mg"] == 400.0
+    assert normalized["salt_g"] == 1.0
+    assert round(normalized["energy_kcal"], 1) == 400.0
+    assert normalized["sugars_g"] == 5.0
+
+    merged = merge_product_records(
+        {
+            "product_name": "Tier1 Official Name",
+            "brands": "BrandOne",
+            "ingredients_text": "Roasted Peanuts, Edible Salt",
+            "nutriments": {"energy-kcal_100g": 620.0},
+            "_safescan_source": "off",
+        },
+        {
+            "product_name": "Different Incoming Name",
+            "brands": "OtherBrand",
+            "ingredients_text": "Edible Salt, Dark Chocolate, MRP: ₹330.00, Mfg: 10/2026",
+            "nutriments": {"energy-kcal_100g": 500.0, "proteins_100g": 26.0},
+            "_safescan_source": "ocr",
+        },
+    )
+    assert merged["product_name"] == "Tier1 Official Name"
+    assert merged["brands"] == "BrandOne"
+    assert merged["nutriments"]["energy-kcal_100g"] == 620.0
+    assert merged["nutriments"]["proteins_100g"] == 26.0
+    assert merged["ingredients_text"] == "Roasted Peanuts, Edible Salt, Dark Chocolate"
+
+
+def test_post_merge_rescoring_after_tier3_ocr_upload(client, monkeypatch, tmp_path):
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-live")
+
+    async def fake_sparse_off(barcode, category):
+        return {
+            "product_name": "Protein Millet Muesli",
+            "brands": "True Elements",
+            "ingredients_text": "Rolled Oats, Ragi Flakes",
+            "nutriments": {},
+        }
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_sparse_off)
+
+    headers = _auth_headers(client, "rescore")
+    initial = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"barcode": "8908887776661", "category": "food"},
+    )
+    assert initial.status_code == 200, initial.text
+    init_body = initial.json()
+    assert init_body["nutri_score"] is None
+    assert "Insufficient nutrition/ingredient data" in init_body["summary"]
+
+    img = Image.new("RGB", (300, 200), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+
+    async def fake_vision(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                product_name="OCR Differing Name",
+                category="food",
+                mrp="MRP: ₹399.00",
+                net_quantity="400 g",
+                manufacture_date="01/2026",
+                expiry_date="12/2026",
+                batch_number="PM01",
+                manufacturer_name="HW Wellness Solutions",
+                manufacturer_address="Pune 411045",
+                consumer_care_details="1800-222-3333",
+                country_of_origin="India",
+                fssai_license_number="11521000000123",
+                ingredients=["Rolled Oats", "Ragi Flakes", "Pumpkin Seeds"],
+                nutrition_facts={
+                    "energy_kj": 1673.6,
+                    "protein_g": 16.0,
+                    "fiber_g": 9.0,
+                    "sugars_g": 6.0,
+                    "saturated_fat_g": 1.2,
+                    "sodium_g": 0.12,
+                },
+                raw_ocr_text="Ingredients: Rolled Oats, Ragi Flakes, Pumpkin Seeds\nMRP: ₹399.00",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_vision,
+    )
+
+    merged_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"scan_id": init_body["scan_id"], "barcode": "8908887776661"},
+        files={"files": ("back.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert merged_resp.status_code == 200, merged_resp.text
+    mb = merged_resp.json()
+    assert mb["name"] == "Protein Millet Muesli"
+    assert mb["nutri_score"] is not None
+    assert mb["nutrition_facts"]["sodium_mg"] == 120.0
+    assert mb["nutrition_facts"]["salt_g"] == 0.3
+    assert round(mb["nutrition_facts"]["energy_kcal"], 1) == 400.0
+    assert "Insufficient nutrition/ingredient data" not in mb["summary"]
+    assert not any("Nutri-Score unavailable" in item for item in mb["negative_points"])

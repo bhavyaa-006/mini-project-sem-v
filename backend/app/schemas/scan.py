@@ -12,7 +12,7 @@ class ScanResponse(BaseModel):
 class AnalyzeRequest(BaseModel):
     barcode: Optional[str] = None
     product_name: Optional[str] = None
-    category: Optional[str] = "food"
+    category: Optional[str] = "auto"
     ocr_text: Optional[str] = None
 
 

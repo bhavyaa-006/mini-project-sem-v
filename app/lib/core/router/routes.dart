@@ -24,6 +24,9 @@ abstract final class AppRoutes {
   static const barcodeScannerName = 'barcodeScanner';
   static const labelScanner = '/scan/label';
   static const labelScannerName = 'labelScanner';
+  static String labelScannerPath({String? category}) => category == null || category.isEmpty
+      ? labelScanner
+      : '$labelScanner?category=${Uri.encodeComponent(category)}';
   static const scanProcessing = '/scan/processing/:barcode';
   static const scanProcessingName = 'scanProcessing';
   static String scanProcessingPath(String barcode) => '/scan/processing/${Uri.encodeComponent(barcode)}';

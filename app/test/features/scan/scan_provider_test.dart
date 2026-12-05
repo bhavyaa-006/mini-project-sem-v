@@ -64,5 +64,33 @@ void main() {
       container.read(labelScanProvider.notifier).removeImageAt(1);
       expect(container.read(labelScanProvider).imagePaths.length, 3);
     });
+
+    test('setCategoryHint updates categoryHint for pre-tagged flows', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      container.read(labelScanProvider.notifier).setCategoryHint('cosmetic');
+      expect(container.read(labelScanProvider).categoryHint, 'cosmetic');
+
+      container.read(labelScanProvider.notifier).setCategoryHint(null);
+      expect(container.read(labelScanProvider).categoryHint, isNull);
+    });
+  });
+
+  group('BarcodeScanNotifier', () {
+    test('detects barcode after debounce and resets cleanly for re-scan', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      await container.read(barcodeScanProvider.notifier).detect('8901234567890');
+      await Future<void>.delayed(const Duration(milliseconds: 420));
+
+      expect(container.read(barcodeScanProvider).status, BarcodeScanStatus.detected);
+      expect(container.read(barcodeScanProvider).barcode, '8901234567890');
+
+      container.read(barcodeScanProvider.notifier).reset();
+      expect(container.read(barcodeScanProvider).status, BarcodeScanStatus.idle);
+      expect(container.read(barcodeScanProvider).barcode, isNull);
+    });
   });
 }

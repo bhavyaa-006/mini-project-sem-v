@@ -158,6 +158,7 @@ def _merge_or_create_scan_analysis(
     image_path: str,
     timings: dict[str, float],
     precomputed_ai_fields: Any = AI_UNSET,
+    category_hint: str | None = None,
 ) -> ProductAnalysisResponse:
     scan = _resolve_target_scan(
         db,
@@ -183,6 +184,7 @@ def _merge_or_create_scan_analysis(
         image_path=image_path,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
+        category_hint=category_hint,
     )
 
 
@@ -371,6 +373,7 @@ async def scan_label(
     files: list[UploadFile] | None = File(default=None),
     scan_id: str | None = Form(None),
     barcode: str | None = Form(None),
+    category: str | None = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -475,6 +478,7 @@ async def scan_label(
         image_path=primary_image_path,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
+        category_hint=category,
     )
     total_ms = round((time.perf_counter() - t_total) * 1000, 1)
     _log_scan_step(

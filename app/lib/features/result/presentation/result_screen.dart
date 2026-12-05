@@ -467,22 +467,79 @@ class _ProductIdentity extends StatelessWidget {
           style: AppTypography.bodySmall,
         ),
         const SizedBox(height: AppSpacing.sm),
-        Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpacing.sm,
-            vertical: AppSpacing.xs,
-          ),
-          decoration: BoxDecoration(
-            color: AppColors.mint,
-            borderRadius: BorderRadius.circular(AppRadius.pill),
-          ),
-          child: Text(switch (result.product.category) {
-            ProductCategory.food => 'Food',
-            ProductCategory.cosmetic => 'Cosmetic',
-            ProductCategory.unknown => 'Category not identified',
-          }, style: AppTypography.label.copyWith(color: AppColors.primary)),
+        Wrap(
+          spacing: AppSpacing.xs,
+          runSpacing: AppSpacing.xs,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.sm,
+                vertical: AppSpacing.xs,
+              ),
+              decoration: BoxDecoration(
+                color: AppColors.mint,
+                borderRadius: BorderRadius.circular(AppRadius.pill),
+              ),
+              child: Text(switch (result.product.category) {
+                ProductCategory.food => 'Food',
+                ProductCategory.cosmetic => 'Cosmetic',
+                ProductCategory.unknown => 'Category not identified',
+              }, style: AppTypography.label.copyWith(color: AppColors.primary)),
+            ),
+            if (result.source == 'web_search')
+              _WebSearchProvenanceBadge(sourceUrls: result.sourceUrls),
+          ],
         ),
       ],
+    );
+  }
+}
+
+class _WebSearchProvenanceBadge extends StatelessWidget {
+  const _WebSearchProvenanceBadge({required this.sourceUrls});
+
+  final List<String> sourceUrls;
+
+  @override
+  Widget build(BuildContext context) {
+    final domains = <String>{
+      for (final raw in sourceUrls)
+        if (Uri.tryParse(raw)?.host.isNotEmpty ?? false)
+          Uri.parse(raw).host.replaceFirst(RegExp(r'^www\.'), ''),
+    }.take(3).toList();
+    final label = domains.isEmpty
+        ? 'Matched via Web Search'
+        : 'Matched via Web Search (${domains.join(', ')})';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.sm,
+        vertical: AppSpacing.xs,
+      ),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+        border: Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.travel_explore_outlined,
+            size: 14,
+            color: AppColors.primary,
+          ),
+          const SizedBox(width: AppSpacing.xs),
+          Flexible(
+            child: Text(
+              label,
+              style: AppTypography.label.copyWith(color: AppColors.primary),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

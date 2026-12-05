@@ -89,3 +89,5 @@ class ProductAnalysisResponse(BaseModel):
     categories_tags: List[str] = Field(default_factory=list)
     labels_tags: List[str] = Field(default_factory=list)
     nova_group: Optional[int] = None
+    source: Optional[str] = None
+    source_urls: List[str] = Field(default_factory=list)

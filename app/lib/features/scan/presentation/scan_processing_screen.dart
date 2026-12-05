@@ -250,18 +250,34 @@ class _NotFoundView extends ConsumerWidget {
                 ),
                 const SizedBox(height: AppSpacing.lg),
                 PrimaryButton(
-                  label: 'Retry scan',
-                  icon: Icons.qr_code_scanner,
+                  label: 'Scan Cosmetic Label Panels',
+                  icon: Icons.face_retouching_natural_outlined,
                   onPressed: () {
-                    ref.read(scanProcessingProvider.notifier).reset();
-                    context.push(AppRoutes.barcodeScanner);
+                    ref
+                        .read(labelScanProvider.notifier)
+                        .setCategoryHint('cosmetic');
+                    context.push(
+                      AppRoutes.labelScannerPath(category: 'cosmetics'),
+                    );
                   },
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 SecondaryButton(
                   label: 'Scan the label instead',
                   icon: Icons.document_scanner_outlined,
-                  onPressed: () => context.push(AppRoutes.labelScanner),
+                  onPressed: () {
+                    ref.read(labelScanProvider.notifier).setCategoryHint(null);
+                    context.push(AppRoutes.labelScanner);
+                  },
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                TextButton.icon(
+                  onPressed: () {
+                    ref.read(scanProcessingProvider.notifier).reset();
+                    context.push(AppRoutes.barcodeScanner);
+                  },
+                  icon: const Icon(Icons.qr_code_scanner),
+                  label: const Text('Retry scan'),
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 TextButton(

@@ -140,14 +140,31 @@ def _product_brand(product: Product) -> str | None:
 
 
 def _product_category(product: Product) -> str | None:
+    from app.services.off_client import COSMETIC_TAG_KEYWORDS, SOURCE_KEY, INFERRED_CATEGORY_KEY
+
     data = _read_off_data(product.off_data)
+    if str(data.get(SOURCE_KEY) or "").strip().casefold() == "obf":
+        return "cosmetic"
+    if str(data.get(INFERRED_CATEGORY_KEY) or "").strip().casefold() in {"cosmetic", "cosmetics"}:
+        return "cosmetic"
+    tag_chunks: list[str] = []
+    tags = data.get("categories_tags")
+    if isinstance(tags, (list, tuple)):
+        tag_chunks.extend(str(tag) for tag in tags)
+    elif isinstance(tags, str):
+        tag_chunks.append(tags)
+    categories = data.get("categories")
+    if isinstance(categories, str):
+        tag_chunks.append(categories)
+    if any(kw in " ".join(tag_chunks).casefold() for kw in COSMETIC_TAG_KEYWORDS):
+        return "cosmetic"
+
     values = (product.category, data.get("category"), data.get("product_category"))
     for value in values:
         if isinstance(value, str):
             normalized = value.strip().casefold()
             if normalized in {"food", "cosmetic", "cosmetics"}:
                 return "cosmetic" if normalized == "cosmetics" else normalized
-    categories = data.get("categories")
     if isinstance(categories, str) and categories.strip().casefold() in {
         "food",
         "cosmetic",
@@ -239,6 +256,7 @@ def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
         "energy_kj_100g",
         "energy_100g",
         "energy-kj",
+        "energy_kj",
         "energy",
     )
     if energy_kcal is None and energy_kj is not None:
@@ -292,7 +310,7 @@ def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
         "sodium_mg",
     )
     if sodium_mg is None:
-        sodium_mg = add("sodium_mg", "sodium_100g", "sodium", factor=1000.0)
+        sodium_mg = add("sodium_mg", "sodium_100g", "sodium_g", "sodium", factor=1000.0)
     salt_g = add("salt_g", "salt_100g", "salt")
     if salt_g is None and sodium_mg is not None:
         salt_g = sodium_mg * 2.5 / 1000
@@ -1926,6 +1944,7 @@ class EngineAdapter:
         timings: Optional[dict[str, float]] = None,
         precomputed_ai_fields: Any = AI_UNSET,
         db: Optional[Session] = None,
+        category_hint: Optional[str] = None,
     ) -> ProductAnalysisResponse:
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
@@ -2026,10 +2045,23 @@ class EngineAdapter:
             clause_checks=checks,
             raw_ocr_text=text or None,
         )
+        effective_category: Optional[str] = (
+            vision.category
+            if vision is not None and vision.category in {"food", "cosmetic"}
+            else (
+                "cosmetic"
+                if isinstance(category_hint, str)
+                and category_hint.strip().casefold() in {"cosmetic", "cosmetics"}
+                else "food"
+                if isinstance(category_hint, str)
+                and category_hint.strip().casefold() == "food"
+                else None
+            )
+        )
         flagged: list[FlaggedIngredient] = []
         cosmetic_safety_score: Optional[float] = None
-        if db is not None and vision is not None and vision.category in {"food", "cosmetic"}:
-            target_domain = ProductDomain(vision.category)
+        if db is not None and effective_category in {"food", "cosmetic"}:
+            target_domain = ProductDomain(effective_category)
             hazard_records = (
                 db.query(HazardIngredient)
                 .filter(HazardIngredient.category == target_domain.value)
@@ -2117,18 +2149,19 @@ class EngineAdapter:
             barcode=None,
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
-            category=vision.category if vision is not None else None,
+            category=effective_category,
             score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
             rating_label=_rating_label(tier) if tier is not None else None,
-            nutri_score=vision_nutri_grade,
+            nutri_score=None if effective_category == "cosmetic" else vision_nutri_grade,
             safety_score=round(cosmetic_safety_score, 1)
             if cosmetic_safety_score is not None
             else None,
             summary=(
                 "Extracted product declarations, nutrition table, and ingredients "
                 "directly from the label image."
-                if vision is not None and (vision.product_name or vision.category or merged_nutrition)
+                if (vision is not None and (vision.product_name or effective_category or merged_nutrition))
+                or effective_category is not None
                 else "Product identity and category could not be verified from the "
                 "available label text. Extracted declarations are shown without "
                 "category-dependent scoring."
@@ -2181,6 +2214,8 @@ class EngineAdapter:
                 "categories_tags": _off_list(product.off_data, "categories_tags"),
                 "labels_tags": _off_list(product.off_data, "labels_tags"),
                 "nova_group": _off_int(product.off_data, "nova_group"),
+                "source": _off_text(product.off_data, "_safescan_source"),
+                "source_urls": _off_list(product.off_data, "_safescan_source_urls"),
             })
         nutriments = _read_off_data(product.off_data).get("nutriments")
         off_nutrition_facts = (
@@ -2294,7 +2329,11 @@ class EngineAdapter:
 
         positive_points: List[str] = []
         negative_points: List[str] = []
-        effective_nutri_score = nutri_score or _stored_nutri_grade(product) or vision_nutri_grade
+        effective_nutri_score = (
+            nutri_score or _stored_nutri_grade(product) or vision_nutri_grade
+            if domain == ProductDomain.FOOD
+            else None
+        )
         effective_score = score
         if not score_available and vision_score is not None and domain == ProductDomain.FOOD:
             deductions = sum(
@@ -2394,6 +2433,8 @@ class EngineAdapter:
             categories_tags=_off_list(product.off_data, "categories_tags"),
             labels_tags=_off_list(product.off_data, "labels_tags"),
             nova_group=_off_int(product.off_data, "nova_group"),
+            source=_off_text(product.off_data, "_safescan_source"),
+            source_urls=_off_list(product.off_data, "_safescan_source_urls"),
         )
 
 
