@@ -338,3 +338,266 @@ def test_scan_upload_falls_back_cleanly_when_openrouter_times_out(
     legal = resp.json()["legal_metrology"]
     assert legal["mrp"] == "MRP Rs. 50.00"
     assert legal["net_quantity"] == "Net Wt 100 g"
+
+
+def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
+    import asyncio
+    from io import BytesIO
+    from PIL import Image
+    from safescan_engines.legal_metrology.ai_parser import (
+        VisionLabelExtraction,
+        extract_label_with_openrouter_vision_async,
+    )
+
+    img = Image.new("RGB", (2000, 1000), "white")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "product_name": "Roasted Masala Oats",
+                                    "brand": "NutriBite",
+                                    "category": "food",
+                                    "mrp": "₹85.00",
+                                    "net_quantity": "200 g",
+                                    "manufacture_date": "10/2026",
+                                    "expiry_date": "09/2027",
+                                    "batch_number": "NB42",
+                                    "manufacturer_name": "NutriBite Foods Pvt Ltd",
+                                    "manufacturer_address": "Whitefield, Bengaluru 560066",
+                                    "consumer_care_details": "1800-222-3333",
+                                    "country_of_origin": "India",
+                                    "fssai_license_number": "10012011000555",
+                                    "cdsco_license_number": None,
+                                    "ingredients": ["Oats", "Edible Salt", "Spices"],
+                                    "allergens": ["Gluten"],
+                                    "nutrition_facts": {"energy_kcal": 380, "protein_g": 11.5},
+                                    "raw_ocr_text": "Roasted Masala Oats\nMRP Rs 85.00\nNet Wt 200 g",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["body"] = json
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    outcome = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-v1-test",
+            model="google/gemma-4-26b-a4b-it:free",
+            fallback_model="openrouter/free",
+        )
+    )
+    assert outcome.model_used == "google/gemma-4-26b-a4b-it:free"
+    assert outcome.retried_fallback_model is False
+    assert isinstance(outcome.extraction, VisionLabelExtraction)
+    assert captured["timeout"] == 14.0
+    assert captured["headers"]["X-Title"] == "SafeScan"
+    user_content = captured["body"]["messages"][1]["content"]
+    image_url = user_content[1]["image_url"]["url"]
+    assert image_url.startswith("data:image/jpeg;base64,")
+    assert outcome.extraction.product_name == "Roasted Masala Oats"
+    assert outcome.extraction.ingredients == ["Oats", "Edible Salt", "Spices"]
+    assert outcome.extraction.nutrition_facts["energy_kcal"] == 380.0
+
+
+def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
+    import asyncio
+    from io import BytesIO
+    from PIL import Image
+    from safescan_engines.legal_metrology.ai_parser import (
+        extract_label_with_openrouter_vision_async,
+    )
+
+    img = Image.new("RGB", (600, 400), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+
+    calls = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.timeout = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls.append((json["model"], self.timeout))
+            if json["model"] == "google/gemma-4-26b-a4b-it:free":
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(429, request=req)
+                raise httpx.HTTPStatusError("rate limited", request=req, response=resp)
+
+            class OkResp:
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"mrp": "₹40.00", "net_quantity": "100 g", "raw_ocr_text": "MRP Rs 40.00"}'
+                                }
+                            }
+                        ]
+                    }
+
+            return OkResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    outcome = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            buf.getvalue(),
+            api_key="sk-or-v1-test",
+            model="google/gemma-4-26b-a4b-it:free",
+            fallback_model="openrouter/free",
+        )
+    )
+    assert calls == [
+        ("google/gemma-4-26b-a4b-it:free", 14.0),
+        ("openrouter/free", 12.0),
+    ]
+    assert outcome.retried_fallback_model is True
+    assert outcome.model_used == "openrouter/free"
+    assert outcome.extraction is not None
+    assert outcome.extraction.mrp == "₹40.00"
+
+
+def test_scan_upload_uses_vision_direct_and_falls_back_to_tesseract(
+    client, monkeypatch, tmp_path
+):
+    from io import BytesIO
+    from PIL import Image
+    import pytesseract
+    from safescan_engines.legal_metrology.ai_parser import (
+        VisionExtractionOutcome,
+        VisionLabelExtraction,
+    )
+
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+
+    img = Image.new("RGB", (600, 400), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    img_bytes = buf.getvalue()
+
+    headers = _register_and_login(client)
+
+    # 1) Vision succeeds -> populates Legal Metrology + ingredients + identity without Tesseract
+    async def fake_vision_ok(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                product_name="Classic Salted Peanuts",
+                brand="CrunchBrand",
+                category="food",
+                mrp="₹50.00",
+                net_quantity="150 g",
+                manufacture_date="05/2026",
+                expiry_date="11/2026",
+                batch_number="PB09",
+                manufacturer_name="CrunchBrand Foods",
+                manufacturer_address="Pune 411001",
+                consumer_care_details="1800-111-2222",
+                country_of_origin="India",
+                fssai_license_number="10012011000888",
+                ingredients=["Peanuts", "Edible Salt"],
+                allergens=["Peanuts"],
+                nutrition_facts={"energy_kcal": 580.0},
+                raw_ocr_text="Classic Salted Peanuts\nIngredients: Peanuts, Edible Salt\nMRP Rs 50.00",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+            retried_fallback_model=False,
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_vision_ok,
+    )
+    resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("vision.jpg", img_bytes, "image/jpeg")},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["name"] == "Classic Salted Peanuts"
+    assert body["brand"] == "CrunchBrand"
+    assert body["category"] == "food"
+    assert body["ingredients_list"] == ["Peanuts", "Edible Salt"]
+    assert body["nutrition_facts"] == {"energy_kcal": 580.0}
+    assert body["legal_metrology"]["mrp"] == "MRP Rs 50.00"
+    assert body["legal_metrology"]["net_quantity"] == "150 g"
+    assert body["legal_metrology"]["fssai_license_number"] == "10012011000888"
+
+    # 2) Vision fails -> falls back to local Tesseract + regex cleanly
+    async def fake_vision_fail(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=None,
+            model_used=None,
+            retried_fallback_model=True,
+            error="http_503",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_vision_fail,
+    )
+    empty_dict = {
+        "text": [], "conf": [], "block_num": [], "par_num": [], "line_num": [],
+        "left": [], "top": [], "width": [], "height": [],
+    }
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_string",
+        lambda *args, **kwargs: "Ingredients: Corn, Salt\nMRP Rs. 30.00\nNet Wt 80 g",
+    )
+    monkeypatch.setattr(pytesseract, "image_to_data", lambda *args, **kwargs: empty_dict)
+
+    fallback_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("fallback.jpg", img_bytes, "image/jpeg")},
+    )
+    assert fallback_resp.status_code == 200, fallback_resp.text
+    fb = fallback_resp.json()
+    assert fb["ingredients_list"] == ["Corn", "Salt"]
+    assert fb["legal_metrology"]["mrp"] == "MRP Rs. 30.00"

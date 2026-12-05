@@ -17,7 +17,7 @@ from safescan_engines.ocr.preprocess import (
 
 logger = logging.getLogger(__name__)
 
-_TESSERACT_TIMEOUT_SECONDS = 8
+_TESSERACT_TIMEOUT_SECONDS = 6
 _OCR_SECOND_PASS_BUDGET_SECONDS = 10.0
 _OCR_RESCUE_BUDGET_SECONDS = 12.0
 

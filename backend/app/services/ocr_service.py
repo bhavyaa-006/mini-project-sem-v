@@ -19,7 +19,7 @@ def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
         return None
     try:
         image = Image.open(io.BytesIO(image_bytes))
-        text = pytesseract.image_to_string(image, lang="eng", timeout=8)
+        text = pytesseract.image_to_string(image, lang="eng", timeout=6)
         return text.strip() or None
     except Exception:
         return None

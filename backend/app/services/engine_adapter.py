@@ -23,6 +23,10 @@ from safescan_engines.health.ingredient_matcher import (
 from safescan_engines.health.nutri_score import calculate_nutri_score
 from safescan_engines.health.personal_flags import check_personal_flags
 from safescan_engines.legal_metrology.ai_parser import (
+    ParsedLegalMetrologyFields,
+    VisionLabelExtraction,
+    build_vision_ocr_text,
+    extract_label_with_openrouter_vision_async,
     parse_ocr_text_with_openrouter,
     parse_ocr_text_with_openrouter_async,
 )
@@ -809,16 +813,20 @@ def _apply_openrouter_enrichment(
         logger.warning("OpenRouter returned None; using Stage 2 regex output")
         return False, missing_fields
 
+    legal_payload = {
+        field: getattr(parsed, field)
+        for field in ParsedLegalMetrologyFields.model_fields
+    }
     returned_non_null = {
         key: value
-        for key, value in parsed.model_dump().items()
+        for key, value in legal_payload.items()
         if value is not None
     }
-    logger.info("parse_ocr_text_with_openrouter returned fields=%s", returned_non_null)
+    logger.info("OpenRouter structured legal fields=%s", returned_non_null)
 
     changed = False
     resolved_fields: set[str] = set()
-    for field, ai_value in parsed.model_dump().items():
+    for field, ai_value in legal_payload.items():
         if not _should_upgrade_with_ai(
             field, legal_values.get(field), ai_value, off_verified_fields
         ):
@@ -1722,12 +1730,24 @@ class EngineAdapter:
         legal_values, extracted_ingredients = _extract_unidentified_legal_values(
             evidence_text
         )
+        vision = (
+            precomputed_ai_fields
+            if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+            else None
+        )
+        vision_ingredients = (
+            ", ".join(vision.ingredients)
+            if vision is not None and vision.ingredients
+            else None
+        )
         ingredients_text = (
             _ingredients_for_analysis(product, ocr_text)
             if product
-            else extracted_ingredients
+            else (extracted_ingredients or vision_ingredients)
         )
-        ingredients_list = split_ingredients(ingredients_text)
+        ingredients_list = split_ingredients(ingredients_text) or (
+            list(vision.ingredients) if vision is not None else []
+        )
         labels = {
             "mrp": "MRP",
             "net_quantity": "Net quantity",
@@ -1786,20 +1806,40 @@ class EngineAdapter:
             "Product name and category are unavailable; scoring and compliance "
             "evaluation were not run."
         ]
+        if vision is not None and vision.allergens:
+            negative_points.append(
+                f"Allergens declared: {', '.join(vision.allergens)}."
+            )
         if not ingredients_list:
             negative_points.append("No ingredients declaration was extracted from OCR.")
+        vision_nutrition = (
+            dict(vision.nutrition_facts)
+            if vision is not None and vision.nutrition_facts
+            else {}
+        )
+        off_nutrition = (
+            _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
+            if product
+            and isinstance(
+                _read_off_data(product.off_data).get("nutriments"), Mapping
+            )
+            else {}
+        )
         return ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
             barcode=None,
-            name=None,
-            brand=None,
-            category=None,
+            name=vision.product_name if vision is not None else None,
+            brand=vision.brand if vision is not None else None,
+            category=vision.category if vision is not None else None,
             score=None,
             rating_tier=None,
             rating_label=None,
             summary=(
-                "Product identity and category could not be verified from the "
+                "Extracted product declarations and ingredients directly from the "
+                "label image without database category-dependent scoring."
+                if vision is not None and (vision.product_name or vision.category)
+                else "Product identity and category could not be verified from the "
                 "available label text. Extracted declarations are shown without "
                 "category-dependent scoring."
             ),
@@ -1812,14 +1852,7 @@ class EngineAdapter:
             alternatives=[],
             scanned_at=datetime.now(timezone.utc).isoformat(),
             pack_verified=False,
-            nutrition_facts=(
-                _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
-                if product
-                and isinstance(
-                    _read_off_data(product.off_data).get("nutriments"), Mapping
-                )
-                else {}
-            ),
+            nutrition_facts=vision_nutrition or off_nutrition,
         )
 
     def analyze_product(

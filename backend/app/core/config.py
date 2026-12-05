@@ -19,9 +19,10 @@ class Settings(BaseSettings):
     # Optional Gemini API
     GEMINI_API_KEY: str = ""
 
-    # Optional OpenRouter API (for Legal Metrology OCR text structuring)
+    # Optional OpenRouter API (for Vision-Direct & Legal Metrology OCR structuring)
     OPENROUTER_API_KEY: Optional[str] = None
     OPENROUTER_MODEL: str = "google/gemma-4-26b-a4b-it:free"
+    OPENROUTER_FALLBACK_MODEL: str = "openrouter/free"
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 
     @property

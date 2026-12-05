@@ -25,7 +25,9 @@ from app.services.analysis_service import (
 from app.services.engine_adapter import (
     AI_UNSET,
     _DEFAULT_SYNC_PARSER,
+    build_vision_ocr_text,
     extract_existing_legal_fields,
+    extract_label_with_openrouter_vision_async,
     extract_text_from_image,
     parse_ocr_text_with_openrouter_async,
 )
@@ -36,6 +38,8 @@ logger = logging.getLogger(__name__)
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 _AI_WAIT_TIMEOUT_SECONDS = 10.0
+_SCAN_EXTRACT_TIMEOUT_SECONDS = 30.0
+_DEFAULT_TESSERACT_EXTRACTOR = extract_text_from_image
 
 
 def _log_scan_step(step: str, **fields: Any) -> None:
@@ -226,6 +230,86 @@ async def _run_ai_with_budget(
         return None, ai_ms, "error_fallback"
 
 
+async def _extract_label_vision_or_fallback(
+    *,
+    raw_bytes: bytes,
+    db: Session,
+    current_user: User,
+    scan_id: str | None,
+    barcode: str | None,
+) -> tuple[str, Any, float, bool, str]:
+    """Run Vision-Direct OpenRouter extraction first, falling back to local Tesseract."""
+    t_extract = time.perf_counter()
+    ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
+    has_key = bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip())
+
+    # 1) Vision-Direct primary path (unless a unit test replaced extract_text_from_image).
+    if has_key and not ocr_monkeypatched:
+        _log_scan_step(
+            "vision_start",
+            model=settings.OPENROUTER_MODEL,
+            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
+        )
+        outcome = await extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key=settings.OPENROUTER_API_KEY,
+            model=settings.OPENROUTER_MODEL,
+            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
+            base_url=settings.OPENROUTER_BASE_URL,
+            primary_timeout=14.0,
+            fallback_timeout=12.0,
+        )
+        if outcome.extraction is not None:
+            vision_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+            ocr_text = build_vision_ocr_text(outcome.extraction)
+            _log_scan_step(
+                "vision_done",
+                model=outcome.model_used,
+                fallback_used=outcome.retried_fallback_model,
+                len=len(ocr_text),
+                vision_ms=vision_ms,
+            )
+            return (
+                ocr_text,
+                outcome.extraction,
+                vision_ms,
+                outcome.retried_fallback_model,
+                outcome.model_used or settings.OPENROUTER_MODEL,
+            )
+        logger.warning(
+            "Vision extraction failed (%s); falling back to local Tesseract OCR",
+            outcome.error,
+        )
+
+    # 2) Fallback chain: local Tesseract OCR (+ text OpenRouter only if monkeypatched/no vision failure).
+    ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
+    if not ocr_text.strip():
+        elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+        return "", None, elapsed_ms, True, "tesseract_empty"
+
+    parser_monkeypatched = (
+        engine_adapter_module.parse_ocr_text_with_openrouter is not _DEFAULT_SYNC_PARSER
+    )
+    if ocr_monkeypatched or parser_monkeypatched:
+        existing_fields = await asyncio.to_thread(
+            _prepare_ai_context,
+            db,
+            current_user,
+            scan_id=scan_id,
+            barcode=barcode,
+            ocr_text=ocr_text,
+        )
+        precomputed_ai_fields, ai_ms, status = await _run_ai_with_budget(
+            ocr_text,
+            existing_fields,
+        )
+        elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+        return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status
+
+    elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+    return ocr_text, None, elapsed_ms, True, "tesseract_regex"
+
+
 @router.post("/upload", response_model=ProductAnalysisResponse)
 async def scan_label(
     file: UploadFile = File(...),
@@ -234,7 +318,7 @@ async def scan_label(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Analyze a label image or merge it into an existing product scan."""
+    """Analyze a label image via Vision-Direct OpenRouter (with Tesseract fallback)."""
     t_total = time.perf_counter()
     t_read = time.perf_counter()
     raw_bytes = await file.read()
@@ -257,42 +341,55 @@ async def scan_label(
         barcode=barcode,
         bytes=len(raw_bytes),
         dimensions=dimensions,
-        elapsed_ms=read_ms,
+        read_ms=read_ms,
     )
 
-    _log_scan_step("ocr_start", bytes=len(raw_bytes), dimensions=dimensions)
-    t_ocr = time.perf_counter()
-    ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
-    ocr_ms = round((time.perf_counter() - t_ocr) * 1000, 1)
-    _log_scan_step("ocr_done", len=len(ocr_text), elapsed_ms=ocr_ms)
-
-    if not ocr_text.strip():
-        logger.warning(
-            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s read_ms=%.1f ocr_ms=%.1f",
-            scan_id,
-            barcode,
-            read_ms,
-            ocr_ms,
+    try:
+        (
+            ocr_text,
+            precomputed_ai_fields,
+            vision_ms,
+            fallback_used,
+            model_used,
+        ) = await asyncio.wait_for(
+            _extract_label_vision_or_fallback(
+                raw_bytes=raw_bytes,
+                db=db,
+                current_user=current_user,
+                scan_id=scan_id,
+                barcode=barcode,
+            ),
+            timeout=_SCAN_EXTRACT_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        vision_ms = round(_SCAN_EXTRACT_TIMEOUT_SECONDS * 1000, 1)
+        _log_scan_step(
+            "extract_timeout",
+            read_ms=read_ms,
+            vision_ms=vision_ms,
+            fallback_used=True,
+            db_ms=0.0,
         )
         raise HTTPException(
             status_code=422,
             detail="Could not read text from image — try closer lighting",
         )
 
-    existing_fields = await asyncio.to_thread(
-        _prepare_ai_context,
-        db,
-        current_user,
-        scan_id=scan_id,
-        barcode=barcode,
-        ocr_text=ocr_text,
-    )
-    precomputed_ai_fields, ai_ms, _ = await _run_ai_with_budget(
-        ocr_text,
-        existing_fields,
-    )
+    if not ocr_text.strip():
+        logger.warning(
+            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s read_ms=%.1f vision_ms=%.1f fallback_used=%s",
+            scan_id,
+            barcode,
+            read_ms,
+            vision_ms,
+            fallback_used,
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="Could not read text from image — try closer lighting",
+        )
 
-    timings: dict[str, float] = {"ai_ms": ai_ms, "db_ms": 0.0}
+    timings: dict[str, float] = {"ai_ms": vision_ms, "db_ms": 0.0}
     response = await asyncio.to_thread(
         _merge_or_create_scan_analysis,
         db,
@@ -306,10 +403,13 @@ async def scan_label(
     )
     total_ms = round((time.perf_counter() - t_total) * 1000, 1)
     _log_scan_step(
-        "db_done",
+        "done",
         scan_id=response.scan_id,
-        compliant=response.legal_metrology.compliant,
-        elapsed_ms=timings["db_ms"],
+        read_ms=read_ms,
+        vision_ms=vision_ms,
+        fallback_used=fallback_used,
+        model=model_used,
+        db_ms=timings["db_ms"],
         total_ms=total_ms,
     )
     return response

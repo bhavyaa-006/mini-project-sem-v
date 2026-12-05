@@ -292,8 +292,8 @@ def test_high_res_exif_portrait_upload_downscales_extracts_and_runs_openrouter(
         assert response.status_code == 200, response.text
         response_body = response.json()
 
-        # Pass 1 received upright 768x1024 grayscale ("L") image with timeout=8
-        assert seen_sizes[0] == ((768, 1024), "L", "--oem 3 --psm 6", 8)
+        # Pass 1 received upright 768x1024 grayscale ("L") image with timeout=6
+        assert seen_sizes[0] == ((768, 1024), "L", "--oem 3 --psm 6", 6)
         assert len(openrouter_calls) == 1
         assert "MRP Rs. 95.00" in openrouter_calls[0]
         legal = response_body["legal_metrology"]
@@ -339,7 +339,7 @@ def test_orientation_rescue_picks_highest_alphanumeric_rotation(monkeypatch):
 
     def fake_string(pil_img, config="", **kwargs):
         calls["n"] += 1
-        assert kwargs.get("timeout") == 8
+        assert kwargs.get("timeout") == 6
         # Call 1 = upright Pass 1 (sparse < 20 alnum), Call 2 = single 90-degree rescue pass
         if calls["n"] == 1:
             return "MRP"
