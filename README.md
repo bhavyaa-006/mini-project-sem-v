@@ -247,3 +247,48 @@ flutter build apk --release
 ```
 
 The compiled APK is output to `app/build/app/outputs/flutter-apk/app-release.apk`.
+
+
+---
+
+## Software Engineering Principles & SDLC Execution
+
+### 1. Process Methodology: Waterfall Model with Continuous Integration & Continuous Deployment (CI/CD)
+
+The development of SafeScan / PackCheck AI followed a structured **Waterfall Software Development Life Cycle (SDLC)** organized into strict sequential phase gates—**Requirements Engineering**, **Modular System Design & Implementation**, and **Full-Stack Integration & Verification**—augmented with modern **CI/CD practices** during execution and release:
+
+- **Version Control & Branch Isolation:** Development was isolated across feature-specific Git branches (`flutter`, `react`, `backend`, `full-integration`) with atomic, incremental commits and pull-based merges into the integration baseline to prevent cross-layer regressions.
+- **Automated Build & Delivery Pipelines:** Continuous deployment hooks on **Vercel** (automated `tsc -b && vite build` checks on push) and **Render** (containerized multi-stage Docker builds packaging FastAPI, `safescan_engines`, and `tesseract-ocr`), paired with reproducible Flutter release builds (`flutter build apk --release`) published to GitHub Releases.
+- **Modular Separation of Concerns:** Decoupling deterministic regulatory rule engines (`safescan_engines`) from REST API orchestration (`FastAPI`) and client applications (`Flutter` mobile & `React` web) enabled concurrent team execution against frozen, contract-verified API schemas.
+
+---
+
+### 2. 12-Week Implementation Roadmap & Team Allocation
+
+| Phase | Timeline | Scope & Engineering Activities | Team Ownership |
+|---|---|---|---|
+| **Phase 1: Requirements Engineering & System Specification** | **Weeks 1–4** | Elicitation and formal specification of **Functional Requirements** (barcode/product lookup, multi-side label OCR & LLM parsing, FSSAI/CDSCO/Legal Metrology compliance scoring, PDF audit report generation, role-based admin controls) and **Non-Functional Requirements** (API latency/cold-start timeout resilience, mobile offline/error handling, Neon PostgreSQL schema normalization, cross-platform responsiveness, JWT/RBAC security). | **All Team Members** (Joint Specification & Architecture Review) |
+| **Phase 2: Parallel Modular Development (with CI)** | **Weeks 5–8** | Independent module implementation against frozen OpenAPI/Pydantic contracts with continuous branch-level builds and unit tests. | **Kartik:** Flutter Android App (`safescan_app`)<br>**Amey:** React Web Frontend (`frontend/`)<br>**Vishnu:** Core FastAPI Backend (`backend/`)<br>**Bhavya:** Compliance & Hazard Engines (`engines/safescan_engines/`) |
+| **Phase 3: End-to-End Integration, Testing & Documentation** | **Weeks 9–12** | Cross-layer system integration, live cloud deployment, edge-case QA, defect verification, and technical documentation. | **Bhavya:** Full-stack integration & cloud deployments (Vercel, Render, GitHub Releases)<br>**Kartik, Amey & Vishnu:** Documentation (architecture specs, API docs, project report/README), end-to-end testing & defect verification |
+
+#### Phase Execution Breakdown
+
+- **Weeks 1–4 — Requirements Engineering & System Specification:**
+  - Formalized domain boundaries for Indian packaged food and cosmetic verification, defining deterministic scoring models, statutory Rule 6 Legal Metrology checklists, database ER schemas, and API error envelopes prior to implementation.
+- **Weeks 5–8 — Parallel Modular Development (with Continuous Integration):**
+  - **Kartik:** Built the Flutter Android application (`safescan_app`) featuring live barcode scanning, 1–4 panel label image capture, scan history, and PDF audit report viewing/sharing.
+  - **Amey:** Built the React + TypeScript web frontend (`frontend/`) featuring camera-free instant search, category filtering, compliance/hazard breakdown cards, and responsive client routing.
+  - **Vishnu:** Built the core FastAPI REST service (`backend/`) covering authentication and RBAC, Neon PostgreSQL persistence via SQLAlchemy/Alembic, and external product lookup connectors.
+  - **Bhavya:** Built the standalone `safescan_engines` package (`engines/`) implementing FSSAI additive/INS matching, CDSCO cosmetic ingredient screening, Legal Metrology Rule 6 validation, and the multi-stage OCR/OpenRouter LLM parsing pipeline.
+- **Weeks 9–12 — End-to-End Integration, Testing & Documentation:**
+  - **Bhavya:** Executed full-stack integration across the Flutter app, React web client, FastAPI service, and `safescan_engines`, and managed cloud deployments across Vercel, Render, and GitHub Releases.
+  - **Kartik, Amey & Vishnu:** Authored system documentation (architecture specifications, API references, and project documentation), conducted end-to-end QA across edge-case product labels, API failure/timeout states, and RBAC boundaries, and verified defect resolutions.
+
+---
+
+### 3. Core Software Engineering Principles Applied
+
+- **Modularity & Separation of Concerns:** Business rules (`engines/safescan_engines`), HTTP transport and persistence (`backend/app`), and presentation layers (`frontend/` and `app/`) are cleanly isolated with explicit interfaces.
+- **Contract-First API Design (OpenAPI / Pydantic):** Strict Pydantic v2 request/response models enforce schema validation at the API boundary and keep TypeScript and Dart deserializers synchronized against `/openapi.json`.
+- **Role-Based Access Control (RBAC):** Least-privilege enforcement combines server-side `require_admin` FastAPI dependencies (`403 Forbidden` for non-admin tokens) with verified frontend `<AdminRoute>` guards and conditional navigation rendering.
+- **Iterative Verification & Regression Testing:** Automated `pytest` backend/engine suites, TypeScript strict compilation (`tsc -b`), ESLint static checks, and Flutter analyzer/widget tests (`flutter analyze`, `flutter test`) guard against regressions across releases.
