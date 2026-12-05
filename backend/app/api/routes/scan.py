@@ -1,6 +1,8 @@
+import asyncio
 import io
 import logging
 import os
+import time
 import uuid
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 from PIL import Image, ImageOps
@@ -68,55 +70,21 @@ def _image_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
         return None
 
 
-@router.post("/upload", response_model=ProductAnalysisResponse)
-async def scan_label(
-    file: UploadFile = File(...),
-    scan_id: str | None = Form(None),
-    barcode: str | None = Form(None),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Analyze a label image or merge it into an existing product scan."""
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=422, detail="Uploaded image is empty")
-
-    dimensions = _image_dimensions(raw_bytes)
-    logger.info(
-        "POST /scan/upload received scan_id=%s barcode=%s bytes=%d dimensions=%s",
-        scan_id,
-        barcode,
-        len(raw_bytes),
-        dimensions,
-    )
-
-    # Save image
-    ext = os.path.splitext(os.path.basename(file.filename or "label.jpg"))[1].lower()
-    if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
-        ext = ".jpg"
-    filename = f"{uuid.uuid4().hex}{ext}"
-    image_path = os.path.join(UPLOAD_DIR, filename)
+def _save_upload_file(image_path: str, raw_bytes: bytes) -> None:
     with open(image_path, "wb") as f:
         f.write(raw_bytes)
 
-    ocr_text = extract_text_from_image(raw_bytes) or ""
-    logger.info(
-        "POST /scan/upload OCR extracted dimensions=%s len=%d preview=%r",
-        dimensions,
-        len(ocr_text),
-        ocr_text[:200],
-    )
-    if not ocr_text.strip():
-        logger.warning(
-            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s",
-            scan_id,
-            barcode,
-        )
-        raise HTTPException(
-            status_code=422,
-            detail="Could not read text from image — try closer lighting",
-        )
 
+def _merge_or_create_scan_analysis(
+    db: Session,
+    current_user: User,
+    *,
+    scan_id: str | None,
+    barcode: str | None,
+    ocr_text: str,
+    image_path: str,
+    timings: dict[str, float],
+) -> ProductAnalysisResponse:
     if scan_id or barcode:
         query = db.query(Scan).filter(Scan.user_id == current_user.id)
         if scan_id:
@@ -137,29 +105,100 @@ async def scan_label(
                 status_code=409,
                 detail="Barcode does not match the selected scan",
             )
-        updated = update_existing_scan_analysis(
+        return update_existing_scan_analysis(
             db,
             current_user,
             scan,
             ocr_text=ocr_text,
             image_path=image_path,
+            timings=timings,
         )
-        logger.info(
-            "POST /scan/upload merged scan_id=%s compliant=%s missing=%s",
-            updated.scan_id,
-            updated.legal_metrology.compliant,
-            updated.legal_metrology.missing_fields,
-        )
-        return updated
 
-    created = persist_unidentified_analysis(
+    return persist_unidentified_analysis(
         db,
         current_user,
         ocr_text=ocr_text,
         image_path=image_path,
+        timings=timings,
+    )
+
+
+@router.post("/upload", response_model=ProductAnalysisResponse)
+async def scan_label(
+    file: UploadFile = File(...),
+    scan_id: str | None = Form(None),
+    barcode: str | None = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Analyze a label image or merge it into an existing product scan."""
+    t_read = time.perf_counter()
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=422, detail="Uploaded image is empty")
+
+    # Save image & inspect dimensions off the event loop.
+    ext = os.path.splitext(os.path.basename(file.filename or "label.jpg"))[1].lower()
+    if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+        ext = ".jpg"
+    filename = f"{uuid.uuid4().hex}{ext}"
+    image_path = os.path.join(UPLOAD_DIR, filename)
+    await asyncio.to_thread(_save_upload_file, image_path, raw_bytes)
+    dimensions = await asyncio.to_thread(_image_dimensions, raw_bytes)
+    read_ms = round((time.perf_counter() - t_read) * 1000, 1)
+
+    logger.info(
+        "POST /scan/upload received scan_id=%s barcode=%s bytes=%d dimensions=%s read_ms=%.1f",
+        scan_id,
+        barcode,
+        len(raw_bytes),
+        dimensions,
+        read_ms,
+    )
+
+    t_ocr = time.perf_counter()
+    ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
+    ocr_ms = round((time.perf_counter() - t_ocr) * 1000, 1)
+
+    logger.info(
+        "POST /scan/upload OCR extracted dimensions=%s ocr_ms=%.1f len=%d preview=%r",
+        dimensions,
+        ocr_ms,
+        len(ocr_text),
+        ocr_text[:200],
+    )
+    if not ocr_text.strip():
+        logger.warning(
+            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s read_ms=%.1f ocr_ms=%.1f",
+            scan_id,
+            barcode,
+            read_ms,
+            ocr_ms,
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="Could not read text from image — try closer lighting",
+        )
+
+    timings: dict[str, float] = {"ai_ms": 0.0, "db_ms": 0.0}
+    response = await asyncio.to_thread(
+        _merge_or_create_scan_analysis,
+        db,
+        current_user,
+        scan_id=scan_id,
+        barcode=barcode,
+        ocr_text=ocr_text,
+        image_path=image_path,
+        timings=timings,
     )
     logger.info(
-        "POST /scan/upload created unidentified scan_id=%s",
-        created.scan_id,
+        "POST /scan/upload completed scan_id=%s compliant=%s missing=%s read_ms=%.1f ocr_ms=%.1f ai_ms=%.1f db_ms=%.1f",
+        response.scan_id,
+        response.legal_metrology.compliant,
+        response.legal_metrology.missing_fields,
+        read_ms,
+        ocr_ms,
+        timings["ai_ms"],
+        timings["db_ms"],
     )
-    return created
+    return response

@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -14,6 +17,7 @@ from app.models.product import Product
 from app.models.user import User
 
 router = APIRouter(prefix="/analyze", tags=["analyze"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/", response_model=ProductAnalysisResponse)
@@ -46,11 +50,33 @@ async def analyze(
     else:
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
 
-    existing = get_latest_product_analysis(db, current_user, product)
+    timings: dict[str, float] = {"ai_ms": 0.0, "db_ms": 0.0}
+    existing = await asyncio.to_thread(get_latest_product_analysis, db, current_user, product)
     if existing is not None:
         if getattr(product, "_off_data_refreshed", False):
-            refreshed = refresh_latest_product_analysis(db, current_user, product)
+            refreshed = await asyncio.to_thread(
+                refresh_latest_product_analysis,
+                db,
+                current_user,
+                product,
+                timings=timings,
+            )
             if refreshed is not None:
                 return refreshed
         return existing
-    return persist_analysis(db, current_user, product, ocr_text=payload.ocr_text)
+    result = await asyncio.to_thread(
+        persist_analysis,
+        db,
+        current_user,
+        product,
+        ocr_text=payload.ocr_text,
+        timings=timings,
+    )
+    if payload.ocr_text:
+        logger.info(
+            "POST /analyze with ocr_text len=%d ai_ms=%.1f db_ms=%.1f",
+            len(payload.ocr_text),
+            timings["ai_ms"],
+            timings["db_ms"],
+        )
+    return result

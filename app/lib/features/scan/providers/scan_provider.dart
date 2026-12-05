@@ -11,6 +11,7 @@ import '../../result/data/models/scan_result.dart';
 import '../../home/providers/home_provider.dart';
 import '../../history/providers/history_provider.dart';
 import '../../result/providers/result_provider.dart';
+import '../data/label_image_helper.dart';
 import '../data/scan_repository.dart';
 
 final productLookupRepositoryProvider = Provider<ProductLookupRepository>((
@@ -119,23 +120,25 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
   LabelScanState build() => const LabelScanState();
 
   Future<bool> selectImage(String path) async {
-    final file = File(path);
-    if (!await file.exists()) {
-      state = const LabelScanState(
-        status: LabelScanStatus.error,
-        message: 'That image is no longer available. Please choose it again.',
-      );
-      return false;
-    }
-
-    final length = await file.length();
-    if (length == 0) {
+    try {
+      await waitForStableFile(path);
+    } on StateError {
+      final file = File(path);
+      if (!await file.exists()) {
+        state = const LabelScanState(
+          status: LabelScanStatus.error,
+          message: 'That image is no longer available. Please choose it again.',
+        );
+        return false;
+      }
       state = const LabelScanState(
         status: LabelScanStatus.error,
         message: 'The selected image is empty. Please choose another photo.',
       );
       return false;
     }
+
+    final length = await File(path).length();
     if (length > maxImageBytes) {
       state = const LabelScanState(
         status: LabelScanStatus.error,
@@ -188,14 +191,23 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
         message: error.message,
         progress: 0,
       );
-    } catch (_) {
+    } catch (error) {
       state = LabelScanState(
         status: LabelScanStatus.error,
         imagePath: path,
         message:
-            'The label could not be uploaded. Please retry or scan the barcode instead.',
+            'The label could not be uploaded (${error.runtimeType}). Please retry or scan the barcode instead.',
         progress: 0,
       );
+    } finally {
+      if (state.status == LabelScanStatus.processing) {
+        state = LabelScanState(
+          status: LabelScanStatus.error,
+          imagePath: path,
+          message: 'Label upload did not finish cleanly. Please retry.',
+          progress: 0,
+        );
+      }
     }
   }
 

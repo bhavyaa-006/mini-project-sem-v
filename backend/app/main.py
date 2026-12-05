@@ -1,5 +1,11 @@
 from contextlib import asynccontextmanager
 import logging
+from pathlib import Path
+import sys
+
+_ENGINES_DIR = Path(__file__).resolve().parents[2] / "engines"
+if _ENGINES_DIR.is_dir() and str(_ENGINES_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINES_DIR))
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError

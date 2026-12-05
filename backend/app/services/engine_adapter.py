@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -765,6 +766,7 @@ def _apply_openrouter_enrichment(
     display_fields: Mapping[str, str],
     off_verified_fields: Mapping[str, str],
     unidentified: bool = False,
+    timings: Optional[dict[str, float]] = None,
 ) -> tuple[bool, list[str]]:
     api_key = settings.OPENROUTER_API_KEY
     if not raw_text.strip() or not api_key or not api_key.strip():
@@ -780,6 +782,7 @@ def _apply_openrouter_enrichment(
         settings.OPENROUTER_MODEL,
         len(raw_text),
     )
+    ai_start = time.perf_counter()
     parsed = parse_ocr_text_with_openrouter(
         raw_text,
         existing_fields=legal_values,
@@ -787,6 +790,10 @@ def _apply_openrouter_enrichment(
         model=settings.OPENROUTER_MODEL,
         base_url=settings.OPENROUTER_BASE_URL,
     )
+    if timings is not None:
+        timings["ai_ms"] = round(
+            timings.get("ai_ms", 0.0) + (time.perf_counter() - ai_start) * 1000, 1
+        )
     if parsed is None:
         logger.warning("parse_ocr_text_with_openrouter returned None; using Stage 2 regex output")
         return False, missing_fields
@@ -879,6 +886,8 @@ def _legal_metrology(
     raw_text: str,
     product: Product,
     domain: ProductDomain,
+    *,
+    timings: Optional[dict[str, float]] = None,
 ) -> tuple[LegalMetrology, ComplianceResult]:
     evidence_text = _legal_evidence_text(raw_text, product)
     result = evaluate_legal_metrology(
@@ -1341,6 +1350,7 @@ def _legal_metrology(
         display_fields=display_fields,
         off_verified_fields=off_verified_fields,
         unidentified=False,
+        timings=timings,
     )
     if ai_updated:
         verified_fields = list(
@@ -1608,6 +1618,7 @@ class EngineAdapter:
         scan_id: str,
         ocr_text: Optional[str] = None,
         product: Optional[Product] = None,
+        timings: Optional[dict[str, float]] = None,
     ) -> ProductAnalysisResponse:
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
@@ -1683,6 +1694,7 @@ class EngineAdapter:
             display_fields=labels,
             off_verified_fields={},
             unidentified=True,
+            timings=timings,
         )
         legal = LegalMetrology(
             compliant=False,
@@ -1746,6 +1758,7 @@ class EngineAdapter:
         user_allergies: Optional[List[str]] = None,
         user_ingredient_preferences: Optional[List[str]] = None,
         user_skin_type: Optional[str] = None,
+        timings: Optional[dict[str, float]] = None,
     ) -> ProductAnalysisResponse:
         ingredients_text = _ingredients_for_analysis(product, ocr_text)
         ingredient_list = split_ingredients(ingredients_text)
@@ -1755,6 +1768,7 @@ class EngineAdapter:
                 scan_id=scan_id,
                 ocr_text=ocr_text,
                 product=product,
+                timings=timings,
             ).model_copy(update={
                 "id": str(product.id),
                 "name": _product_name(product),
@@ -1821,6 +1835,7 @@ class EngineAdapter:
             ocr_text or "",
             product,
             domain,
+            timings=timings,
         )
         ranked_alternatives, alternatives = _rank_and_map_alternatives(
             db,

@@ -1,5 +1,6 @@
 """Persistence orchestration for product analysis and scan results."""
 import json
+import time
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -45,8 +46,11 @@ def refresh_latest_product_analysis(
     db: Session,
     user: User,
     product: Product,
+    *,
+    timings: Optional[dict[str, float]] = None,
 ) -> Optional[ProductAnalysisResponse]:
     """Rebuild enriched metadata into the user's existing latest report."""
+    started = time.perf_counter()
     scan = _latest_product_scan(db, user, product)
     if scan is None:
         return None
@@ -60,6 +64,7 @@ def refresh_latest_product_analysis(
             user_allergies=user.allergies,
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
+            timings=timings,
         )
         if previous is not None:
             response = response.model_copy(
@@ -82,6 +87,9 @@ def refresh_latest_product_analysis(
         result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
         result.report_json = response.model_dump_json()
         db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
         return response
     except Exception:
         db.rollback()
@@ -95,7 +103,9 @@ def persist_analysis(
     *,
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> ProductAnalysisResponse:
+    started = time.perf_counter()
     scan = Scan(
         user_id=user.id,
         product_id=product.id,
@@ -113,6 +123,7 @@ def persist_analysis(
             user_allergies=user.allergies,
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
+            timings=timings,
         )
         product.health_score = response.score
         product.nutri_score = response.nutri_score
@@ -130,6 +141,9 @@ def persist_analysis(
         )
         db.add(result)
         db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
         return response
     except Exception:
         db.rollback()
@@ -142,8 +156,10 @@ def persist_unidentified_analysis(
     *,
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> ProductAnalysisResponse:
     """Persist an OCR scan without inventing a linked product."""
+    started = time.perf_counter()
     scan = Scan(
         user_id=user.id,
         product_id=None,
@@ -156,6 +172,7 @@ def persist_unidentified_analysis(
         response = EngineAdapter().analyze_unidentified_label(
             scan_id=str(scan.id),
             ocr_text=ocr_text,
+            timings=timings,
         )
         db.add(
             Result(
@@ -171,6 +188,9 @@ def persist_unidentified_analysis(
             )
         )
         db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
         return response
     except Exception:
         db.rollback()
@@ -320,8 +340,10 @@ def update_existing_scan_analysis(
     *,
     ocr_text: Optional[str],
     image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> ProductAnalysisResponse:
     """Merge a new label photo into an existing user's scan and report."""
+    started = time.perf_counter()
     try:
         adapter = EngineAdapter()
         if scan.product is not None:
@@ -333,11 +355,13 @@ def update_existing_scan_analysis(
                 user_allergies=user.allergies,
                 user_ingredient_preferences=user.ingredient_preferences,
                 user_skin_type=user.skin_type,
+                timings=timings,
             )
         else:
             response = adapter.analyze_unidentified_label(
                 scan_id=str(scan.id),
                 ocr_text=ocr_text,
+                timings=timings,
             )
 
         if scan.product is not None:
@@ -375,6 +399,9 @@ def update_existing_scan_analysis(
         result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
         result.report_json = response.model_dump_json()
         db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
         return response
     except Exception:
         db.rollback()

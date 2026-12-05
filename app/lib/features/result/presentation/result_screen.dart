@@ -29,6 +29,7 @@ import '../../profile/providers/profile_provider.dart';
 import '../../profile/services/personal_warning_service.dart';
 import '../../alternatives/data/models/alternative_product.dart';
 import '../providers/result_provider.dart';
+import '../../scan/data/label_image_helper.dart';
 import '../../scan/providers/scan_provider.dart';
 
 class ResultScreen extends ConsumerStatefulWidget {
@@ -145,18 +146,13 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
     if (source == null || !mounted) return;
 
     try {
-      final image = await ImagePicker().pickImage(
-        source: source,
-        imageQuality: 85,
-        maxWidth: 2400,
-        maxHeight: 2400,
-      );
-      if (image == null || !mounted) return;
+      final preparedPath = await pickAndPrepareLabelImage(source);
+      if (preparedPath == null || !mounted) return;
       setState(() => _isUploadingDataSide = true);
       final updated = await ref
           .read(productLookupRepositoryProvider)
           .verifyDataSide(
-            labelImagePath: image.path,
+            labelImagePath: preparedPath,
             scanId: result.id.isNotEmpty ? result.id : widget.id,
             barcode: result.product.barcode,
           );
