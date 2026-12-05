@@ -15,10 +15,11 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from fastapi.responses import JSONResponse
 
+from app.core.admin_seed import ensure_admin_user
 from app.core.config import settings
 from app.core.rate_limit import limiter
 from app.db.base import Base
-from app.db.session import engine
+from app.db.session import SessionLocal, engine
 import app.models  # noqa: F401 - ensure all models are registered in SQLAlchemy registry
 
 # Import all route modules
@@ -41,6 +42,11 @@ async def lifespan(app: FastAPI):
     # Create tables if database is available
     try:
         Base.metadata.create_all(bind=engine)
+        db = SessionLocal()
+        try:
+            ensure_admin_user(db)
+        finally:
+            db.close()
     except Exception as e:
         print(f"[warning] Could not connect to DB on startup: {e}")
     yield

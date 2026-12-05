@@ -8,6 +8,7 @@ class UserProfileResponse(BaseModel):
     name: str
     email: EmailStr
     role: str
+    is_admin: bool = False
     skin_type: Optional[str] = None
     dietary_preferences: List[str] = []
     allergies: List[str] = []

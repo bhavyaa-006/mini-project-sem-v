@@ -26,6 +26,7 @@ class AuthenticatedUser(BaseModel):
     name: str
     email: EmailStr
     role: str
+    is_admin: bool = False
 
 
 class TokenResponse(BaseModel):

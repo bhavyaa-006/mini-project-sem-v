@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
+    # Admin account seed
+    ADMIN_EMAIL: str = "safescan@admin.com"
+    ADMIN_PASSWORD: str = "admin123"
+
     # App
     APP_ENV: str = "development"
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:3000"

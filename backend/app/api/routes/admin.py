@@ -6,7 +6,11 @@ from app.api.deps import get_db, require_admin
 from app.models.hazard_ingredient import HazardIngredient
 from app.models.user import User
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 @router.get("/hazards")

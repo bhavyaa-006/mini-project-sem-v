@@ -26,3 +26,8 @@ class User(Base):
 
     # Relationships
     scans = relationship("Scan", back_populates="user", lazy="dynamic")
+
+    @property
+    def is_admin(self) -> bool:
+        """Return True when the user holds the admin role."""
+        return (self.role or "").strip().lower() == "admin"
