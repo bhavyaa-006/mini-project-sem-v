@@ -867,3 +867,103 @@ def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
     ob = only_mrp_resp.json()
     assert ob["ingredients_list"] == []
     assert ob["legal_metrology"]["mrp"] == "MRP: ₹330.00"
+
+
+def test_merged_summary_clears_stale_text_and_deduplicates_preference_alerts(
+    client, monkeypatch, tmp_path
+):
+    from io import BytesIO
+    from PIL import Image
+    from safescan_engines.legal_metrology.ai_parser import (
+        VisionExtractionOutcome,
+        VisionLabelExtraction,
+    )
+
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+
+    async def fake_fetch_product(barcode, category):
+        return {
+            "product_name": "Crunchy Dark Chocolate Peanut Butter",
+            "brands": "Pintola",
+            "nutriscore_grade": "c",
+            "ingredients_text": "Roasted Peanuts, Dark Chocolate Compound (Sugar, Vegetable Palm Oil)",
+            "nutriments": {"energy-kcal_100g": 620},
+        }
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_product)
+    headers = _register_and_login(client)
+    assert client.put(
+        "/api/v1/user/profile",
+        headers=headers,
+        json={"ingredient_preferences": ["palm oil"]},
+    ).status_code == 200
+
+    analyzed = client.post(
+        "/api/v1/analyze/",
+        json={"barcode": "8909998887771", "category": "food"},
+        headers=headers,
+    )
+    assert analyzed.status_code == 200
+    scan_id = analyzed.json()["scan_id"]
+
+    img = Image.new("RGB", (300, 200), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+
+    async def fake_vision(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                product_name="Crunchy Dark Chocolate Peanut Butter",
+                category="food",
+                mrp="MRP: ₹330.00",
+                net_quantity="400 g",
+                manufacture_date="31.08.2026",
+                expiry_date="30.08.2027",
+                batch_number="PB10",
+                manufacturer_name="Das Foodtech Pvt Ltd",
+                manufacturer_address="Mehsana 384002",
+                consumer_care_details="1800-111-2222",
+                country_of_origin="India",
+                fssai_license_number="10012021000123",
+                ingredients=[
+                    "Roasted Peanuts",
+                    "Dark Chocolate Compound 20% (Sugar, Vegetable Palm Oil, Cocoa Solids)",
+                ],
+                raw_ocr_text=(
+                    "Ingredients: Roasted Peanuts, Dark Chocolate Compound 20% "
+                    "(Sugar, Vegetable Palm Oil, Cocoa Solids)\n"
+                    "MRP: ₹330.00\nNet Wt 400 g\nMFD 31.08.2026\nEXP 30.08.2027"
+                ),
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_vision,
+    )
+    uploaded = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        data={"scan_id": scan_id, "barcode": "8909998887771"},
+        files={"files": ("panel.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    body = uploaded.json()
+    assert body["nutri_score"] == "C"
+    assert "Insufficient nutrition/ingredient data" not in body["summary"]
+    assert "Partial label read" not in body["summary"]
+    assert "Legal Metrology: Compliant across all verified mandatory declarations." in body["summary"]
+    assert not any("Nutri-Score unavailable" in n for n in body["negative_points"])
+
+    palm_alerts = [
+        n for n in body["negative_points"] if "palm oil" in n.casefold()
+    ]
+    assert len(palm_alerts) == 1
+    compound_entries = [
+        item for item in body["ingredients_list"] if "compound" in item.casefold()
+    ]
+    assert compound_entries == [
+        "Dark Chocolate Compound 20% (Sugar, Vegetable Palm Oil, Cocoa Solids)"
+    ]

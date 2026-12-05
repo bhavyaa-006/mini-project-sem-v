@@ -17,6 +17,7 @@ from app.schemas.analysis import (
 from app.services.engine_adapter import (
     AI_UNSET,
     EngineAdapter,
+    rebuild_summary_after_merge,
     sync_explanation_with_legal_metrology,
 )
 
@@ -422,19 +423,57 @@ def update_existing_scan_analysis(
                 if response.ingredients_list
                 else previous.ingredients_list
             )
+            merged_nutri_score = previous.nutri_score or response.nutri_score
+            merged_safety_score = (
+                previous.safety_score
+                if previous.safety_score is not None
+                else response.safety_score
+            )
+            merged_score = (
+                previous.score
+                if previous.score is not None
+                else response.score
+            )
+            merged_category = previous.category or response.category
+            base_negatives = response.negative_points
+            if (
+                merged_category == "food"
+                and merged_nutri_score
+                and merged_nutrition
+            ):
+                base_negatives = [
+                    item
+                    for item in base_negatives
+                    if "Nutri-Score unavailable" not in item
+                ]
+            elif merged_category == "cosmetic" and merged_safety_score is not None:
+                base_negatives = [
+                    item
+                    for item in base_negatives
+                    if "Cosmetic safety score unavailable" not in item
+                ]
+
             pos_points, neg_points = sync_explanation_with_legal_metrology(
                 merged_legal,
                 positive_points=list(
                     dict.fromkeys((*previous.positive_points, *response.positive_points))
                 ),
-                negative_points=response.negative_points,
+                negative_points=base_negatives,
                 ingredients_count=len(merged_ingredients_list or []),
+            )
+            merged_summary = rebuild_summary_after_merge(
+                summary=response.summary,
+                legal=merged_legal,
+                category=merged_category,
+                nutri_score=merged_nutri_score,
+                safety_score=merged_safety_score,
+                nutrition_facts=merged_nutrition,
             )
             response = response.model_copy(
                 update={
                     "name": previous.name or response.name,
                     "brand": previous.brand or response.brand,
-                    "category": previous.category or response.category,
+                    "category": merged_category,
                     "image_url": previous.image_url or response.image_url,
                     "quantity": previous.quantity or response.quantity,
                     "categories_tags": previous.categories_tags or response.categories_tags,
@@ -444,19 +483,12 @@ def update_existing_scan_analysis(
                         if previous.nova_group is not None
                         else response.nova_group
                     ),
-                    "nutri_score": previous.nutri_score or response.nutri_score,
-                    "safety_score": (
-                        previous.safety_score
-                        if previous.safety_score is not None
-                        else response.safety_score
-                    ),
-                    "score": (
-                        previous.score
-                        if previous.score is not None
-                        else response.score
-                    ),
+                    "nutri_score": merged_nutri_score,
+                    "safety_score": merged_safety_score,
+                    "score": merged_score,
                     "rating_tier": previous.rating_tier or response.rating_tier,
                     "rating_label": previous.rating_label or response.rating_label,
+                    "summary": merged_summary,
                     "ingredients_text": response.ingredients_text or previous.ingredients_text,
                     "ingredients_list": merged_ingredients_list,
                     "nutrition_facts": merged_nutrition,
@@ -597,9 +629,18 @@ def confirm_legal_metrology_field(
         negative_points=analysis.negative_points,
         ingredients_count=len(analysis.ingredients_list or []),
     )
+    updated_summary = rebuild_summary_after_merge(
+        summary=analysis.summary,
+        legal=updated_legal,
+        category=analysis.category,
+        nutri_score=analysis.nutri_score,
+        safety_score=analysis.safety_score,
+        nutrition_facts=analysis.nutrition_facts,
+    )
     updated_analysis = analysis.model_copy(
         update={
             "legal_metrology": updated_legal,
+            "summary": updated_summary,
             "positive_points": pos_points,
             "negative_points": neg_points,
         }

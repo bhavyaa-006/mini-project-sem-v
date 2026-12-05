@@ -17,6 +17,7 @@ from safescan_engines.alternatives.recommender import (
 from safescan_engines.health.cosmetic_score import calculate_cosmetic_score
 from safescan_engines.health.ingredient_matcher import (
     HazardEntry,
+    filter_ingredient_tokens,
     match_ingredients,
     split_ingredients,
 )
@@ -44,12 +45,15 @@ from safescan_engines.legal_metrology.parsers.mrp import parse_mrp
 from safescan_engines.legal_metrology.parsers.net_quantity import parse_net_quantity
 from safescan_engines.ocr.field_extractor import extract_label_fields
 from safescan_engines.schemas import (
+    ClauseCheck,
     ComplianceResult,
     ComplianceStatus,
+    CosmeticBand,
     DataStatus,
     HealthResult,
     IngredientHit,
     NormalizedProduct,
+    NutriGrade,
     NutrientProfile,
     ProductDomain,
     SeverityTier,
@@ -849,6 +853,103 @@ def sync_explanation_with_legal_metrology(
         neg.append(f"Missing label fields: {', '.join(legal.missing_fields[:3])}.")
 
     return list(dict.fromkeys(pos)), list(dict.fromkeys(neg))
+
+
+def build_effective_compliance(legal: LegalMetrology) -> ComplianceResult:
+    """Build a ComplianceResult reflecting the merged/AI-enriched LegalMetrology state."""
+    mapped_checks: list[ClauseCheck] = []
+    for check in legal.checks or legal.clause_checks:
+        norm = check.status.casefold()
+        if norm in {"pass", "compliant", "verified"}:
+            status = ComplianceStatus.PASS
+        elif norm in {"fail", "non_compliant", "noncompliant"}:
+            status = ComplianceStatus.FAIL
+        else:
+            status = ComplianceStatus.UNKNOWN
+        mapped_checks.append(
+            ClauseCheck(
+                clause_id=check.clause_id,
+                title=check.title,
+                status=status,
+                field=check.field,
+                extracted_value=check.extracted_value,
+                note=check.note or "",
+            )
+        )
+    if legal.compliant:
+        overall = ComplianceStatus.PASS
+    elif any(c.status == ComplianceStatus.FAIL for c in mapped_checks):
+        overall = ComplianceStatus.FAIL
+    else:
+        overall = ComplianceStatus.UNKNOWN
+    return ComplianceResult(
+        overall_status=overall,
+        checks=mapped_checks,
+        dual_mrp_detected=any(
+            c.clause_id == "6(3)" and c.status == ComplianceStatus.FAIL
+            for c in mapped_checks
+        ),
+    )
+
+
+def rebuild_summary_after_merge(
+    *,
+    summary: str,
+    legal: LegalMetrology,
+    category: Optional[str],
+    nutri_score: Optional[str],
+    safety_score: Optional[float],
+    nutrition_facts: Mapping[str, float],
+    alternatives_note: Optional[str] = None,
+) -> str:
+    """Refresh Overall safety summary bullets after merging OCR and OFF payloads."""
+    cleaned = summary.strip()
+    has_merged_health = (
+        (category == "food" and bool(nutri_score) and bool(nutrition_facts))
+        or (category == "cosmetic" and safety_score is not None)
+    )
+    if has_merged_health:
+        stale_health = "Insufficient nutrition/ingredient data to compute full health score."
+        if stale_health in cleaned:
+            if category == "food" and nutri_score:
+                grade = nutri_score.upper()
+                balanced = (
+                    "balanced nutritional profile."
+                    if grade in ("A", "B")
+                    else "nutritional profile needs improvement."
+                )
+                cleaned = cleaned.replace(
+                    stale_health,
+                    f"Nutri-Score {grade} — {balanced}",
+                )
+            elif category == "cosmetic" and safety_score is not None:
+                band = (
+                    CosmeticBand.LOW.value
+                    if safety_score >= 75
+                    else CosmeticBand.MODERATE.value
+                    if safety_score >= 50
+                    else CosmeticBand.HIGH.value
+                )
+                cleaned = cleaned.replace(
+                    stale_health,
+                    f"Cosmetic Safety Score: {round(safety_score)}/100 ({band}).",
+                )
+
+    stale_legal = "Legal Metrology: Partial label read — some declarations could not be verified."
+    if legal.compliant and stale_legal in cleaned:
+        cleaned = cleaned.replace(
+            stale_legal,
+            "Legal Metrology: Compliant across all verified mandatory declarations.",
+        )
+    elif not legal.compliant and "Legal Metrology: Compliant across all verified mandatory declarations." in cleaned:
+        cleaned = cleaned.replace(
+            "Legal Metrology: Compliant across all verified mandatory declarations.",
+            stale_legal,
+        )
+
+    if alternatives_note and alternatives_note not in cleaned:
+        cleaned = f"{cleaned} {alternatives_note}".strip()
+    return cleaned
 
 
 AI_UNSET = object()
@@ -2098,6 +2199,18 @@ class EngineAdapter:
         # Preserve existing OFF nutrition keys; fill missing ones from Vision label table.
         nutrition_facts = {**vision_nutrition_facts, **off_nutrition_facts}
 
+        # Combine OCR/Vision/OFF ingredients cleanly and deduplicate overlapping variants.
+        if vision_input is not None and vision_input.ingredients:
+            off_ing = _off_text(product.off_data, "ingredients_text", "ingredients_text_en")
+            extra_source = off_ing or product.ingredients_text or ""
+            combined_tokens = [
+                *ingredient_list,
+                *vision_input.ingredients,
+                *split_ingredients(extra_source),
+            ]
+            ingredient_list = filter_ingredient_tokens(combined_tokens)
+            ingredients_text = ", ".join(ingredient_list)
+
         hazard_records = (
             db.query(HazardIngredient)
             .filter(HazardIngredient.category == domain.value)
@@ -2123,6 +2236,27 @@ class EngineAdapter:
             user_ingredient_preferences,
         )
         normalized_product = _normalized_product(product, ingredients_text)
+        if (
+            domain == ProductDomain.FOOD
+            and (
+                normalized_product.nutrients is None
+                or normalized_product.nutrients.energy_kcal is None
+            )
+            and nutrition_facts
+        ):
+            normalized_product = normalized_product.model_copy(
+                update={
+                    "nutrients": NutrientProfile(
+                        energy_kcal=nutrition_facts.get("energy_kcal"),
+                        sugars_g=nutrition_facts.get("sugars_g"),
+                        saturated_fat_g=nutrition_facts.get("saturated_fat_g"),
+                        sodium_mg=nutrition_facts.get("sodium_mg"),
+                        fiber_g=nutrition_facts.get("fiber_g"),
+                        protein_g=nutrition_facts.get("protein_g"),
+                        fvl_percent=nutrition_facts.get("fvl_percent"),
+                    )
+                }
+            )
         health = _health_result(
             normalized_product,
             catalog,
@@ -2140,13 +2274,14 @@ class EngineAdapter:
             else "Cosmetic safety score unavailable because ingredient data is missing."
         )
 
-        legal_metrology, compliance = _legal_metrology(
+        legal_metrology, _ = _legal_metrology(
             ocr_text or "",
             product,
             domain,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
         )
+        effective_compliance = build_effective_compliance(legal_metrology)
         ranked_alternatives, alternatives = _rank_and_map_alternatives(
             db,
             product,
@@ -2167,6 +2302,34 @@ class EngineAdapter:
             )
             effective_score = max(0.0, min(100.0, vision_score - deductions))
             score_available = True
+        elif (
+            not score_available
+            and domain == ProductDomain.FOOD
+            and effective_nutri_score in NUTRI_GRADE_SCORES
+            and bool(nutrition_facts)
+        ):
+            deductions = sum(
+                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+            )
+            effective_score = max(
+                0.0,
+                min(100.0, NUTRI_GRADE_SCORES[effective_nutri_score] - deductions),
+            )
+            score_available = True
+
+        effective_health = health
+        if (
+            domain == ProductDomain.FOOD
+            and health.status != DataStatus.OK
+            and effective_nutri_score in NUTRI_GRADE_SCORES
+            and bool(nutrition_facts)
+        ):
+            effective_health = health.model_copy(
+                update={
+                    "status": DataStatus.OK,
+                    "nutri_grade": NutriGrade(effective_nutri_score),
+                }
+            )
 
         if score_available and effective_score >= 75:
             positive_points.append("Overall health score is excellent.")
@@ -2197,8 +2360,8 @@ class EngineAdapter:
         summary = " ".join(
             generate_rule_based_highlights(
                 normalized_product,
-                health,
-                compliance,
+                effective_health,
+                effective_compliance,
                 ranked_alternatives,
             )
         )

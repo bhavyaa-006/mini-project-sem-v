@@ -327,25 +327,34 @@ class _ResultDataView extends StatelessWidget {
       body: CustomScrollView(
         slivers: <Widget>[
           SliverAppBar(
-            expandedHeight: 230,
+            expandedHeight: 196,
             pinned: true,
             backgroundColor: AppColors.background,
             foregroundColor: AppColors.text,
             flexibleSpace: LayoutBuilder(
               builder: (context, constraints) {
+                final topPadding = MediaQuery.paddingOf(context).top;
+                final isCollapsed =
+                    constraints.biggest.height <=
+                    topPadding + kToolbarHeight + 24;
                 return FlexibleSpaceBar(
+                  collapseMode: CollapseMode.pin,
                   titlePadding: const EdgeInsets.only(
                     left: 56,
                     right: 16,
-                    bottom: 12,
+                    bottom: 14,
                   ),
-                  title: Text(
-                    result.product.name.isNotEmpty
-                        ? result.product.name
-                        : 'Label Scan Result',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTypography.title,
+                  title: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 150),
+                    opacity: isCollapsed ? 1.0 : 0.0,
+                    child: Text(
+                      result.product.name.isNotEmpty
+                          ? result.product.name
+                          : 'Label Scan Result',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTypography.title,
+                    ),
                   ),
                   background: DecoratedBox(
                     decoration: const BoxDecoration(
@@ -353,14 +362,10 @@ class _ResultDataView extends StatelessWidget {
                     ),
                     child: SafeArea(
                       bottom: false,
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: AppSpacing.lg),
-                          child: ProductImage(
-                            imageUrl: result.product.imageUrl,
-                            size: 112,
-                          ),
+                      child: Center(
+                        child: ProductImage(
+                          imageUrl: result.product.imageUrl,
+                          size: 112,
                         ),
                       ),
                     ),

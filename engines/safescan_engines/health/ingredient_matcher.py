@@ -54,19 +54,30 @@ def is_non_ingredient_metadata(token: str) -> bool:
     return False
 
 
+def _ingredient_base_key(token: str) -> str:
+    """Normalize an ingredient token by stripping parenthetical lists and percentages."""
+    stripped = re.sub(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}", "", token)
+    stripped = re.sub(r"\b\d+(?:\.\d+)?\s*%", "", stripped)
+    stripped = re.sub(r"[^a-z0-9]+", " ", stripped.casefold()).strip()
+    return stripped or token.casefold()
+
+
 def filter_ingredient_tokens(tokens: Sequence[str]) -> list[str]:
-    """Strip non-ingredient Legal Metrology metadata while preserving order."""
-    seen: set[str] = set()
-    cleaned_list: list[str] = []
+    """Strip non-ingredient metadata and deduplicate overlapping entries keeping the richer one."""
+    ordered_keys: list[str] = []
+    chosen_by_key: dict[str, str] = {}
     for token in tokens:
         text = re.sub(r"\s+", " ", str(token)).strip()
         if not text or is_non_ingredient_metadata(text):
             continue
-        key = text.casefold()
-        if key not in seen:
-            seen.add(key)
-            cleaned_list.append(text)
-    return cleaned_list
+        base_key = _ingredient_base_key(text)
+        existing = chosen_by_key.get(base_key)
+        if existing is None:
+            ordered_keys.append(base_key)
+            chosen_by_key[base_key] = text
+        elif len(text) > len(existing):
+            chosen_by_key[base_key] = text
+    return [chosen_by_key[key] for key in ordered_keys]
 
 
 def split_ingredients(raw_text: str | None) -> list[str]:
