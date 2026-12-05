@@ -17,7 +17,6 @@
 |---|---|---|
 | **Search Web App (Vercel)** | [**mini-project-sem-v.vercel.app**](https://mini-project-sem-v.vercel.app/) | Camera-free browser interface for instant product, brand, barcode/EAN, and ingredient/INS search. |
 | **Android Mobile App (v1.0 APK)** | [**Download `app-release.apk`**](https://github.com/bhavyaa-006/mini-project-sem-v/releases/download/v1.0/app-release.apk) | Flutter mobile client (`safescan_app`) with live barcode scanning, multi-side label OCR capture, and PDF report sharing. |
-| **Backend REST API (Render)** | [**mini-project-sem-v.onrender.com**](https://mini-project-sem-v.onrender.com) · [**Swagger Docs (`/docs`)**](https://mini-project-sem-v.onrender.com/docs) | Shared FastAPI + `safescan_engines` service. *Note: Render's free tier spins down when idle and may take ~30–45 seconds to wake on the first request.* |
 
 ---
 
@@ -248,15 +247,3 @@ flutter build apk --release
 ```
 
 The compiled APK is output to `app/build/app/outputs/flutter-apk/app-release.apk`.
-
----
-
-## Deployment Notes
-
-- **Backend (Render — `https://mini-project-sem-v.onrender.com`):**
-  - Built from the root [`Dockerfile`](Dockerfile), which copies both `engines/` and `backend/`, installs `tesseract-ocr` + `libgl1` + Python requirements, sets `PYTHONPATH=/app/engines:/app/backend`, and runs `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'`.
-  - Required Render environment variables: `DATABASE_URL`, `SECRET_KEY`, `APP_ENV=production`, `OPENROUTER_API_KEY`, and optionally `TAVILY_API_KEY`, `SERPER_API_KEY`, `CORS_ORIGINS` / `ALLOWED_ORIGINS` (`*.vercel.app` origins are also matched automatically via `allow_origin_regex`).
-- **Web Frontend (Vercel — `https://mini-project-sem-v.vercel.app/`):**
-  - Configure the Vercel project **Root Directory** to `frontend`.
-  - [`frontend/vercel.json`](frontend/vercel.json) sets `"outputDirectory": "dist"` and rewrites all routes to `/index.html` for React Router SPA navigation.
-  - Set `VITE_API_BASE_URL=https://mini-project-sem-v.onrender.com` in Vercel Environment Variables.
