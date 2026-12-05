@@ -102,9 +102,9 @@ def generate_pdf_report(scan: Scan) -> str:
                 try:
                     missing = json.loads(result.missing_fields)
                     for field in missing:
-                        story.append(Paragraph(f"• {field}", body_style))
+                        story.append(_paragraph(f"• {field}", body_style))
                 except Exception:
-                    story.append(Paragraph(result.missing_fields, body_style))
+                    story.append(_paragraph(result.missing_fields, body_style))
                 story.append(Spacer(1, 0.3*cm))
 
         summary = analysis.get("summary")

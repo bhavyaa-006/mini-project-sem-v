@@ -21,8 +21,10 @@ interface HistoryViewProps {
 
 export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => {
   const [history, setHistory] = useState<ScanHistoryItem[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(() => isAuthenticated());
+  const [loadError, setLoadError] = useState<string | null>(() =>
+    isAuthenticated() ? null : 'Sign in to view your scan history.'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'food' | 'cosmetic'>('all');
   const [complianceFilter, setComplianceFilter] = useState<'all' | 'compliant' | 'violating'>('all');
@@ -31,13 +33,15 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
 
   useEffect(() => {
     if (!isAuthenticated()) {
-      setLoadError('Sign in to view your scan history.');
       return;
     }
-    setIsLoading(true);
+    let active = true;
     getScanHistory()
-      .then((data) => setHistory(data))
+      .then((data) => {
+        if (active) setHistory(data);
+      })
       .catch((err: unknown) => {
+        if (!active) return;
         const axiosErr = err as { code?: string; response?: { status?: number } };
         if (!axiosErr?.response) {
           setLoadError(
@@ -49,7 +53,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
           setLoadError('Failed to load history. Please try refreshing the page.');
         }
       })
-      .finally(() => setIsLoading(false));
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const filteredHistory = history.filter((item) => {
@@ -233,7 +242,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
                     <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500 mt-1">
                       <span className="flex items-center gap-1 text-[11px]">
                         <Calendar className="w-3 h-3 text-neutral-400" />
-                        {item.timestamp}
+                        {item.timestamp && !Number.isNaN(Date.parse(item.timestamp))
+                          ? new Date(item.timestamp).toLocaleString('en-IN')
+                          : item.timestamp}
                       </span>
 
                       <span>•</span>

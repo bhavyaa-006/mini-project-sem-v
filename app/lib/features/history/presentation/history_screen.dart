@@ -13,6 +13,7 @@ import '../../../shared/widgets/error_state.dart';
 import '../../../shared/widgets/product_image.dart';
 import '../../../shared/widgets/skeleton_loader.dart';
 import '../../../shared/widgets/status_badge.dart';
+import '../../home/providers/home_provider.dart';
 import '../../result/data/models/product.dart';
 import '../data/models/history_item.dart';
 import '../providers/history_provider.dart';
@@ -58,6 +59,7 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
     try {
       await ref.read(historyRepositoryProvider).clearHistory();
       ref.invalidate(historyProvider);
+      ref.invalidate(homeDashboardProvider);
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -192,6 +194,7 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
                     .read(historyRepositoryProvider)
                     .deleteHistoryItem(item.id);
                 ref.invalidate(historyProvider);
+                ref.invalidate(homeDashboardProvider);
                 if (!mounted) return;
                 ScaffoldMessenger.of(
                   context,

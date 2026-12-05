@@ -30,7 +30,7 @@ def delete_hazard(
     try:
         h_uuid = uuid.UUID(hazard_id) if isinstance(hazard_id, str) else hazard_id
     except (ValueError, TypeError):
-        h_uuid = hazard_id
+        raise HTTPException(status_code=404, detail="Hazard ingredient not found")
 
     record = db.query(HazardIngredient).filter(HazardIngredient.id == h_uuid).first()
     if not record:

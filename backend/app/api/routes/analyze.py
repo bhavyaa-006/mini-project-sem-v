@@ -46,6 +46,7 @@ async def analyze(
                 barcode=payload.barcode,
                 name=payload.product_name or "Unknown Product",
                 category=fallback_cat,
+                ingredients_text=payload.ocr_text,
             )
             db.add(product)
             db.flush()

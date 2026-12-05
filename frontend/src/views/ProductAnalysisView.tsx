@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import type { ProductAnalysis, UserProfile } from '../types/api';
 import {
   getProductAnalysis,
@@ -153,13 +154,10 @@ export const ProductAnalysisView: React.FC = () => {
     setIsSearching(true);
     setHasSearched(true);
 
-    // Compose the query the backend receives.
-    // If a category filter is active, append it as a hint in the product_name field.
-    const apiQuery =
-      cat !== 'all' ? `${query} category:${cat}` : query;
+    const apiCategory = cat === 'all' ? 'auto' : cat;
 
     try {
-      const result = await getProductAnalysis(apiQuery);
+      const result = await getProductAnalysis(query, apiCategory);
       setCurrentProduct(result);
       notify(`Loaded analysis for "${result.name}"`);
     } catch (err: unknown) {
@@ -555,12 +553,12 @@ export const ProductAnalysisView: React.FC = () => {
                     <span className="text-rose-700 font-semibold">
                       Recommendation: Consider the verified sulfate/paraben-free alternatives below.
                     </span>
-                    <a
-                      href="/profile"
+                    <Link
+                      to="/profile"
                       className="text-rose-900 font-bold hover:underline inline-flex items-center gap-1"
                     >
                       Update Allergens <ArrowRight className="w-3 h-3" />
-                    </a>
+                    </Link>
                   </div>
                 </div>
               </div>
@@ -643,11 +641,15 @@ export const ProductAnalysisView: React.FC = () => {
 
                 <div className="relative mb-5">
                   <div className="w-48 h-48 sm:w-56 sm:h-56 rounded-2xl overflow-hidden bg-[#F9FAF8] border border-neutral-200/80 p-2 shadow-inner flex items-center justify-center">
-                    <img
-                      src={currentProduct.imageUrl}
-                      alt={currentProduct.name}
-                      className="w-full h-full object-cover rounded-xl transition-transform duration-300 hover:scale-105"
-                    />
+                    {currentProduct.imageUrl ? (
+                      <img
+                        src={currentProduct.imageUrl}
+                        alt={currentProduct.name}
+                        className="w-full h-full object-cover rounded-xl transition-transform duration-300 hover:scale-105"
+                      />
+                    ) : (
+                      <Search className="w-12 h-12 text-neutral-300" />
+                    )}
                   </div>
                 </div>
 
@@ -686,7 +688,9 @@ export const ProductAnalysisView: React.FC = () => {
                 <div className="flex items-center justify-between text-neutral-600">
                   <span className="font-semibold">Analyzed At:</span>
                   <span>
-                    {new Date(currentProduct.scannedAt || '').toLocaleString('en-IN')}
+                    {currentProduct.scannedAt && !Number.isNaN(Date.parse(currentProduct.scannedAt))
+                      ? new Date(currentProduct.scannedAt).toLocaleString('en-IN')
+                      : 'Just now'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-neutral-600">
@@ -741,7 +745,18 @@ export const ProductAnalysisView: React.FC = () => {
       {/* EDITORIAL FEATURE CARDS                                             */}
       {/* ------------------------------------------------------------------ */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4">
-        <FeatureShowcaseCards onSelectProduct={handleProductSwitch} />
+        <FeatureShowcaseCards
+          onSelectProduct={(product) => {
+            const targetQuery = product.barcode || product.name;
+            setSearchInput(targetQuery);
+            setCategoryFilter(product.category);
+            if (isAuthenticated()) {
+              void handleSearch(targetQuery, product.category);
+            } else {
+              handleProductSwitch(product);
+            }
+          }}
+        />
       </section>
     </div>
   );

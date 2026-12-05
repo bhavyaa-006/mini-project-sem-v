@@ -47,6 +47,6 @@ class Product {
 ProductCategory _categoryFromJson(Object? value) =>
     switch (value?.toString().toLowerCase()) {
       'food' => ProductCategory.food,
-      'cosmetic' => ProductCategory.cosmetic,
+      'cosmetic' || 'cosmetics' => ProductCategory.cosmetic,
       _ => ProductCategory.unknown,
     };

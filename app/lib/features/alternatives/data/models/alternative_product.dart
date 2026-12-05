@@ -15,23 +15,32 @@ class AlternativeProduct {
   final String? mrp;
   final String? netQuantity;
 
-  factory AlternativeProduct.fromJson(Map<String, dynamic> json) =>
-      AlternativeProduct(
-        product: Product(
-          id: json['id']?.toString(),
-          barcode: '',
-          name: json['name']?.toString() ?? '',
-          brand: json['brand']?.toString() ?? '',
-          category: json['category']?.toString().toLowerCase() == 'cosmetic'
-              ? ProductCategory.cosmetic
-              : ProductCategory.food,
-          imageUrl: json['image_url']?.toString(),
-        ),
-        safetyScore: ((json['score'] as num?) ?? 0).round().clamp(0, 100),
-        reason: json['highlight_reason']?.toString() ?? '',
-        mrp: json['mrp']?.toString(),
-        netQuantity: json['net_quantity']?.toString(),
-      );
+  String get selectionKey {
+    final id = product.id;
+    if (id != null && id.isNotEmpty) return id;
+    if (product.barcode.isNotEmpty) return product.barcode;
+    return '${product.name}::${product.brand}';
+  }
+
+  factory AlternativeProduct.fromJson(Map<String, dynamic> json) {
+    final rawCategory = json['category']?.toString().toLowerCase();
+    return AlternativeProduct(
+      product: Product(
+        id: json['id']?.toString(),
+        barcode: json['barcode']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        brand: json['brand']?.toString() ?? '',
+        category: (rawCategory == 'cosmetic' || rawCategory == 'cosmetics')
+            ? ProductCategory.cosmetic
+            : ProductCategory.food,
+        imageUrl: json['image_url']?.toString(),
+      ),
+      safetyScore: ((json['score'] as num?) ?? 0).round().clamp(0, 100),
+      reason: json['highlight_reason']?.toString() ?? '',
+      mrp: json['mrp']?.toString(),
+      netQuantity: json['net_quantity']?.toString(),
+    );
+  }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'id': product.id,

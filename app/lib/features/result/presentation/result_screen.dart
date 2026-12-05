@@ -14,6 +14,7 @@ import '../../../shared/widgets/error_state.dart';
 import '../../../shared/widgets/nutri_score_badge.dart';
 import '../../../shared/widgets/product_image.dart';
 import '../../../shared/widgets/score_ring.dart';
+import '../../../shared/widgets/secondary_button.dart';
 import '../../../shared/widgets/skeleton_loader.dart';
 import '../../../shared/widgets/status_badge.dart';
 import 'widgets/ingredient_summary_card.dart';
@@ -447,6 +448,16 @@ class _ResultDataView extends StatelessWidget {
                             productId: result.id,
                             category: result.product.category,
                           ),
+                          if (result.id.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: AppSpacing.md),
+                            SecondaryButton(
+                              label: 'View PDF report',
+                              icon: Icons.picture_as_pdf_outlined,
+                              onPressed: () => context.push(
+                                AppRoutes.pdfReportPath(result.id),
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: AppSpacing.md),
                           const _Disclaimer(),
                           const SizedBox(height: AppSpacing.xl),

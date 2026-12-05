@@ -42,7 +42,7 @@ def get_current_user(
     try:
         user_uuid = uuid.UUID(sub) if isinstance(sub, str) else sub
     except (ValueError, TypeError):
-        user_uuid = sub
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
 
     user = db.query(User).filter(User.id == user_uuid).first()
     if not user or not user.is_active:

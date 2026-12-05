@@ -37,7 +37,10 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
     setState(() => _emailError = AuthValidators.email(_email.text));
     if (_emailError != null) return;
 
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _requestError = null;
+    });
     try {
       await ref.read(authRepositoryProvider).forgotPassword(_email.text);
     } catch (error) {
@@ -134,6 +137,16 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                             ),
                           ),
                           const SizedBox(height: AppSpacing.lg),
+                          if (_requestError != null) ...<Widget>[
+                            Text(
+                              _requestError!,
+                              style: AppTypography.bodySmall.copyWith(
+                                color: AppColors.danger,
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: AppSpacing.md),
+                          ],
                           PrimaryButton(
                             label: 'Send reset link',
                             isLoading: _loading,

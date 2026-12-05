@@ -305,6 +305,7 @@ function transformUserProfile(raw: BackendUserProfile): UserProfile {
     skinType: raw.skin_type,
     dietaryPreferences: raw.dietary_preferences ?? [],
     allergies: raw.allergies ?? [],
+    ingredientPreferences: raw.ingredient_preferences ?? [],
     scansCount: raw.scans_count ?? 0,
     createdAt: raw.created_at,
   };
@@ -403,13 +404,16 @@ export async function getCurrentUser(): Promise<AuthUser> {
  * Accepts barcode or product_name. Requires authentication.
  * Returns full ProductAnalysis with health scoring and legal metrology.
  */
-export async function getProductAnalysis(query: string): Promise<ProductAnalysis> {
-  // Determine whether the query looks like a barcode (8-14 digits)
-  const isBarcodeQuery = /^\d{8,14}$/.test(query.trim());
+export async function getProductAnalysis(
+  query: string,
+  category: 'auto' | 'food' | 'cosmetic' = 'auto'
+): Promise<ProductAnalysis> {
+  const trimmed = query.trim();
+  const isBarcodeQuery = /^\d{8,14}$/.test(trimmed);
 
   const payload = isBarcodeQuery
-    ? { barcode: query.trim(), category: 'auto' }
-    : { product_name: query.trim(), category: 'auto' };
+    ? { barcode: trimmed, category }
+    : { product_name: trimmed, category };
 
   const response = await apiClient.post<BackendProductAnalysis>(
     '/api/v1/analyze/',
@@ -418,16 +422,59 @@ export async function getProductAnalysis(query: string): Promise<ProductAnalysis
   return transformProductAnalysis(response.data);
 }
 
+interface BackendProductLookup {
+  id: string;
+  barcode?: string;
+  name?: string;
+  brand?: string;
+  category?: string;
+  health_score?: number;
+  nutri_score?: string;
+  safety_score?: number;
+  ingredients_text?: string;
+  image_url?: string;
+}
+
 /**
  * GET /api/v1/products/{barcode}
  * Public product lookup by barcode (no auth needed).
- * Returns minimal product data (not a full analysis).
+ * Returns minimal product data mapped safely into ProductAnalysis shape.
  */
 export async function getProductByBarcode(barcode: string): Promise<ProductAnalysis> {
-  const response = await apiClient.get<BackendProductAnalysis>(
+  const response = await apiClient.get<BackendProductLookup>(
     `/api/v1/products/${encodeURIComponent(barcode)}`
   );
-  return transformProductAnalysis(response.data);
+  const raw = response.data;
+  const score = raw.health_score ?? raw.safety_score ?? 0;
+  const ratingTier: RatingTier =
+    score >= 75 ? 'excellent' : score >= 50 ? 'good' : score >= 25 ? 'mediocre' : 'poor';
+  return {
+    id: raw.id,
+    barcode: raw.barcode,
+    name: raw.name ?? 'Unknown Product',
+    brand: raw.brand ?? '',
+    category: (raw.category === 'cosmetic' || raw.category === 'cosmetics'
+      ? 'cosmetic'
+      : 'food') as ProductAnalysis['category'],
+    score,
+    ratingTier,
+    ratingLabel: ratingTier,
+    nutriScore: raw.nutri_score as NutriScoreGrade | undefined,
+    safetyScore: raw.safety_score,
+    summary: '',
+    imageUrl: raw.image_url,
+    ingredientsText: raw.ingredients_text,
+    flaggedIngredients: [],
+    positivePoints: [],
+    negativePoints: [],
+    legalMetrology: {
+      compliant: false,
+      mrp: '',
+      netQuantity: '',
+      missingFields: [],
+    },
+    alternatives: [],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +551,8 @@ export async function updateUserProfile(
   if (updates.dietaryPreferences !== undefined)
     payload.dietary_preferences = updates.dietaryPreferences;
   if (updates.allergies !== undefined) payload.allergies = updates.allergies;
+  if (updates.ingredientPreferences !== undefined)
+    payload.ingredient_preferences = updates.ingredientPreferences;
 
   const response = await apiClient.put<BackendUserProfile>('/api/v1/user/profile', payload);
   return transformUserProfile(response.data);

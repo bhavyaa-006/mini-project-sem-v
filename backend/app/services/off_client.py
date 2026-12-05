@@ -171,10 +171,11 @@ def parse_product_fields(raw: dict, barcode: str, category: str) -> dict:
     resolved_category = to_internal_category(resolved_type) or "food"
     enriched["product_type"] = resolved_type
     enriched[INFERRED_CATEGORY_KEY] = resolved_category
+    raw_nutri = str(enriched.get("nutriscore_grade") or "").strip().upper()
     nutri_grade = (
         None
-        if resolved_type == "cosmetics"
-        else str(enriched.get("nutriscore_grade") or "").strip().upper() or None
+        if resolved_type == "cosmetics" or raw_nutri not in {"A", "B", "C", "D", "E"}
+        else raw_nutri
     )
     return {
         "barcode": barcode,

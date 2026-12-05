@@ -10,10 +10,20 @@ class SkinTypeSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final options = SkinType.values
+        .where((type) => type != SkinType.unknown)
+        .toList(growable: false);
     return Wrap(
       spacing: 8,
       runSpacing: 8,
-      children: <Widget>[for (final type in SkinType.values) ChoiceChip(label: Text(type.name[0].toUpperCase() + type.name.substring(1)), selected: value == type, onSelected: (_) => onChanged(type))],
+      children: <Widget>[
+        for (final type in options)
+          ChoiceChip(
+            label: Text(type.name[0].toUpperCase() + type.name.substring(1)),
+            selected: value == type,
+            onSelected: (_) => onChanged(type),
+          ),
+      ],
     );
   }
 }

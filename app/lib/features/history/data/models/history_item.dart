@@ -32,7 +32,7 @@ class HistoryItem {
         brand: json['brand']?.toString() ?? '',
         category: switch (json['category']?.toString().toLowerCase()) {
           'food' => ProductCategory.food,
-          'cosmetic' => ProductCategory.cosmetic,
+          'cosmetic' || 'cosmetics' => ProductCategory.cosmetic,
           _ => ProductCategory.unknown,
         },
         imageUrl: json['thumbnail_url']?.toString(),

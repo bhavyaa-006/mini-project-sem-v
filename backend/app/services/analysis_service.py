@@ -199,12 +199,12 @@ def persist_unidentified_analysis(
         db.add(
             Result(
                 scan_id=scan.id,
-                health_score=None,
-                rating_tier=None,
-                nutri_score=None,
-                safety_score=None,
-                is_compliant=False,
-                compliance_score=None,
+                health_score=response.score,
+                rating_tier=response.rating_tier,
+                nutri_score=response.nutri_score,
+                safety_score=response.safety_score,
+                is_compliant=response.legal_metrology.compliant,
+                compliance_score=response.legal_metrology.compliance_score,
                 missing_fields=json.dumps(response.legal_metrology.missing_fields),
                 report_json=response.model_dump_json(),
             )
@@ -752,9 +752,18 @@ def confirm_legal_metrology_field(
         for item in legal.missing_fields
         if item not in {field, labels[field]}
     ]
+    total_tracked = len(verified) + len(missing)
+    updated_compliance_score = (
+        round((len(verified) / total_tracked) * 100.0, 1)
+        if total_tracked > 0
+        else legal.compliance_score
+    )
+    updated_compliant = len(missing) == 0
     updated_legal = legal.model_copy(
         update={
             field: normalized_value,
+            "compliant": updated_compliant,
+            "compliance_score": updated_compliance_score,
             "field_statuses": statuses,
             "missing_fields": missing,
             "verified_fields": verified,
@@ -789,6 +798,8 @@ def confirm_legal_metrology_field(
     try:
         if scan.result is None:
             raise ValueError("Analysis result not found")
+        scan.result.is_compliant = updated_legal.compliant
+        scan.result.compliance_score = updated_legal.compliance_score
         scan.result.report_json = updated_analysis.model_dump_json()
         scan.result.missing_fields = json.dumps(updated_legal.missing_fields)
         db.commit()

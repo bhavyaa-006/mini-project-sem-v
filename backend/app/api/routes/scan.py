@@ -364,7 +364,7 @@ async def _extract_panels_vision_or_fallback(
         return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status
 
     elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-    return ocr_text, None, elapsed_ms, True, "tesseract_regex"
+    return ocr_text, AI_UNSET, elapsed_ms, True, "tesseract_regex"
 
 
 @router.post("/upload", response_model=ProductAnalysisResponse)

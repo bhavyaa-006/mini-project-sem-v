@@ -16,20 +16,24 @@ import {
 
 export const ProfileView: React.FC = () => {
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(() => isAuthenticated());
+  const [loadError, setLoadError] = useState<string | null>(() =>
+    isAuthenticated() ? null : 'Sign in to view and edit your health profile.'
+  );
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (!isAuthenticated()) {
-      setLoadError('Sign in to view and edit your health profile.');
       return;
     }
-    setIsLoading(true);
+    let active = true;
     getUserProfile()
-      .then((data) => setProfile(data))
+      .then((data) => {
+        if (active) setProfile(data);
+      })
       .catch((err: unknown) => {
+        if (!active) return;
         const axiosErr = err as { code?: string; response?: { status?: number } };
         if (!axiosErr?.response) {
           setLoadError('Could not reach the server. Please wait and refresh the page.');
@@ -37,7 +41,12 @@ export const ProfileView: React.FC = () => {
           setLoadError('Failed to load your profile. Please try refreshing the page.');
         }
       })
-      .finally(() => setIsLoading(false));
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Available dietary & allergy tags common in Indian consumer context

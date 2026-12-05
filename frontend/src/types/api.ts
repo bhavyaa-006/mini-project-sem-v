@@ -209,6 +209,7 @@ export interface UserProfile {
   skinType?: string;
   dietaryPreferences: string[];
   allergies: string[];
+  ingredientPreferences?: string[];
   scansCount: number;
   savedAlternativesCount?: number;
   createdAt: string;

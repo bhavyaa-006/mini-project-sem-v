@@ -101,7 +101,11 @@ class _ComparisonCard extends StatelessWidget {
           const SizedBox(height: AppSpacing.xs),
           Text(
             item.product.category.name == 'food'
-                ? 'MOCK: B or better'
+                ? (item.safetyScore >= 75
+                    ? 'A / B (Clean)'
+                    : item.safetyScore >= 50
+                    ? 'C (Moderate)'
+                    : 'D / E (Limit)')
                 : 'Not applicable',
             style: AppTypography.body,
           ),

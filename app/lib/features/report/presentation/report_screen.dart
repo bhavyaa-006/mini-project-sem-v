@@ -18,7 +18,8 @@ class ReportScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(reportProvider);
+    final rawState = ref.watch(reportProvider);
+    final state = rawState.scanId == scanId ? rawState : const ReportState();
 
     return Scaffold(
       appBar: AppBar(

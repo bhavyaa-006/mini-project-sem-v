@@ -79,10 +79,10 @@ class SelectedAlternativesNotifier extends Notifier<List<AlternativeProduct>> {
 
   bool toggle(AlternativeProduct item) {
     if (state
-        .where((selected) => selected.product.barcode == item.product.barcode)
+        .where((selected) => selected.selectionKey == item.selectionKey)
         .isNotEmpty) {
       state = state
-          .where((selected) => selected.product.barcode != item.product.barcode)
+          .where((selected) => selected.selectionKey != item.selectionKey)
           .toList();
       return true;
     }

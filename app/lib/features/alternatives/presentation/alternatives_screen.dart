@@ -22,7 +22,19 @@ class AlternativesScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final alternatives = ref.watch(alternativesProvider(productId ?? 'all'));
+    final targetId = productId;
+    if (targetId == null || targetId.isEmpty || targetId == 'all') {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Alternatives')),
+        body: const EmptyState(
+          title: 'Select a product first',
+          message: 'Scan or open a product result to explore safer alternatives.',
+          icon: Icons.compare_arrows,
+        ),
+      );
+    }
+
+    final alternatives = ref.watch(alternativesProvider(targetId));
     final filters = ref.watch(alternativeFiltersProvider);
     final selected = ref.watch(selectedAlternativesProvider);
 
@@ -51,7 +63,7 @@ class AlternativesScreen extends ConsumerWidget {
               ? error.message
               : 'Alternatives could not be loaded.',
           onRetry: () =>
-              ref.invalidate(alternativesProvider(productId ?? 'all')),
+              ref.invalidate(alternativesProvider(targetId)),
         ),
         data: (items) {
           final filtered = filterAlternatives(items, filters);
@@ -84,7 +96,7 @@ class AlternativesScreen extends ConsumerWidget {
                         final isSelected = selected
                             .where(
                               (value) =>
-                                  value.product.barcode == item.product.barcode,
+                                  value.selectionKey == item.selectionKey,
                             )
                             .isNotEmpty;
                         return _AlternativeCard(
