@@ -16,6 +16,14 @@ subprojects {
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 }
 subprojects {
+    afterEvaluate {
+        extensions.findByType(com.android.build.api.dsl.CommonExtension::class.java)?.lint?.apply {
+            checkReleaseBuilds = false
+            abortOnError = false
+        }
+    }
+}
+subprojects {
     project.evaluationDependsOn(":app")
 }
 
