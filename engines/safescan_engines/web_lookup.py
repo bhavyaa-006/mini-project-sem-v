@@ -135,6 +135,8 @@ async def _search_tavily(
         "query": query,
         "max_results": max_results,
         "search_depth": "basic",
+        "include_answer": False,
+        "include_raw_content": False,
     }
     try:
         async with httpx.AsyncClient(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
@@ -232,11 +234,14 @@ async def search_web_snippets(
     """Run search across Tavily -> Serper -> ddgs and return top deduplicated snippets."""
     collected: list[dict[str, str]] = []
     seen_urls: set[str] = set()
+    tavily_called = False
 
     for query in queries:
         if not query.strip():
             continue
-        if tavily_api_key and tavily_api_key.strip():
+        if tavily_api_key and tavily_api_key.strip() and not tavily_called:
+            # Enforce a strict 1-credit budget: never issue more than one Tavily call per lookup.
+            tavily_called = True
             batch = await _search_tavily(
                 query, tavily_api_key, max_results=max_results
             )
@@ -254,6 +259,8 @@ async def search_web_snippets(
                 collected.append(item)
                 if len(collected) >= max_results:
                     return collected
+        if tavily_called and collected:
+            return collected
     return collected
 
 

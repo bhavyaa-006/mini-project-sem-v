@@ -195,6 +195,59 @@ def test_web_lookup_ddgs_fallback_and_confidence_guard(monkeypatch):
     assert rejected is None
 
 
+def test_tavily_enforces_single_basic_credit_search(monkeypatch):
+    tavily_payloads: list[dict] = []
+
+    class FakeTavilyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            tavily_payloads.append(dict(json or {}))
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "results": [
+                        {
+                            "title": "Sample Product 100g",
+                            "url": "https://example.com/sample-product",
+                            "content": "Ingredients: Water, Glycerin",
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", FakeTavilyClient)
+
+    # Pass 3 queries; even though Tavily returns only 1 result (< max_results=5),
+    # only a single 1-credit basic Tavily request should be issued.
+    snippets = asyncio.run(
+        search_web_snippets(
+            [
+                '"8901234567890" ingredients OR composition',
+                '"8901234567890"',
+                '"Brand" "Sample" ingredients nutrition',
+            ],
+            tavily_api_key="tvly-test-key",
+            max_results=5,
+        )
+    )
+    assert len(snippets) == 1
+    assert len(tavily_payloads) == 1
+    payload = tavily_payloads[0]
+    assert payload["search_depth"] == "basic"
+    assert payload["include_answer"] is False
+    assert payload["include_raw_content"] is False
+
+
 def test_get_or_fetch_product_triggers_web_lookup_and_exposes_provenance(client, db_session, monkeypatch):
     monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
 
