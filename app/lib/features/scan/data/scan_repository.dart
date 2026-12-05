@@ -12,8 +12,14 @@ import 'label_image_helper.dart';
 abstract interface class ProductLookupRepository {
   Future<ScanResult?> lookupByBarcode(String barcode);
   Future<ScanResult> analyseLabel(String labelImagePath);
+  Future<ScanResult> analyseLabels(List<String> labelImagePaths);
   Future<ScanResult> verifyDataSide({
     required String labelImagePath,
+    required String scanId,
+    required String barcode,
+  });
+  Future<ScanResult> verifyDataSides({
+    required List<String> labelImagePaths,
     required String scanId,
     required String barcode,
   });
@@ -52,10 +58,14 @@ class RealProductLookupRepository implements ProductLookupRepository {
   });
 
   @override
-  Future<ScanResult> analyseLabel(String labelImagePath) => apiCall(() async {
-    final form = await _imageForm(labelImagePath);
+  Future<ScanResult> analyseLabel(String labelImagePath) =>
+      analyseLabels(<String>[labelImagePath]);
+
+  @override
+  Future<ScanResult> analyseLabels(List<String> labelImagePaths) => apiCall(() async {
+    final form = await _multiImageForm(labelImagePaths);
     final targetUrl = '${_dio.options.baseUrl}${ApiEndpoints.scanUpload}';
-    debugPrint('OCR upload (primary) -> $targetUrl');
+    debugPrint('OCR upload (primary panels=${labelImagePaths.length}) -> $targetUrl');
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,
@@ -73,8 +83,19 @@ class RealProductLookupRepository implements ProductLookupRepository {
     required String labelImagePath,
     required String scanId,
     required String barcode,
+  }) => verifyDataSides(
+    labelImagePaths: <String>[labelImagePath],
+    scanId: scanId,
+    barcode: barcode,
+  );
+
+  @override
+  Future<ScanResult> verifyDataSides({
+    required List<String> labelImagePaths,
+    required String scanId,
+    required String barcode,
   }) => apiCall(() async {
-    final form = await _imageForm(labelImagePath);
+    final form = await _multiImageForm(labelImagePaths);
     if (scanId.isNotEmpty) {
       form.fields.add(MapEntry<String, String>('scan_id', scanId));
     }
@@ -82,7 +103,9 @@ class RealProductLookupRepository implements ProductLookupRepository {
       form.fields.add(MapEntry<String, String>('barcode', barcode));
     }
     final targetUrl = '${_dio.options.baseUrl}${ApiEndpoints.scanUpload}';
-    debugPrint('OCR upload (verify scan_id=$scanId) -> $targetUrl');
+    debugPrint(
+      'OCR upload (verify scan_id=$scanId panels=${labelImagePaths.length}) -> $targetUrl',
+    );
     final response = await _dio.post<Map<String, dynamic>>(
       ApiEndpoints.scanUpload,
       data: form,
@@ -95,28 +118,41 @@ class RealProductLookupRepository implements ProductLookupRepository {
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
   });
 
-  Future<FormData> _imageForm(String labelImagePath) async {
-    final stablePath = await waitForStableFile(labelImagePath);
-    final extension = stablePath.toLowerCase();
-    final isPng = extension.endsWith('.png');
-    final isWebp = extension.endsWith('.webp');
-    final contentType = isPng
-        ? DioMediaType('image', 'png')
-        : isWebp
-        ? DioMediaType('image', 'webp')
-        : DioMediaType('image', 'jpeg');
-    final rawName = stablePath.split(Platform.pathSeparator).last;
-    final filename = (isPng || isWebp || extension.endsWith('.jpg') || extension.endsWith('.jpeg'))
-        ? rawName
-        : '$rawName.jpg';
-    final bytes = await File(stablePath).readAsBytes();
-    debugPrint('Prepared OCR upload file=$filename bytes=${bytes.length} type=$contentType');
-    return FormData.fromMap(<String, dynamic>{
-      'file': MultipartFile.fromBytes(
-        bytes,
-        filename: filename,
-        contentType: contentType,
-      ),
-    });
+  Future<FormData> _multiImageForm(List<String> labelImagePaths) async {
+    final form = FormData();
+    for (final rawPath in labelImagePaths.take(4)) {
+      final stablePath = await waitForStableFile(rawPath);
+      final extension = stablePath.toLowerCase();
+      final isPng = extension.endsWith('.png');
+      final isWebp = extension.endsWith('.webp');
+      final contentType = isPng
+          ? DioMediaType('image', 'png')
+          : isWebp
+          ? DioMediaType('image', 'webp')
+          : DioMediaType('image', 'jpeg');
+      final rawName = stablePath.split(Platform.pathSeparator).last;
+      final filename =
+          (isPng ||
+              isWebp ||
+              extension.endsWith('.jpg') ||
+              extension.endsWith('.jpeg'))
+          ? rawName
+          : '$rawName.jpg';
+      final bytes = await File(stablePath).readAsBytes();
+      debugPrint(
+        'Prepared OCR upload panel=$filename bytes=${bytes.length} type=$contentType',
+      );
+      form.files.add(
+        MapEntry<String, MultipartFile>(
+          'files',
+          MultipartFile.fromBytes(
+            bytes,
+            filename: filename,
+            contentType: contentType,
+          ),
+        ),
+      );
+    }
+    return form;
   }
 }

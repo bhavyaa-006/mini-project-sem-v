@@ -740,3 +740,130 @@ def test_mrp_compliant_nutrition_table_and_merged_verified_card(
     assert vb["legal_metrology"]["missing_fields"] == []
     assert not any(n.startswith("Missing label fields:") for n in vb["negative_points"])
     assert any("All mandatory label fields present" in p for p in vb["positive_points"])
+
+
+def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
+    client, monkeypatch, tmp_path
+):
+    from io import BytesIO
+    from PIL import Image
+    from safescan_engines.legal_metrology.ai_parser import (
+        VisionExtractionOutcome,
+        VisionLabelExtraction,
+    )
+
+    # Guard rejects MRP / date / batch / FSSAI tokens even if Vision outputs them.
+    guarded = VisionLabelExtraction(
+        ingredients=[
+            "Rolled Oats",
+            "MRP: ₹330.00",
+            "Mfg: 31.08.2026",
+            "Batch No: B12",
+            "Net Wt: 400 g",
+            "10012011000888",
+            "Honey",
+        ]
+    )
+    assert guarded.ingredients == ["Rolled Oats", "Honey"]
+
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+
+    def _make_img(color: str) -> bytes:
+        img = Image.new("RGB", (300, 200), color)
+        b = BytesIO()
+        img.save(b, format="JPEG")
+        return b.getvalue()
+
+    p1 = _make_img("white")
+    p2 = _make_img("ivory")
+    p3 = _make_img("linen")
+
+    # Map each distinct panel image bytes to a different panel extraction.
+    async def fake_panel_vision(raw_bytes, *args, **kwargs):
+        if raw_bytes == p1:
+            return VisionExtractionOutcome(
+                extraction=VisionLabelExtraction(
+                    product_name="Honey Oat Granola",
+                    brand="GrainCraft",
+                    category="food",
+                    ingredients=["Rolled Oats", "Honey", "Almonds"],
+                    raw_ocr_text="Ingredients: Rolled Oats, Honey, Almonds",
+                ),
+                model_used="google/gemma-4-26b-a4b-it:free",
+            )
+        if raw_bytes == p2:
+            return VisionExtractionOutcome(
+                extraction=VisionLabelExtraction(
+                    category="food",
+                    nutrition_facts={
+                        "energy_kcal": 410.0,
+                        "protein_g": 12.0,
+                        "carbohydrates_g": 62.0,
+                        "sugars_g": 14.0,
+                        "total_fat_g": 9.5,
+                        "saturated_fat_g": 1.8,
+                        "sodium_mg": 95.0,
+                        "fiber_g": 7.5,
+                    },
+                    raw_ocr_text="Nutritional Information per 100g: Energy 410 kcal",
+                ),
+                model_used="google/gemma-4-26b-a4b-it:free",
+            )
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                mrp="MRP: ₹330.00",
+                net_quantity="400 g",
+                manufacture_date="31.08.2026",
+                expiry_date="30.08.2027",
+                batch_number="GC08",
+                manufacturer_name="GrainCraft Foods Pvt Ltd",
+                manufacturer_address="Bengaluru 560064",
+                consumer_care_details="1800-111-2222",
+                country_of_origin="India",
+                fssai_license_number="10012011000888",
+                ingredients=["MRP: ₹330.00", "Mfg: 31.08.2026"],  # must be stripped!
+                raw_ocr_text="MRP: ₹330.00\nMfg: 31.08.2026\nExp: 30.08.2027\nNet Wt: 400 g",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_panel_vision,
+    )
+    headers = _register_and_login(client)
+
+    multi_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[
+            ("files", ("panel1.jpg", p1, "image/jpeg")),
+            ("files", ("panel2.jpg", p2, "image/jpeg")),
+            ("files", ("panel3.jpg", p3, "image/jpeg")),
+        ],
+    )
+    assert multi_resp.status_code == 200, multi_resp.text
+    mb = multi_resp.json()
+    assert mb["name"] == "Honey Oat Granola"
+    assert mb["ingredients_list"] == ["Rolled Oats", "Honey", "Almonds"]
+    assert mb["nutrition_facts"]["fat_g"] == 9.5
+    assert mb["nutri_score"] is not None
+    assert mb["legal_metrology"]["mrp"] == "MRP: ₹330.00"
+    assert mb["legal_metrology"]["net_quantity"] == "Net Wt: 400 g"
+    assert mb["legal_metrology"]["manufacture_date"] == "31.08.2026"
+    assert mb["legal_metrology"]["expiry_date"] == "30.08.2027"
+    assert mb["legal_metrology"]["fssai_license_number"] == "10012011000888"
+    assert mb["legal_metrology"]["field_statuses"]["MRP"] == "compliant"
+    assert any("Verified label declarations:" in p for p in mb["positive_points"])
+
+    # Single MRP/Mfg-only panel without "Ingredients:" header yields [] ingredients.
+    only_mrp_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("mrp_only.jpg", p3, "image/jpeg")},
+    )
+    assert only_mrp_resp.status_code == 200, only_mrp_resp.text
+    ob = only_mrp_resp.json()
+    assert ob["ingredients_list"] == []
+    assert ob["legal_metrology"]["mrp"] == "MRP: ₹330.00"

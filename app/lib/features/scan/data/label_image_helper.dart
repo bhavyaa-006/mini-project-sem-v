@@ -22,6 +22,27 @@ Future<String?> pickAndPrepareLabelImage(
   return waitForStableFile(image.path);
 }
 
+/// Picks 1–[maxImages] gallery photos, downscaled to 1600px JPEG @ quality 82,
+/// and waits for every picked file on disk to stabilize before returning.
+Future<List<String>> pickAndPrepareMultipleLabelImages({
+  ImagePicker? picker,
+  int maxImages = 4,
+}) async {
+  final picked = await (picker ?? ImagePicker()).pickMultiImage(
+    maxWidth: 1600,
+    maxHeight: 1600,
+    imageQuality: 82,
+    limit: maxImages,
+  );
+  if (picked.isEmpty) return const <String>[];
+  final limited = picked.take(maxImages).toList(growable: false);
+  final prepared = <String>[];
+  for (final file in limited) {
+    prepared.add(await waitForStableFile(file.path));
+  }
+  return prepared;
+}
+
 /// Waits until [path] exists, is non-empty, and reports the same byte length
 /// across two consecutive [pollInterval] checks.
 Future<String> waitForStableFile(

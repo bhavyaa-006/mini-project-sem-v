@@ -25,10 +25,12 @@ from app.services.analysis_service import (
 from app.services.engine_adapter import (
     AI_UNSET,
     _DEFAULT_SYNC_PARSER,
+    VisionLabelExtraction,
     build_vision_ocr_text,
     extract_existing_legal_fields,
     extract_label_with_openrouter_vision_async,
     extract_text_from_image,
+    merge_vision_extractions,
     parse_ocr_text_with_openrouter_async,
 )
 
@@ -39,6 +41,8 @@ UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 _AI_WAIT_TIMEOUT_SECONDS = 10.0
 _SCAN_EXTRACT_TIMEOUT_SECONDS = 30.0
+_MAX_UPLOAD_PANELS = 4
+_PANEL_CONCURRENCY_LIMIT = 2
 _DEFAULT_TESSERACT_EXTRACTOR = extract_text_from_image
 
 
@@ -230,26 +234,14 @@ async def _run_ai_with_budget(
         return None, ai_ms, "error_fallback"
 
 
-async def _extract_label_vision_or_fallback(
-    *,
+async def _extract_single_panel_raw(
     raw_bytes: bytes,
-    db: Session,
-    current_user: User,
-    scan_id: str | None,
-    barcode: str | None,
-) -> tuple[str, Any, float, bool, str]:
-    """Run Vision-Direct OpenRouter extraction first, falling back to local Tesseract."""
-    t_extract = time.perf_counter()
-    ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
-    has_key = bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip())
-
-    # 1) Vision-Direct primary path (unless a unit test replaced extract_text_from_image).
+    *,
+    ocr_monkeypatched: bool,
+    has_key: bool,
+) -> tuple[str, VisionLabelExtraction | None, bool, str]:
+    """Extract a single panel via Vision-Direct OpenRouter or local Tesseract fallback."""
     if has_key and not ocr_monkeypatched:
-        _log_scan_step(
-            "vision_start",
-            model=settings.OPENROUTER_MODEL,
-            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
-        )
         outcome = await extract_label_with_openrouter_vision_async(
             raw_bytes,
             api_key=settings.OPENROUTER_API_KEY,
@@ -260,19 +252,9 @@ async def _extract_label_vision_or_fallback(
             fallback_timeout=12.0,
         )
         if outcome.extraction is not None:
-            vision_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-            ocr_text = build_vision_ocr_text(outcome.extraction)
-            _log_scan_step(
-                "vision_done",
-                model=outcome.model_used,
-                fallback_used=outcome.retried_fallback_model,
-                len=len(ocr_text),
-                vision_ms=vision_ms,
-            )
             return (
-                ocr_text,
+                build_vision_ocr_text(outcome.extraction),
                 outcome.extraction,
-                vision_ms,
                 outcome.retried_fallback_model,
                 outcome.model_used or settings.OPENROUTER_MODEL,
             )
@@ -281,9 +263,82 @@ async def _extract_label_vision_or_fallback(
             outcome.error,
         )
 
-    # 2) Fallback chain: local Tesseract OCR (+ text OpenRouter only if monkeypatched/no vision failure).
     ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
     if not ocr_text.strip():
+        return "", None, True, "tesseract_empty"
+    return ocr_text, None, True, "tesseract_regex"
+
+
+async def _extract_panels_vision_or_fallback(
+    *,
+    panel_bytes_list: list[bytes],
+    db: Session,
+    current_user: User,
+    scan_id: str | None,
+    barcode: str | None,
+) -> tuple[str, Any, float, bool, str]:
+    """Run Vision-Direct + Tesseract fallback concurrently across 1-4 panels and merge."""
+    t_extract = time.perf_counter()
+    ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
+    has_key = bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip())
+
+    if has_key and not ocr_monkeypatched:
+        _log_scan_step(
+            "vision_start",
+            panels=len(panel_bytes_list),
+            model=settings.OPENROUTER_MODEL,
+            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
+        )
+
+    semaphore = asyncio.Semaphore(_PANEL_CONCURRENCY_LIMIT)
+
+    async def _run_panel(raw_bytes: bytes):
+        async with semaphore:
+            return await _extract_single_panel_raw(
+                raw_bytes,
+                ocr_monkeypatched=ocr_monkeypatched,
+                has_key=has_key,
+            )
+
+    panel_results = await asyncio.gather(*(_run_panel(b) for b in panel_bytes_list))
+
+    vision_extractions = [
+        res[1] for res in panel_results if res[1] is not None
+    ]
+    merged_vision = merge_vision_extractions(vision_extractions)
+    raw_texts = list(
+        dict.fromkeys(res[0].strip() for res in panel_results if res[0] and res[0].strip())
+    )
+    if merged_vision is not None:
+        vision_text = build_vision_ocr_text(merged_vision)
+        # Keep any non-Vision fallback panel text alongside the merged Vision text.
+        fallback_texts = [
+            res[0].strip()
+            for res in panel_results
+            if res[1] is None and res[0] and res[0].strip()
+        ]
+        ocr_text = "\n".join(dict.fromkeys([vision_text, *fallback_texts])).strip()
+        vision_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+        fallback_used = any(res[2] for res in panel_results)
+        model_used = "+".join(
+            dict.fromkeys(
+                res[3]
+                for res in panel_results
+                if res[1] is not None or (res[0] and res[0].strip())
+            )
+        ) or settings.OPENROUTER_MODEL
+        _log_scan_step(
+            "vision_done",
+            panels=len(panel_bytes_list),
+            model=model_used,
+            fallback_used=fallback_used,
+            len=len(ocr_text),
+            vision_ms=vision_ms,
+        )
+        return ocr_text, merged_vision, vision_ms, fallback_used, model_used
+
+    ocr_text = "\n".join(raw_texts).strip()
+    if not ocr_text:
         elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
         return "", None, elapsed_ms, True, "tesseract_empty"
 
@@ -312,35 +367,53 @@ async def _extract_label_vision_or_fallback(
 
 @router.post("/upload", response_model=ProductAnalysisResponse)
 async def scan_label(
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
     scan_id: str | None = Form(None),
     barcode: str | None = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Analyze a label image via Vision-Direct OpenRouter (with Tesseract fallback)."""
+    """Analyze 1-4 panel images via Vision-Direct OpenRouter (with Tesseract fallback)."""
     t_total = time.perf_counter()
     t_read = time.perf_counter()
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=422, detail="Uploaded image is empty")
 
-    # Save image & inspect dimensions off the event loop.
-    ext = os.path.splitext(os.path.basename(file.filename or "label.jpg"))[1].lower()
-    if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
-        ext = ".jpg"
-    filename = f"{uuid.uuid4().hex}{ext}"
-    image_path = os.path.join(UPLOAD_DIR, filename)
-    await asyncio.to_thread(_save_upload_file, image_path, raw_bytes)
-    dimensions = await asyncio.to_thread(_image_dimensions, raw_bytes)
+    incoming_files = [*(files or []), *([file] if file is not None else [])]
+    if not incoming_files:
+        raise HTTPException(status_code=422, detail="Uploaded image is empty")
+    if len(incoming_files) > _MAX_UPLOAD_PANELS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Upload at most {_MAX_UPLOAD_PANELS} panel images per scan",
+        )
+
+    panel_bytes_list: list[bytes] = []
+    saved_paths: list[str] = []
+    panel_dimensions: list[tuple[int, int] | None] = []
+    for upload in incoming_files:
+        raw_bytes = await upload.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=422, detail="Uploaded image is empty")
+        ext = os.path.splitext(os.path.basename(upload.filename or "label.jpg"))[1].lower()
+        if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+            ext = ".jpg"
+        image_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
+        await asyncio.to_thread(_save_upload_file, image_path, raw_bytes)
+        dims = await asyncio.to_thread(_image_dimensions, raw_bytes)
+        panel_bytes_list.append(raw_bytes)
+        saved_paths.append(image_path)
+        panel_dimensions.append(dims)
+
+    primary_image_path = saved_paths[0]
     read_ms = round((time.perf_counter() - t_read) * 1000, 1)
 
     _log_scan_step(
         "read",
         scan_id=scan_id,
         barcode=barcode,
-        bytes=len(raw_bytes),
-        dimensions=dimensions,
+        panels=len(panel_bytes_list),
+        bytes=sum(len(b) for b in panel_bytes_list),
+        dimensions=panel_dimensions,
         read_ms=read_ms,
     )
 
@@ -352,8 +425,8 @@ async def scan_label(
             fallback_used,
             model_used,
         ) = await asyncio.wait_for(
-            _extract_label_vision_or_fallback(
-                raw_bytes=raw_bytes,
+            _extract_panels_vision_or_fallback(
+                panel_bytes_list=panel_bytes_list,
                 db=db,
                 current_user=current_user,
                 scan_id=scan_id,
@@ -365,6 +438,7 @@ async def scan_label(
         vision_ms = round(_SCAN_EXTRACT_TIMEOUT_SECONDS * 1000, 1)
         _log_scan_step(
             "extract_timeout",
+            panels=len(panel_bytes_list),
             read_ms=read_ms,
             vision_ms=vision_ms,
             fallback_used=True,
@@ -377,9 +451,10 @@ async def scan_label(
 
     if not ocr_text.strip():
         logger.warning(
-            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s read_ms=%.1f vision_ms=%.1f fallback_used=%s",
+            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s panels=%d read_ms=%.1f vision_ms=%.1f fallback_used=%s",
             scan_id,
             barcode,
+            len(panel_bytes_list),
             read_ms,
             vision_ms,
             fallback_used,
@@ -397,7 +472,7 @@ async def scan_label(
         scan_id=scan_id,
         barcode=barcode,
         ocr_text=ocr_text,
-        image_path=image_path,
+        image_path=primary_image_path,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
     )
@@ -405,6 +480,7 @@ async def scan_label(
     _log_scan_step(
         "done",
         scan_id=response.scan_id,
+        panels=len(panel_bytes_list),
         read_ms=read_ms,
         vision_ms=vision_ms,
         fallback_used=fallback_used,

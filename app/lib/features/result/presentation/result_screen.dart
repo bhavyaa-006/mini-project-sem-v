@@ -131,12 +131,14 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
           children: <Widget>[
             ListTile(
               leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text('Take Photo (Camera)'),
+              title: const Text('Take Photos (Camera, up to 4)'),
+              subtitle: const Text('Snap panels sequentially (ingredients, nutrition, MRP)'),
               onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
             ),
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from Gallery'),
+              title: const Text('Choose from Gallery (1–4 Photos)'),
+              subtitle: const Text('Select all sides with data in one go'),
               onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
             ),
           ],
@@ -146,13 +148,45 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
     if (source == null || !mounted) return;
 
     try {
-      final preparedPath = await pickAndPrepareLabelImage(source);
-      if (preparedPath == null || !mounted) return;
+      final preparedPaths = <String>[];
+      if (source == ImageSource.gallery) {
+        preparedPaths.addAll(
+          await pickAndPrepareMultipleLabelImages(maxImages: 4),
+        );
+      } else {
+        while (preparedPaths.length < 4 && mounted) {
+          final path = await pickAndPrepareLabelImage(ImageSource.camera);
+          if (path == null || !mounted) break;
+          preparedPaths.add(path);
+          if (preparedPaths.length >= 4) break;
+          final addMore = await showDialog<bool>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: Text('${preparedPaths.length} panel photo(s) ready'),
+              content: const Text(
+                'Capture another side of the pack (ingredients, nutrition, or MRP/expiry)?',
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext, false),
+                  child: const Text('Upload Now'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(dialogContext, true),
+                  child: const Text('Add Another Side'),
+                ),
+              ],
+            ),
+          );
+          if (addMore != true) break;
+        }
+      }
+      if (preparedPaths.isEmpty || !mounted) return;
       setState(() => _isUploadingDataSide = true);
       final updated = await ref
           .read(productLookupRepositoryProvider)
-          .verifyDataSide(
-            labelImagePath: preparedPath,
+          .verifyDataSides(
+            labelImagePaths: preparedPaths,
             scanId: result.id.isNotEmpty ? result.id : widget.id,
             barcode: result.product.barcode,
           );

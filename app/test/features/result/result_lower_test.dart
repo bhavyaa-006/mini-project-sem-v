@@ -48,14 +48,14 @@ void main() {
       ),
     );
 
-    expect(find.text('Upload Data Side Image to Verify'), findsOneWidget);
+    expect(find.text('Upload All Sides With Data to Verify'), findsOneWidget);
     expect(
       find.text(
-        'Scan the back/data panel to verify printed MRP, Expiry, Batch & FSSAI details',
+        'Select 1–4 photos covering ingredients, nutrition table, and MRP/expiry panels',
       ),
       findsOneWidget,
     );
-    await tester.tap(find.text('Upload Data Side Image to Verify'));
+    await tester.tap(find.text('Upload All Sides With Data to Verify'));
     expect(tapped, isTrue);
   });
 

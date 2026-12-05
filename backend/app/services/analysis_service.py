@@ -179,6 +179,7 @@ def persist_unidentified_analysis(
             ocr_text=ocr_text,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
+            db=db,
         )
         db.add(
             Result(
@@ -398,6 +399,7 @@ def update_existing_scan_analysis(
                 ocr_text=ocr_text,
                 timings=timings,
                 precomputed_ai_fields=precomputed_ai_fields,
+                db=db,
             )
 
         if scan.product is not None:

@@ -123,14 +123,14 @@ class LegalMetrologyCard extends StatelessWidget {
           ),
           const SizedBox(height: AppSpacing.md),
           PrimaryButton(
-            label: 'Upload Data Side Image to Verify',
+            label: 'Upload All Sides With Data to Verify',
             icon: Icons.camera_alt_outlined,
             onPressed: onUpload,
             isLoading: isUploading,
           ),
           const SizedBox(height: AppSpacing.xs),
           Text(
-            'Scan the back/data panel to verify printed MRP, Expiry, Batch & FSSAI details',
+            'Select 1–4 photos covering ingredients, nutrition table, and MRP/expiry panels',
             style: AppTypography.bodySmall,
           ),
           const SizedBox(height: AppSpacing.md),

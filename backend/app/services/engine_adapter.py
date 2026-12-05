@@ -27,6 +27,7 @@ from safescan_engines.legal_metrology.ai_parser import (
     VisionLabelExtraction,
     build_vision_ocr_text,
     extract_label_with_openrouter_vision_async,
+    merge_vision_extractions,
     parse_ocr_text_with_openrouter,
     parse_ocr_text_with_openrouter_async,
 )
@@ -472,7 +473,7 @@ def _ingredients_for_analysis(
     return (
         product.ingredients_text
         or _off_text(product.off_data, "ingredients_text", "ingredients_text_en")
-        or (ocr_text or "")
+        or ""
     )
 
 
@@ -1823,6 +1824,7 @@ class EngineAdapter:
         product: Optional[Product] = None,
         timings: Optional[dict[str, float]] = None,
         precomputed_ai_fields: Any = AI_UNSET,
+        db: Optional[Session] = None,
     ) -> ProductAnalysisResponse:
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
@@ -1839,14 +1841,19 @@ class EngineAdapter:
             if vision is not None and vision.ingredients
             else None
         )
-        ingredients_text = (
-            _ingredients_for_analysis(product, ocr_text)
-            if product
-            else (extracted_ingredients or vision_ingredients)
-        )
+        if product is not None:
+            ingredients_text = _ingredients_for_analysis(product, ocr_text) or vision_ingredients
+        elif vision_ingredients and (
+            not extracted_ingredients or len(vision.ingredients) >= len(split_ingredients(extracted_ingredients))
+        ):
+            ingredients_text = vision_ingredients
+        else:
+            ingredients_text = extracted_ingredients or vision_ingredients
         ingredients_list = split_ingredients(ingredients_text) or (
             list(vision.ingredients) if vision is not None else []
         )
+        if not ingredients_text and ingredients_list:
+            ingredients_text = ", ".join(ingredients_list)
         labels = {
             "mrp": "MRP",
             "net_quantity": "Net quantity",
@@ -1918,9 +1925,48 @@ class EngineAdapter:
             clause_checks=checks,
             raw_ocr_text=text or None,
         )
+        flagged: list[FlaggedIngredient] = []
+        cosmetic_safety_score: Optional[float] = None
+        if db is not None and vision is not None and vision.category in {"food", "cosmetic"}:
+            target_domain = ProductDomain(vision.category)
+            hazard_records = (
+                db.query(HazardIngredient)
+                .filter(HazardIngredient.category == target_domain.value)
+                .order_by(HazardIngredient.name)
+                .all()
+            )
+            catalog, exact_only_catalog, records_by_name = _hazard_catalog(
+                hazard_records,
+                target_domain,
+            )
+            if ingredients_list:
+                hits = _ingredient_hits(
+                    ingredients_list,
+                    catalog,
+                    exact_only_catalog,
+                    target_domain,
+                )
+                flagged = _map_hazard_hits(hits, records_by_name)
+                if target_domain == ProductDomain.COSMETIC:
+                    cosmetic_health = calculate_cosmetic_score(
+                        ingredients_text or "",
+                        ingredients_list,
+                        catalog,
+                        exact_only_catalog=exact_only_catalog,
+                    )
+                    if cosmetic_health.status == DataStatus.OK:
+                        cosmetic_safety_score = cosmetic_health.cosmetic_score
+
         vision_nutrition, vision_nutri_grade, vision_score = _vision_nutrition_and_score(
             vision
         )
+        if vision_score is not None and flagged:
+            deductions = sum(
+                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+            )
+            vision_score = max(0.0, min(100.0, vision_score - deductions))
+        effective_score = vision_score if vision_score is not None else cosmetic_safety_score
+
         off_nutrition = (
             _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
             if product
@@ -1937,6 +1983,12 @@ class EngineAdapter:
                 "Product name and category are unavailable; scoring and compliance "
                 "evaluation were not run."
             )
+        high_hazards = [item for item in flagged if item.hazard_level == "high"]
+        if high_hazards:
+            negative_points.append(
+                f"{len(high_hazards)} high-hazard ingredient(s) found: "
+                f"{', '.join(item.name for item in high_hazards[:3])}."
+            )
         if vision is not None and vision.allergens:
             negative_points.append(
                 f"Allergens declared: {', '.join(vision.allergens)}."
@@ -1945,6 +1997,8 @@ class EngineAdapter:
             negative_points.append("No ingredients declaration was extracted from OCR.")
 
         positive_points: list[str] = []
+        if effective_score is not None and effective_score >= 75:
+            positive_points.append("Overall health score is excellent.")
         if vision_nutri_grade in ("A", "B"):
             positive_points.append(
                 f"Nutri-Score grade {vision_nutri_grade} — nutritionally strong."
@@ -1955,7 +2009,7 @@ class EngineAdapter:
             negative_points=negative_points,
             ingredients_count=len(ingredients_list),
         )
-        tier = _rating_tier(vision_score) if vision_score is not None else None
+        tier = _rating_tier(effective_score) if effective_score is not None else None
         return ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
@@ -1963,10 +2017,13 @@ class EngineAdapter:
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
             category=vision.category if vision is not None else None,
-            score=round(vision_score, 1) if vision_score is not None else None,
+            score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
             rating_label=_rating_label(tier) if tier is not None else None,
             nutri_score=vision_nutri_grade,
+            safety_score=round(cosmetic_safety_score, 1)
+            if cosmetic_safety_score is not None
+            else None,
             summary=(
                 "Extracted product declarations, nutrition table, and ingredients "
                 "directly from the label image."
@@ -1978,7 +2035,7 @@ class EngineAdapter:
             image_url=None,
             ingredients_text=ingredients_text,
             ingredients_list=ingredients_list,
-            flagged_ingredients=[],
+            flagged_ingredients=flagged,
             positive_points=positive_points,
             negative_points=negative_points,
             legal_metrology=legal,

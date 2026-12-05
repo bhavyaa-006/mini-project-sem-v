@@ -100,14 +100,15 @@ enum LabelScanStatus { idle, selected, processing, success, error }
 class LabelScanState {
   const LabelScanState({
     this.status = LabelScanStatus.idle,
-    this.imagePath,
+    this.imagePaths = const <String>[],
     this.result,
     this.message,
     this.progress = 0,
   });
 
   final LabelScanStatus status;
-  final String? imagePath;
+  final List<String> imagePaths;
+  String? get imagePath => imagePaths.isEmpty ? null : imagePaths.first;
   final ScanResult? result;
   final String? message;
   final double progress;
@@ -115,46 +116,69 @@ class LabelScanState {
 
 class LabelScanNotifier extends Notifier<LabelScanState> {
   static const int maxImageBytes = 15 * 1024 * 1024;
+  static const int maxPanels = 4;
 
   @override
   LabelScanState build() => const LabelScanState();
 
-  Future<bool> selectImage(String path) async {
+  Future<String?> _validateImage(String path) async {
     try {
       await waitForStableFile(path);
     } on StateError {
       final file = File(path);
       if (!await file.exists()) {
-        state = const LabelScanState(
-          status: LabelScanStatus.error,
-          message: 'That image is no longer available. Please choose it again.',
-        );
-        return false;
+        return 'That image is no longer available. Please choose it again.';
       }
-      state = const LabelScanState(
-        status: LabelScanStatus.error,
-        message: 'The selected image is empty. Please choose another photo.',
-      );
-      return false;
+      return 'The selected image is empty. Please choose another photo.';
     }
 
     final length = await File(path).length();
     if (length > maxImageBytes) {
-      state = const LabelScanState(
-        status: LabelScanStatus.error,
-        message:
-            'This image is too large. Choose or capture a photo under 15 MB.',
-      );
-      return false;
+      return 'This image is too large. Choose or capture a photo under 15 MB.';
     }
+    return null;
+  }
 
-    state = LabelScanState(status: LabelScanStatus.selected, imagePath: path);
+  Future<bool> selectImage(String path) => selectImages(<String>[path]);
+
+  Future<bool> selectImages(List<String> paths) async {
+    final limited = paths.take(maxPanels).toList(growable: false);
+    if (limited.isEmpty) return false;
+    for (final path in limited) {
+      final error = await _validateImage(path);
+      if (error != null) {
+        state = LabelScanState(status: LabelScanStatus.error, message: error);
+        return false;
+      }
+    }
+    state = LabelScanState(
+      status: LabelScanStatus.selected,
+      imagePaths: limited,
+    );
     return true;
   }
 
+  Future<bool> addImages(List<String> newPaths) async {
+    final combined = <String>[
+      ...state.imagePaths,
+      ...newPaths.where((p) => !state.imagePaths.contains(p)),
+    ].take(maxPanels).toList(growable: false);
+    return selectImages(combined);
+  }
+
+  void removeImageAt(int index) {
+    if (index < 0 || index >= state.imagePaths.length) return;
+    final next = <String>[...state.imagePaths]..removeAt(index);
+    if (next.isEmpty) {
+      state = const LabelScanState();
+    } else {
+      state = LabelScanState(status: LabelScanStatus.selected, imagePaths: next);
+    }
+  }
+
   Future<void> analyse() async {
-    final path = state.imagePath;
-    if (path == null) {
+    final paths = state.imagePaths;
+    if (paths.isEmpty) {
       state = const LabelScanState(
         status: LabelScanStatus.error,
         message: 'Choose a label photo first.',
@@ -164,37 +188,37 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
 
     state = LabelScanState(
       status: LabelScanStatus.processing,
-      imagePath: path,
+      imagePaths: paths,
       progress: 0.15,
     );
     await Future<void>.delayed(const Duration(milliseconds: 250));
     state = LabelScanState(
       status: LabelScanStatus.processing,
-      imagePath: path,
+      imagePaths: paths,
       progress: 0.72,
     );
 
     try {
       final result = await ref
           .read(productLookupRepositoryProvider)
-          .analyseLabel(path);
+          .analyseLabels(paths);
       state = LabelScanState(
         status: LabelScanStatus.success,
-        imagePath: path,
+        imagePaths: paths,
         result: result,
         progress: 1,
       );
     } on ApiException catch (error) {
       state = LabelScanState(
         status: LabelScanStatus.error,
-        imagePath: path,
+        imagePaths: paths,
         message: error.message,
         progress: 0,
       );
     } catch (error) {
       state = LabelScanState(
         status: LabelScanStatus.error,
-        imagePath: path,
+        imagePaths: paths,
         message:
             'The label could not be uploaded (${error.runtimeType}). Please retry or scan the barcode instead.',
         progress: 0,
@@ -203,7 +227,7 @@ class LabelScanNotifier extends Notifier<LabelScanState> {
       if (state.status == LabelScanStatus.processing) {
         state = LabelScanState(
           status: LabelScanStatus.error,
-          imagePath: path,
+          imagePaths: paths,
           message: 'Label upload did not finish cleanly. Please retry.',
           progress: 0,
         );
@@ -299,7 +323,7 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
 
     try {
       final labelState = ref.read(labelScanProvider);
-      if (labelState.result == null && labelState.imagePath == null) {
+      if (labelState.result == null && labelState.imagePaths.isEmpty) {
         state = const ScanProcessingState(
           status: ProcessingStatus.error,
           message: 'Choose a label photo before starting the analysis.',
@@ -310,7 +334,7 @@ class ScanProcessingNotifier extends Notifier<ScanProcessingState> {
           labelState.result ??
           await ref
               .read(productLookupRepositoryProvider)
-              .analyseLabel(labelState.imagePath!);
+              .analyseLabels(labelState.imagePaths);
       if (_cancelled) return;
 
       _refreshHistory();

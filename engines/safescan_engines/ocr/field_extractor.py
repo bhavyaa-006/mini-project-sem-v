@@ -5,9 +5,11 @@ from safescan_engines.ocr import ExtractedLabelFields, OcrDocumentResult
 
 INGREDIENT_HEADER = re.compile(r"ingredients?|composition|contains", re.I)
 NUTRITION_HEADER = re.compile(
-    r"\b(?:nutritional|nutrition|mfd\.?|mfg\.?|pkd\.?|packed|mrp|m\.r\.p|"
-    r"max retail|net wt|net weight|net vol|net qty|net quantity|"
-    r"mfd\.?\s*by|best before|storage|allergen)\b",
+    r"\b(?:nutritional|nutrition|mfd\.?|mfg\.?|pkd\.?|packed|exp(?:iry)?|"
+    r"best\s*before|use\s*by|batch|b\.?\s*no|lot|l\.?\s*no|fssai|cdsco|"
+    r"mrp|m\.r\.p|max\s*retail|net\s*(?:wt|weight|vol|qty|quantity)|"
+    r"mfd\.?\s*by|manufactured\s*by|marketed\s*by|consumer\s*care|"
+    r"customer\s*care|storage|allergen|rs\.?|inr)\b|₹",
     re.I,
 )
 MRP_LINE = re.compile(r"\b(?:mrp|m\.r\.p|max\s*retail\s*price)\b|₹|rs\.?|incl\.?\s*(?:of)?\s*all\s*tax", re.I)
@@ -73,9 +75,17 @@ def extract_label_fields(ocr_result: OcrDocumentResult | str) -> ExtractedLabelF
         elif manufacturer and ADDRESS_CONTINUATION.search(line):
             manufacturer.append(line)
 
+    from safescan_engines.health.ingredient_matcher import (
+        filter_ingredient_tokens,
+        split_ingredients,
+    )
+
+    cleaned_ingredients = filter_ingredient_tokens(
+        split_ingredients(", ".join(ingredients))
+    )
     return ExtractedLabelFields(
         raw_text=raw_text,
-        ingredients_text=", ".join(ingredients).strip() or None,
+        ingredients_text=", ".join(cleaned_ingredients).strip() or None,
         mrp_text=" | ".join(mrp).strip() or None,
         net_quantity_text=" | ".join(net_quantity).strip() or None,
         dates_text=" | ".join(dates).strip() or None,

@@ -35,6 +35,34 @@ void main() {
       expect(await container.read(labelScanProvider.notifier).selectImage(file.path), isTrue);
       expect(container.read(labelScanProvider).status, LabelScanStatus.selected);
       expect(container.read(labelScanProvider).imagePath, file.path);
+      expect(container.read(labelScanProvider).imagePaths, <String>[file.path]);
+    });
+
+    test('caps multi-panel selection at 4 and removes panels cleanly', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final files = <File>[];
+      for (var i = 0; i < 5; i++) {
+        final f = File(
+          '${Directory.systemTemp.path}/safescan-panel-$i-${DateTime.now().microsecondsSinceEpoch}.jpg',
+        );
+        await f.writeAsBytes(<int>[1, 2, 3, i]);
+        files.add(f);
+      }
+      addTearDown(() async {
+        for (final f in files) {
+          if (await f.exists()) await f.delete();
+        }
+      });
+
+      final ok = await container
+          .read(labelScanProvider.notifier)
+          .selectImages(files.map((f) => f.path).toList());
+      expect(ok, isTrue);
+      expect(container.read(labelScanProvider).imagePaths.length, 4);
+
+      container.read(labelScanProvider.notifier).removeImageAt(1);
+      expect(container.read(labelScanProvider).imagePaths.length, 3);
     });
   });
 }

@@ -127,7 +127,11 @@ class FakeProductLookupRepository implements ProductLookupRepository {
   }
 
   @override
-  Future<ScanResult> analyseLabel(String labelImagePath) async {
+  Future<ScanResult> analyseLabel(String labelImagePath) =>
+      analyseLabels(<String>[labelImagePath]);
+
+  @override
+  Future<ScanResult> analyseLabels(List<String> labelImagePaths) async {
     if (delay > Duration.zero) await Future<void>.delayed(delay);
     return result ?? scanResultFixture(id: 'scan-label-1');
   }
@@ -135,6 +139,17 @@ class FakeProductLookupRepository implements ProductLookupRepository {
   @override
   Future<ScanResult> verifyDataSide({
     required String labelImagePath,
+    required String scanId,
+    required String barcode,
+  }) => verifyDataSides(
+    labelImagePaths: <String>[labelImagePath],
+    scanId: scanId,
+    barcode: barcode,
+  );
+
+  @override
+  Future<ScanResult> verifyDataSides({
+    required List<String> labelImagePaths,
     required String scanId,
     required String barcode,
   }) async {

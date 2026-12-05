@@ -6,7 +6,7 @@ from io import BytesIO
 import json
 import logging
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -69,7 +69,7 @@ Return a single JSON object with these keys:
 - "country_of_origin": Country of origin if printed.
 - "fssai_license_number": 14-digit FSSAI license number if visible.
 - "cdsco_license_number": CDSCO / cosmetic manufacturing license number if visible.
-- "ingredients": Array of ingredient strings in label order (empty array if not visible).
+- "ingredients": ONLY extract when an explicit "Ingredients:" / "Composition:" / "Contains:" list is printed on this panel; otherwise return []. NEVER classify MRP, prices (₹, Rs, /g, /kg), dates (Mfg, Exp, Best Before, PKD), batch numbers, Net Wt, FSSAI numbers, or manufacturer names as ingredients.
 - "allergens": Array of allergen strings if stated (empty array if none).
 - "nutrition_facts": Extract the Nutrition Facts / Nutritional Information table (per 100g/100ml or per serving if shown) mapping keys ("energy_kcal", "protein_g", "carbohydrates_g", "sugars_g", "total_fat_g", "saturated_fat_g", "sodium_mg", "salt_g", "fiber_g") to numeric values, else {}.
 - "raw_ocr_text": Full plain-text transcription of all visible label text (preserving lines, including "inclusive of all taxes" if printed).
@@ -177,6 +177,12 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
             return []
         return [item for item in items if item and item.casefold() not in _EMPTY_SENTINELS]
 
+    @field_validator("ingredients", mode="after")
+    @classmethod
+    def _filter_non_ingredient_metadata(cls, value: list[str]) -> list[str]:
+        from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
+
+        return filter_ingredient_tokens(value)
     @field_validator("nutrition_facts", mode="before")
     @classmethod
     def _clean_nutrition_facts(cls, value: Any) -> dict[str, float]:
@@ -405,6 +411,92 @@ def build_vision_ocr_text(extraction: VisionLabelExtraction) -> str:
         if value:
             lines.append(f"{prefix}: {value}")
     return "\n".join(lines)
+
+
+def merge_vision_extractions(
+    extractions: Sequence[VisionLabelExtraction],
+) -> Optional[VisionLabelExtraction]:
+    """Merge multi-panel Vision extractions into one deduplicated label record."""
+    items = [item for item in extractions if item is not None]
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0]
+
+    from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
+
+    def _pick_first(attr: str) -> Optional[str]:
+        for item in items:
+            val = getattr(item, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+
+    def _pick_best_mrp() -> tuple[Optional[str], Optional[float], Optional[str]]:
+        mrps = [item.mrp for item in items if item.mrp]
+        mrp_raws = [item.mrp_raw for item in items if item.mrp_raw]
+        mrp_vals = [item.mrp_value for item in items if item.mrp_value is not None]
+        tax_mrp = next((m for m in (*mrp_raws, *mrps) if "tax" in m.casefold()), None)
+        best_mrp = tax_mrp or (mrps[0] if mrps else (mrp_raws[0] if mrp_raws else None))
+        return best_mrp, (mrp_vals[0] if mrp_vals else None), (mrp_raws[0] if mrp_raws else best_mrp)
+
+    def _pick_best_address() -> Optional[str]:
+        addrs = [item.manufacturer_address for item in items if item.manufacturer_address]
+        if not addrs:
+            return None
+        with_pin = [a for a in addrs if re.search(r"\b\d{6}\b", a)]
+        pool = with_pin or addrs
+        return max(pool, key=len)
+
+    def _pick_best_care() -> Optional[str]:
+        cares = [item.consumer_care_details for item in items if item.consumer_care_details]
+        if not cares:
+            return None
+        return max(cares, key=len)
+
+    def _pick_best_fssai() -> Optional[str]:
+        vals = [item.fssai_license_number for item in items if item.fssai_license_number]
+        valid = [v for v in vals if re.fullmatch(r"[12]\d{13}", v.strip())]
+        return valid[0] if valid else (vals[0] if vals else None)
+
+    merged_ingredients = filter_ingredient_tokens(
+        [ing for item in items for ing in item.ingredients]
+    )
+    merged_allergens = list(
+        dict.fromkeys(al for item in items for al in item.allergens if al.strip())
+    )
+    merged_nutrition: dict[str, float] = {}
+    for item in sorted(items, key=lambda x: len(x.nutrition_facts), reverse=True):
+        for k, v in item.nutrition_facts.items():
+            merged_nutrition.setdefault(k, v)
+
+    merged_raw_parts = list(
+        dict.fromkeys(item.raw_ocr_text.strip() for item in items if item.raw_ocr_text and item.raw_ocr_text.strip())
+    )
+    best_mrp, best_mrp_val, best_mrp_raw = _pick_best_mrp()
+
+    return VisionLabelExtraction(
+        product_name=_pick_first("product_name"),
+        brand=_pick_first("brand"),
+        category=_pick_first("category"),
+        mrp=best_mrp,
+        mrp_value=best_mrp_val,
+        mrp_raw=best_mrp_raw,
+        net_quantity=_pick_first("net_quantity"),
+        manufacture_date=_pick_first("manufacture_date"),
+        expiry_date=_pick_first("expiry_date"),
+        batch_number=_pick_first("batch_number"),
+        manufacturer_name=_pick_first("manufacturer_name"),
+        manufacturer_address=_pick_best_address(),
+        consumer_care_details=_pick_best_care(),
+        country_of_origin=_pick_first("country_of_origin"),
+        fssai_license_number=_pick_best_fssai(),
+        cdsco_license_number=_pick_first("cdsco_license_number"),
+        ingredients=merged_ingredients,
+        allergens=merged_allergens,
+        nutrition_facts=merged_nutrition,
+        raw_ocr_text="\n".join(merged_raw_parts) or None,
+    )
 
 
 async def _call_vision_model_async(

@@ -21,6 +21,54 @@ class HazardEntry(BaseModel):
     source_url: str | None = None
 
 
+_NON_INGREDIENT_PATTERNS = (
+    re.compile(r"₹|\b(?:M\.?\s*R\.?\s*P|Rs\.?|INR)\b", re.I),
+    re.compile(r"/\s*(?:g|gm|gms|kg|ml|l|ltr|pack|unit|pc|pcs)\b", re.I),
+    re.compile(
+        r"\b(?:M\.?F\.?D|M\.?F\.?G|P\.?K\.?D|PACKED\s+ON|EXP(?:IRY)?|"
+        r"BEST\s+BEFORE|USE\s+BY|NET\s*(?:WT|WEIGHT|QTY|QUANTITY|VOL)|"
+        r"BATCH|B\.?\s*NO|LOT|L\.?\s*NO|FSSAI|CDSCO|LIC\.?\s*NO|"
+        r"INCL(?:USIVE)?\.?\s*(?:OF)?\s*ALL\s*TAX(?:ES)?)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:Mfd\.?\s*by|Manufactured\s+by|Marketed\s+by|Imported\s+by|"
+        r"Packed\s+by|Consumer\s*Care|Customer\s*Care)\b",
+        re.I,
+    ),
+    re.compile(r"^\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*$"),
+    re.compile(r"^\s*\d{1,2}[./-]\d{2,4}\s*$"),
+    re.compile(r"^\s*\d+(?:\.\d+)?\s*(?:g|gm|gms|kg|ml|l|ltr)?\s*$", re.I),
+)
+
+
+def is_non_ingredient_metadata(token: str) -> bool:
+    """Return True when token looks like Legal Metrology/pricing/date metadata."""
+    cleaned = token.strip()
+    if not cleaned:
+        return True
+    if any(pattern.search(cleaned) for pattern in _NON_INGREDIENT_PATTERNS):
+        return True
+    if re.search(r"\b[12]\d{13}\b", cleaned):
+        return True
+    return False
+
+
+def filter_ingredient_tokens(tokens: Sequence[str]) -> list[str]:
+    """Strip non-ingredient Legal Metrology metadata while preserving order."""
+    seen: set[str] = set()
+    cleaned_list: list[str] = []
+    for token in tokens:
+        text = re.sub(r"\s+", " ", str(token)).strip()
+        if not text or is_non_ingredient_metadata(text):
+            continue
+        key = text.casefold()
+        if key not in seen:
+            seen.add(key)
+            cleaned_list.append(text)
+    return cleaned_list
+
+
 def split_ingredients(raw_text: str | None) -> list[str]:
     if raw_text is None or not raw_text.strip():
         return []
@@ -42,7 +90,7 @@ def split_ingredients(raw_text: str | None) -> list[str]:
     tail = raw_text[start:].strip()
     if tail:
         tokens.append(tail)
-    return tokens
+    return filter_ingredient_tokens(tokens)
 
 
 def normalize_token(token: str) -> str:

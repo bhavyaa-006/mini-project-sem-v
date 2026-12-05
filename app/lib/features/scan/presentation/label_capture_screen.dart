@@ -25,16 +25,28 @@ class LabelCaptureScreen extends ConsumerWidget {
   Future<void> _pick(
     BuildContext context,
     WidgetRef ref,
-    ImageSource source,
-  ) async {
+    ImageSource source, {
+    bool append = false,
+  }) async {
     try {
+      final notifier = ref.read(labelScanProvider.notifier);
+      if (source == ImageSource.gallery) {
+        final paths = await pickAndPrepareMultipleLabelImages(maxImages: 4);
+        if (paths.isEmpty) return;
+        if (append) {
+          await notifier.addImages(paths);
+        } else {
+          await notifier.selectImages(paths);
+        }
+        return;
+      }
       final preparedPath = await pickAndPrepareLabelImage(source);
       if (preparedPath == null) return;
-
-      final selected = await ref
-          .read(labelScanProvider.notifier)
-          .selectImage(preparedPath);
-      if (!selected) return;
+      if (append) {
+        await notifier.addImages(<String>[preparedPath]);
+      } else {
+        await notifier.selectImage(preparedPath);
+      }
     } catch (_) {
       if (!context.mounted) return;
       ref
@@ -100,7 +112,13 @@ class LabelCaptureScreen extends ConsumerWidget {
                       : state.status == LabelScanStatus.selected ||
                             state.status == LabelScanStatus.success
                       ? _PreviewView(
-                          imagePath: state.imagePath!,
+                          imagePaths: state.imagePaths,
+                          onAddCamera: () =>
+                              _pick(context, ref, ImageSource.camera, append: true),
+                          onAddGallery: () =>
+                              _pick(context, ref, ImageSource.gallery, append: true),
+                          onRemoveAt: (index) =>
+                              ref.read(labelScanProvider.notifier).removeImageAt(index),
                           onRetake: () =>
                               ref.read(labelScanProvider.notifier).reset(),
                           onAnalyse: () => _analyse(context, ref),
@@ -132,10 +150,10 @@ class _CaptureChoiceView extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text('Choose a label photo', style: AppTypography.headline),
+        Text('Choose label photos', style: AppTypography.headline),
         const SizedBox(height: AppSpacing.xs),
         Text(
-          'Capture the full ingredient and legal-information area.',
+          'Select 1–4 photos covering ingredients, nutrition table, and MRP/expiry panels',
           style: AppTypography.bodySmall,
         ),
         const SizedBox(height: AppSpacing.lg),
@@ -143,8 +161,8 @@ class _CaptureChoiceView extends StatelessWidget {
           onTap: onCamera,
           child: const _CaptureOption(
             icon: Icons.photo_camera_outlined,
-            title: 'Take photo',
-            explanation: 'Use the camera for a new label photo',
+            title: 'Take photos (up to 4)',
+            explanation: 'Use the camera to snap one or more label panels',
           ),
         ),
         const SizedBox(height: AppSpacing.md),
@@ -152,8 +170,8 @@ class _CaptureChoiceView extends StatelessWidget {
           onTap: onGallery,
           child: const _CaptureOption(
             icon: Icons.photo_library_outlined,
-            title: 'Choose from gallery',
-            explanation: 'Select an existing clear label photo',
+            title: 'Choose from gallery (1–4)',
+            explanation: 'Select multiple label panels in one go',
           ),
         ),
         const SizedBox(height: AppSpacing.lg),
@@ -256,38 +274,118 @@ class _Tip extends StatelessWidget {
 
 class _PreviewView extends StatelessWidget {
   const _PreviewView({
-    required this.imagePath,
+    required this.imagePaths,
+    required this.onAddCamera,
+    required this.onAddGallery,
+    required this.onRemoveAt,
     required this.onRetake,
     required this.onAnalyse,
   });
 
-  final String imagePath;
+  final List<String> imagePaths;
+  final VoidCallback onAddCamera;
+  final VoidCallback onAddGallery;
+  final ValueChanged<int> onRemoveAt;
   final VoidCallback onRetake;
   final VoidCallback onAnalyse;
 
   @override
   Widget build(BuildContext context) {
+    final canAddMore = imagePaths.length < LabelScanNotifier.maxPanels;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Text('Label preview', style: AppTypography.headline),
+        Text(
+          'Label preview (${imagePaths.length}/${LabelScanNotifier.maxPanels})',
+          style: AppTypography.headline,
+        ),
+        const SizedBox(height: AppSpacing.xs),
+        Text(
+          'Select 1–4 photos covering ingredients, nutrition table, and MRP/expiry panels',
+          style: AppTypography.bodySmall,
+        ),
         const SizedBox(height: AppSpacing.md),
         ClipRRect(
           borderRadius: BorderRadius.circular(AppRadius.lg),
           child: AspectRatio(
             aspectRatio: 4 / 3,
-            child: Image.file(File(imagePath), fit: BoxFit.cover),
+            child: Image.file(File(imagePaths.first), fit: BoxFit.cover),
           ),
         ),
+        if (imagePaths.length > 1 || canAddMore) ...<Widget>[
+          const SizedBox(height: AppSpacing.sm),
+          SizedBox(
+            height: 82,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: imagePaths.length,
+              separatorBuilder: (_, _) => const SizedBox(width: AppSpacing.xs),
+              itemBuilder: (context, index) => Stack(
+                children: <Widget>[
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    child: Image.file(
+                      File(imagePaths[index]),
+                      width: 82,
+                      height: 82,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                  Positioned(
+                    top: 2,
+                    right: 2,
+                    child: InkWell(
+                      onTap: () => onRemoveAt(index),
+                      child: Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: const BoxDecoration(
+                          color: Colors.black54,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.close,
+                          size: 14,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+        if (canAddMore) ...<Widget>[
+          const SizedBox(height: AppSpacing.sm),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SecondaryButton(
+                  label: 'Add Camera',
+                  icon: Icons.photo_camera_outlined,
+                  onPressed: onAddCamera,
+                ),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(
+                child: SecondaryButton(
+                  label: 'Add Gallery',
+                  icon: Icons.photo_library_outlined,
+                  onPressed: onAddGallery,
+                ),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: AppSpacing.md),
         PrimaryButton(
-          label: 'Upload / Analyze',
+          label: 'Upload All Sides (${imagePaths.length})',
           icon: Icons.auto_awesome_outlined,
           onPressed: onAnalyse,
         ),
         const SizedBox(height: AppSpacing.sm),
         SecondaryButton(
-          label: 'Retake',
+          label: 'Retake All',
           icon: Icons.refresh,
           onPressed: onRetake,
         ),
