@@ -451,7 +451,7 @@ export const FeatureShowcaseCards: React.FC<{
                 onClick={() => onSelectProduct(mockFoodProduct)}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#27AE60] hover:bg-[#1E8449] text-white shadow-sm transition-all active:scale-[0.98]"
               >
-                <span>Inspect Amul Taaza Food Sample</span>
+                <span>Inspect Amul Taaza Food Report</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

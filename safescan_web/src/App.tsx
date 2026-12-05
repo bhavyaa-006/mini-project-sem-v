@@ -45,7 +45,6 @@ export const App: React.FC = () => {
         <div className="flex-1">
           <Routes>
             <Route path="/" element={<ProductAnalysisView />} />
-            <Route path="/scan" element={<ProductAnalysisView />} />
             <Route path="/history" element={<HistoryView />} />
             <Route path="/profile" element={<ProfileView />} />
             <Route path="/admin" element={<AdminView />} />

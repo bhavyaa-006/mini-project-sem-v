@@ -76,7 +76,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
       setSuccessMessage(
         mode === 'signin'
-          ? 'Sign in successful! Redirecting to inspection scanner...'
+          ? 'Sign in successful! Redirecting to product search…'
           : 'Account created successfully! Welcome to SafeScan & PackCheck AI.'
       );
 
@@ -297,7 +297,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
               ) : (
                 <>
                   <UserPlus className="w-4 h-4" />
-                  <span>Create Account &amp; Start Scanning</span>
+                  <span>Create Account &amp; Start Searching</span>
                 </>
               )}
             </button>
@@ -313,7 +313,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         <p className="mt-4 text-center text-xs text-neutral-500">
           Want to test without signing in?{' '}
           <Link to="/" className="font-bold text-[#1E8449] hover:underline">
-            Use instant demo scanner →
+            Use instant demo search →
           </Link>
         </p>
       </div>

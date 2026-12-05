@@ -71,6 +71,62 @@ const delay = (ms: number = 300) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Search products by name, brand, barcode, or ingredient keyword.
+ *
+ * Request shape (POST /api/v1/search):
+ * {
+ *   query: string;          // free-text: product name, brand, barcode (EAN-8/13),
+ *                           // ingredient name, or INS code (e.g. "INS 102")
+ *   category?: 'food' | 'cosmetic';  // optional filter
+ *   page?: number;          // pagination, default 1
+ *   limit?: number;         // results per page, default 20
+ * }
+ *
+ * Response shape (200 OK):
+ * {
+ *   success: boolean;
+ *   data: ProductAnalysis[];
+ *   total: number;
+ *   page: number;
+ *   message?: string;
+ *   timestamp: string;
+ * }
+ *
+ * Single-product lookup shape (GET /api/v1/products/:queryOrId):
+ * Response: ProductAnalysis (the full record)
+ */
+export async function searchProducts(
+  query: string,
+  category?: 'food' | 'cosmetic'
+): Promise<ProductAnalysis[]> {
+  if (!isMockEnabled()) {
+    try {
+      const response = await apiClient.post<{ data: ProductAnalysis[] }>(
+        '/api/v1/search',
+        { query, category }
+      );
+      return response.data.data;
+    } catch (err) {
+      console.warn('[SafeScan API] Search fell back to mock data:', err);
+    }
+  }
+
+  await delay(300);
+  const q = query.toLowerCase().trim();
+  const results = mockProducts.filter((p) => {
+    const matchesCategory = !category || p.category === category;
+    const matchesQuery =
+      p.name.toLowerCase().includes(q) ||
+      p.brand.toLowerCase().includes(q) ||
+      (p.barcode?.includes(q) ?? false) ||
+      p.flaggedIngredients.some((i) => i.name.toLowerCase().includes(q)) ||
+      (p.ingredientsText?.toLowerCase().includes(q) ?? false);
+    return matchesCategory && matchesQuery;
+  });
+  return results.length > 0 ? results : mockProducts;
+}
+
+/**
  * Retrieve product analysis by ID, barcode, or category keyword
  */
 export async function getProductAnalysis(

@@ -222,7 +222,7 @@ export const ProfileView: React.FC = () => {
               </span>
             ) : (
               <span className="text-xs text-neutral-400">
-                Changes apply immediately to live scanner OCR checks.
+              Changes apply immediately to live product search and ingredient checks.
               </span>
             )}
 

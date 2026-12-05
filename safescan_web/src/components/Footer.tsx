@@ -78,7 +78,7 @@ export const Footer: React.FC = () => {
                 </li>
                 <li>
                   <Link to="/" className="hover:text-[#1E8449] transition-colors">
-                    Label Photo OCR
+                    Ingredient Search
                   </Link>
                 </li>
                 <li>

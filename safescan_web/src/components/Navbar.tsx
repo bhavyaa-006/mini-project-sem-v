@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
-  ScanLine,
+  Search,
   History,
   User,
   ShieldCheck,
@@ -28,7 +28,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const location = useLocation();
 
   const navItems = [
-    { label: 'Scan', path: '/', icon: ScanLine },
+    { label: 'Search', path: '/', icon: Search },
     { label: 'History', path: '/history', icon: History },
     { label: 'Profile', path: '/profile', icon: User },
     { label: 'Admin', path: '/admin', icon: ShieldCheck },

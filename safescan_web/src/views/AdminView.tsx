@@ -458,7 +458,7 @@ export const AdminView: React.FC = () => {
             <span>Legal Metrology (Packaged Commodities) Rules 2011 - Rule 6 Checklist</span>
           </h3>
           <p className="text-xs text-neutral-500 mt-0.5">
-            Automated OCR rule validation pipeline enforced on every camera upload.
+            Automated validation pipeline enforced on every product search and label analysis.
           </p>
         </div>
 
