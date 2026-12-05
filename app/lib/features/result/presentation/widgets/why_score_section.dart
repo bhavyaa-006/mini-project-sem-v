@@ -5,12 +5,18 @@ import '../../../../core/theme/app_radius.dart';
 import '../../../../core/theme/app_spacing.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../shared/widgets/app_card.dart';
+import '../../data/models/product.dart';
 import '../../data/models/safety_models.dart';
 
 class WhyScoreSection extends StatefulWidget {
-  const WhyScoreSection({required this.explanation, super.key});
+  const WhyScoreSection({
+    required this.explanation,
+    this.category,
+    super.key,
+  });
 
   final ScoreExplanation explanation;
+  final ProductCategory? category;
 
   @override
   State<WhyScoreSection> createState() => _WhyScoreSectionState();
@@ -21,6 +27,12 @@ class _WhyScoreSectionState extends State<WhyScoreSection> {
 
   @override
   Widget build(BuildContext context) {
+    final subtitle = switch (widget.category) {
+      ProductCategory.cosmetic => 'Automated CDSCO & INCI formulation breakdown',
+      ProductCategory.food => 'Automated FSSAI & nutrition breakdown',
+      _ => 'Automated FSSAI / CDSCO & nutrition breakdown',
+    };
+
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -37,7 +49,7 @@ class _WhyScoreSectionState extends State<WhyScoreSection> {
                     children: <Widget>[
                       Text('Why this score?', style: AppTypography.title),
                       Text(
-                        'Automated FSSAI / CDSCO & nutrition breakdown',
+                        subtitle,
                         style: AppTypography.bodySmall,
                       ),
                     ],

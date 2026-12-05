@@ -56,11 +56,21 @@ class ScanResult {
   final String? source;
   final List<String> sourceUrls;
 
+  String? get productType => switch (product.category) {
+    ProductCategory.food => 'food',
+    ProductCategory.cosmetic => 'cosmetics',
+    ProductCategory.unknown => null,
+  };
+
   factory ScanResult.fromJson(Map<String, dynamic> json) {
     final productId = json['id']?.toString();
-    final category = switch (json['category']?.toString().toLowerCase()) {
+    final rawType = (json['product_type'] ?? json['category'])
+        ?.toString()
+        .trim()
+        .toLowerCase();
+    final category = switch (rawType) {
       'food' => ProductCategory.food,
-      'cosmetic' => ProductCategory.cosmetic,
+      'cosmetic' || 'cosmetics' => ProductCategory.cosmetic,
       _ => ProductCategory.unknown,
     };
     final rawScore = json['score'];
@@ -153,7 +163,9 @@ class ScanResult {
           : score > 0
           ? SafetyClassification.flagged
           : SafetyClassification.unknown,
-      nutriScore: nutriScore.isEmpty ? null : nutriScore.first,
+      nutriScore: category == ProductCategory.cosmetic || nutriScore.isEmpty
+          ? null
+          : nutriScore.first,
       cosmeticSafetyScore:
           category == ProductCategory.cosmetic &&
               ((json['safety_score'] as num?) ?? score) != null
@@ -180,7 +192,9 @@ class ScanResult {
       packVerified: json['pack_verified'] as bool?,
       positivePoints: verifiedItems,
       negativePoints: uncertainItems,
-      nutritionFacts: _numberMap(json['nutrition_facts']),
+      nutritionFacts: category == ProductCategory.cosmetic
+          ? const <String, double>{}
+          : _numberMap(json['nutrition_facts']),
       alternatives: alternatives,
       source: json['source']?.toString(),
       sourceUrls: _stringList(json['source_urls']),
@@ -194,6 +208,7 @@ class ScanResult {
     'name': product.name,
     'brand': product.brand,
     'category': product.category.name,
+    'product_type': productType,
     'score': overallSafetyScore,
     'rating_tier': ratingTier,
     'rating_label': ratingLabel,

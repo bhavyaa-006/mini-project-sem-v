@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 import math
-from typing import Any, Literal
+import re
+from typing import Any, Literal, Sequence
 
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens, split_ingredients
 from safescan_engines.schemas import NormalizedProduct, NutrientProfile, ProductDomain
@@ -16,8 +17,10 @@ COSMETIC_TAG_KEYWORDS = (
     "hair-care",
     "haircare",
     "body-care",
+    "body-wash",
     "personal-care",
     "shampoo",
+    "conditioner",
     "soap",
     "lotion",
     "creams",
@@ -25,7 +28,9 @@ COSMETIC_TAG_KEYWORDS = (
     "moisturizer",
     "moisturiser",
     "face-wash",
+    "cleanser",
     "sunscreen",
+    "serum",
     "deodorant",
     "makeup",
     "perfume",
@@ -34,6 +39,76 @@ COSMETIC_TAG_KEYWORDS = (
     "hygiene",
     "beauty",
 )
+
+_COSMETIC_STRONG_CUES_RE = re.compile(
+    r"\b(?:"
+    r"sodium\s+laureth\s+sulfate|sodium\s+lauryl\s+sulfate|"
+    r"cetyl\s+alcohol|cetearyl\s+alcohol|niacinamide|salicylic\s+acid|"
+    r"[a-z]*parabens?|parfum|fragrance|cdsco|spf\s*\d*|"
+    r"shampoo|conditioner|moisturi[sz]er|cleanser|"
+    r"face[\s\-]*wash|body[\s\-]*wash|sunscreen|serum|lotion|soap"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AQUA_TOKEN_RE = re.compile(r"\baqua\b", re.IGNORECASE)
+_INCI_CO_CUES_RE = re.compile(
+    r"\b(?:glycerin|glycerine|phenoxyethanol|dimethicone|"
+    r"cocamidopropyl\s+betaine|panthenol|carbomer|butylene\s+glycol)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_product_type(value: object) -> Literal["food", "cosmetics"] | None:
+    """Normalize internal or external category labels to 'food' or 'cosmetics'."""
+    if not isinstance(value, str):
+        return None
+    low = value.strip().casefold()
+    if low in {"cosmetic", "cosmetics", "personal care", "skincare", "haircare"}:
+        return "cosmetics"
+    if low in {"food", "foods", "beverage", "beverages", "snack", "snacks"}:
+        return "food"
+    return None
+
+
+def is_cosmetic_product(
+    *,
+    source: object = None,
+    product_name: object = None,
+    ingredients_text: object = None,
+    ingredients: Sequence[str] = (),
+    raw_text: object = None,
+    cdsco_license: object = None,
+    tags: object = None,
+) -> bool:
+    """Deterministically detect cosmetics across DB provenance, tags, product names, and INCI."""
+    if isinstance(source, str) and source.strip().casefold() in {"obf", "openbeautyfacts"}:
+        return True
+    if isinstance(cdsco_license, str) and cdsco_license.strip():
+        return True
+
+    tag_parts: list[str] = []
+    if isinstance(tags, str):
+        tag_parts.append(tags.casefold())
+    elif isinstance(tags, (list, tuple, set)):
+        tag_parts.extend(str(t).casefold() for t in tags)
+    joined_tags = " ".join(tag_parts)
+    if any(kw in joined_tags for kw in COSMETIC_TAG_KEYWORDS):
+        return True
+
+    text_chunks = [
+        str(part)
+        for part in (product_name, ingredients_text, raw_text, *ingredients)
+        if part is not None and str(part).strip()
+    ]
+    combined = " ".join(text_chunks)
+    if not combined:
+        return False
+    if _COSMETIC_STRONG_CUES_RE.search(combined):
+        return True
+    if _AQUA_TOKEN_RE.search(combined) and _INCI_CO_CUES_RE.search(combined):
+        return True
+    return False
 
 
 def _safe_float(value: object) -> float | None:

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from safescan_engines.data_sources.normalizer import (
     merge_product_records,
     normalize_nutrition_units,
+    normalize_product_type,
 )
 from safescan_engines.health.ingredient_matcher import (
     filter_ingredient_tokens,
@@ -564,6 +565,9 @@ def update_existing_scan_analysis(
                 else (previous.rating_label or response.rating_label)
             )
             merged_category = previous.category or response.category
+            if merged_category == "cosmetic":
+                merged_nutri_score = None
+                merged_nutrition = {}
             base_negatives = list(dict.fromkeys(response.negative_points))
             if (
                 merged_category == "food"
@@ -603,6 +607,7 @@ def update_existing_scan_analysis(
                     "name": previous.name or response.name,
                     "brand": previous.brand or response.brand,
                     "category": merged_category,
+                    "product_type": normalize_product_type(merged_category),
                     "image_url": previous.image_url or response.image_url,
                     "quantity": previous.quantity or response.quantity,
                     "categories_tags": previous.categories_tags or response.categories_tags,

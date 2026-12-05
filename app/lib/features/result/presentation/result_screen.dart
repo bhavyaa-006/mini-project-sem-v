@@ -334,9 +334,13 @@ class _ResultDataView extends StatelessWidget {
             flexibleSpace: LayoutBuilder(
               builder: (context, constraints) {
                 final topPadding = MediaQuery.paddingOf(context).top;
-                final isCollapsed =
-                    constraints.biggest.height <=
-                    topPadding + kToolbarHeight + 24;
+                final maxHeight = topPadding + 196;
+                final minHeight = topPadding + kToolbarHeight;
+                final collapseRatio =
+                    ((constraints.biggest.height - minHeight) /
+                            (maxHeight - minHeight))
+                        .clamp(0.0, 1.0);
+                final isCollapsed = collapseRatio <= 0.25;
                 return FlexibleSpaceBar(
                   collapseMode: CollapseMode.pin,
                   titlePadding: const EdgeInsets.only(
@@ -344,16 +348,18 @@ class _ResultDataView extends StatelessWidget {
                     right: 16,
                     bottom: 14,
                   ),
-                  title: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 150),
-                    opacity: isCollapsed ? 1.0 : 0.0,
-                    child: Text(
-                      result.product.name.isNotEmpty
-                          ? result.product.name
-                          : 'Label Scan Result',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTypography.title,
+                  title: IgnorePointer(
+                    child: AnimatedOpacity(
+                      duration: const Duration(milliseconds: 150),
+                      opacity: isCollapsed ? 1.0 : 0.0,
+                      child: Text(
+                        result.product.name.isNotEmpty
+                            ? result.product.name
+                            : 'Label Scan Result',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.title,
+                      ),
                     ),
                   ),
                   background: DecoratedBox(
@@ -362,10 +368,19 @@ class _ResultDataView extends StatelessWidget {
                     ),
                     child: SafeArea(
                       bottom: false,
-                      child: Center(
-                        child: ProductImage(
-                          imageUrl: result.product.imageUrl,
-                          size: 112,
+                      child: Opacity(
+                        opacity: collapseRatio,
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.only(
+                              top: AppSpacing.sm,
+                              bottom: AppSpacing.md,
+                            ),
+                            child: ProductImage(
+                              imageUrl: result.product.imageUrl,
+                              size: 112,
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -392,31 +407,38 @@ class _ResultDataView extends StatelessWidget {
                           _ProductIdentity(result: result),
                           const SizedBox(height: AppSpacing.md),
                           _SafetySection(result: result),
-                          const SizedBox(height: AppSpacing.md),
-                          if (result.product.category == ProductCategory.food)
-                            _FoodScoreSection(result: result)
-                          else if (result.product.category ==
-                              ProductCategory.cosmetic)
-                            _CosmeticScoreSection(result: result),
-                          const SizedBox(height: AppSpacing.md),
-                          if (result.alternatives.isNotEmpty) ...<Widget>[
-                            _AlternativesSection(result: result),
+                          if (result.product.category ==
+                              ProductCategory.food) ...<Widget>[
                             const SizedBox(height: AppSpacing.md),
+                            _FoodScoreSection(result: result),
+                          ] else if (result.product.category ==
+                              ProductCategory.cosmetic) ...<Widget>[
+                            const SizedBox(height: AppSpacing.md),
+                            _CosmeticScoreSection(result: result),
                           ],
+                          if (result.alternatives.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: AppSpacing.md),
+                            _AlternativesSection(result: result),
+                          ],
+                          const SizedBox(height: AppSpacing.md),
                           _WarningSection(result: result),
-                          const SizedBox(height: AppSpacing.lg),
+                          const SizedBox(height: AppSpacing.md),
                           _ActionBar(result: result),
-                          const SizedBox(height: AppSpacing.lg),
+                          const SizedBox(height: AppSpacing.md),
                           LegalMetrologyCard(
                             legal: result.legalMetrology,
+                            category: result.product.category,
                             barcodeOnly: result.product.barcode.isNotEmpty,
                             onUpload: onUploadDataSide,
                             isUploading: isUploadingDataSide,
                             onConfirmField: onConfirmLegalField,
                             isConfirmingField: isConfirmingLegalField,
                           ),
-                          const SizedBox(height: AppSpacing.lg),
-                          WhyScoreSection(explanation: result.explanation),
+                          const SizedBox(height: AppSpacing.md),
+                          WhyScoreSection(
+                            explanation: result.explanation,
+                            category: result.product.category,
+                          ),
                           const SizedBox(height: AppSpacing.md),
                           VerifiedUncertainSection(
                             explanation: result.explanation,
@@ -425,6 +447,7 @@ class _ResultDataView extends StatelessWidget {
                           IngredientSummaryCard(
                             ingredients: result.ingredients,
                             productId: result.id,
+                            category: result.product.category,
                           ),
                           const SizedBox(height: AppSpacing.md),
                           const _Disclaimer(),
@@ -481,11 +504,26 @@ class _ProductIdentity extends StatelessWidget {
                 color: AppColors.mint,
                 borderRadius: BorderRadius.circular(AppRadius.pill),
               ),
-              child: Text(switch (result.product.category) {
-                ProductCategory.food => 'Food',
-                ProductCategory.cosmetic => 'Cosmetic',
-                ProductCategory.unknown => 'Category not identified',
-              }, style: AppTypography.label.copyWith(color: AppColors.primary)),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    switch (result.product.category) {
+                      ProductCategory.food => Icons.restaurant_outlined,
+                      ProductCategory.cosmetic => Icons.spa_outlined,
+                      ProductCategory.unknown => Icons.help_outline,
+                    },
+                    size: 14,
+                    color: AppColors.primary,
+                  ),
+                  const SizedBox(width: AppSpacing.xs),
+                  Text(switch (result.product.category) {
+                    ProductCategory.food => 'Food',
+                    ProductCategory.cosmetic => 'Cosmetics',
+                    ProductCategory.unknown => 'Category not identified',
+                  }, style: AppTypography.label.copyWith(color: AppColors.primary)),
+                ],
+              ),
             ),
             if (result.source == 'web_search')
               _WebSearchProvenanceBadge(sourceUrls: result.sourceUrls),
@@ -585,6 +623,7 @@ class _SafetySection extends StatelessWidget {
             score: result.overallSafetyScore,
             label: 'Safety score',
           );
+          final summaryBullets = _splitSummaryBullets(summary);
           final details = Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -593,7 +632,11 @@ class _SafetySection extends StatelessWidget {
               const SizedBox(height: AppSpacing.sm),
               StatusBadge(status: status),
               const SizedBox(height: AppSpacing.sm),
-              Text(summary, style: AppTypography.bodySmall),
+              for (var i = 0; i < summaryBullets.length; i++) ...<Widget>[
+                _SummaryBulletRow(text: summaryBullets[i]),
+                if (i < summaryBullets.length - 1)
+                  const SizedBox(height: AppSpacing.xs),
+              ],
             ],
           );
 
@@ -764,29 +807,214 @@ class _CosmeticScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final score = result.cosmeticSafetyScore?.value;
-    if (score == null) return const SizedBox.shrink();
+    final score = result.cosmeticSafetyScore?.value ?? result.overallSafetyScore;
+    final attentionInci = result.ingredients
+        .where(
+          (item) =>
+              item.classification == SafetyClassification.flagged ||
+              item.classification == SafetyClassification.needsAttention,
+        )
+        .toList(growable: false);
+    final complianceSummary = result.legalMetrology.isCompliant
+        ? 'CDSCO & Legal Metrology: Mandatory pack declarations verified.'
+        : 'CDSCO & Legal Metrology: ${result.legalMetrology.mandatoryDeclarations.length} declaration(s) flagged or awaiting label verification.';
 
-    return AppCard(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        if (score != null) ...<Widget>[
+          AppCard(
+            child: Row(
+              children: <Widget>[
+                ScoreRing(score: score, label: 'Cosmetic'),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('Cosmetic Safety Score', style: AppTypography.title),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        '$score out of 100 — based on INCI formulation and cosmetic safety analysis.',
+                        style: AppTypography.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: AppSpacing.md),
+        ],
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  const Icon(
+                    Icons.spa_outlined,
+                    size: 20,
+                    color: AppColors.primary,
+                  ),
+                  const SizedBox(width: AppSpacing.sm),
+                  Expanded(
+                    child: Text(
+                      'Formulation & Skin/Hair Safety',
+                      style: AppTypography.title,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              if (result.flaggedIngredients.isEmpty && attentionInci.isEmpty)
+                Text(
+                  result.ingredients.isEmpty
+                      ? 'No INCI ingredient list available yet — scan the ingredients panel to inspect sulfates, parabens, or allergens.'
+                      : 'No flagged or irritant INCI ingredients detected across ${result.ingredients.length} listed ingredient(s).',
+                  style: AppTypography.bodySmall,
+                )
+              else ...<Widget>[
+                for (final flag in result.flaggedIngredients)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                    child: _InciAlertRow(
+                      name: flag.name,
+                      detail: flag.reason,
+                      isHigh: flag.hazardLevel.toLowerCase() == 'high',
+                    ),
+                  ),
+                for (final ing in attentionInci)
+                  if (!result.flaggedIngredients.any(
+                    (f) => f.name.toLowerCase() == ing.name.toLowerCase(),
+                  ))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                      child: _InciAlertRow(
+                        name: ing.name,
+                        detail: ing.concerns.isNotEmpty
+                            ? ing.concerns.first
+                            : (ing.warnings.isNotEmpty
+                                  ? ing.warnings.first
+                                  : 'Review for skin or hair sensitivity.'),
+                        isHigh: ing.classification == SafetyClassification.flagged,
+                      ),
+                    ),
+              ],
+              const SizedBox(height: AppSpacing.sm),
+              _SummaryBulletRow(text: complianceSummary),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _InciAlertRow extends StatelessWidget {
+  const _InciAlertRow({
+    required this.name,
+    required this.detail,
+    required this.isHigh,
+  });
+
+  final String name;
+  final String detail;
+  final bool isHigh;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = isHigh ? AppColors.danger : AppColors.warning;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppSpacing.sm),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          ScoreRing(score: score, label: 'Cosmetic'),
-          const SizedBox(width: AppSpacing.md),
+          Icon(
+            isHigh ? Icons.error_outline : Icons.warning_amber_rounded,
+            size: 16,
+            color: color,
+          ),
+          const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('Cosmetic Safety Score', style: AppTypography.title),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  '$score out of 100 — based on ingredient and cosmetic safety analysis.',
-                  style: AppTypography.bodySmall,
-                ),
+                Text(name, style: AppTypography.label),
+                if (detail.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(detail, style: AppTypography.bodySmall),
+                ],
               ],
             ),
           ),
         ],
       ),
+    );
+  }
+}
+
+List<String> _splitSummaryBullets(String summary) {
+  final cleaned = summary.trim();
+  if (cleaned.isEmpty) return const <String>[];
+  final rawParts = cleaned.split(RegExp(r'\n+|(?<=[.!?])\s+(?=[A-Z0-9])'));
+  final seen = <String>{};
+  final bullets = <String>[];
+  for (final part in rawParts) {
+    final item = part.trim();
+    if (item.isEmpty) continue;
+    final key = item.toLowerCase();
+    if (seen.add(key)) {
+      bullets.add(item);
+    }
+  }
+  return bullets.isEmpty ? <String>[cleaned] : bullets;
+}
+
+class _SummaryBulletRow extends StatelessWidget {
+  const _SummaryBulletRow({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final lower = text.toLowerCase();
+    final isAlert =
+        lower.contains('alert') ||
+        lower.contains('flagged') ||
+        lower.contains('failed') ||
+        lower.contains('high ');
+    final isPositive =
+        lower.contains('compliant') ||
+        lower.contains('safe') ||
+        lower.contains('nutri-score a') ||
+        lower.contains('nutri-score b');
+    final icon = isAlert
+        ? Icons.warning_amber_rounded
+        : isPositive
+        ? Icons.check_circle_outline
+        : Icons.info_outline;
+    final color = isAlert
+        ? AppColors.warning
+        : isPositive
+        ? AppColors.success
+        : AppColors.primary;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, size: 15, color: color),
+        ),
+        const SizedBox(width: AppSpacing.xs),
+        Expanded(child: Text(text, style: AppTypography.bodySmall)),
+      ],
     );
   }
 }

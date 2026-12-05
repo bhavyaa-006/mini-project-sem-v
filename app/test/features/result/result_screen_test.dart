@@ -2,7 +2,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:safescan_app/features/profile/providers/profile_provider.dart';
-import 'package:safescan_app/features/result/data/models/product.dart';
 import 'package:safescan_app/features/result/data/models/safety_models.dart';
 import 'package:safescan_app/features/result/data/models/scan_result.dart';
 import 'package:safescan_app/features/result/presentation/result_screen.dart';
@@ -32,18 +31,44 @@ void main() {
 
     await tester.pumpAndSettle();
 
+    expect(find.text('Food'), findsOneWidget);
     expect(find.text('Nutri-Score'), findsOneWidget);
     expect(find.byType(NutriScoreBadge), findsOneWidget);
+    expect(find.text('Ingredients & Additives'), findsOneWidget);
+    expect(find.text('FSSAI & Legal Metrology'), findsOneWidget);
     expect(find.text('Cosmetic Safety Score'), findsNothing);
+    expect(find.text('Formulation & Skin/Hair Safety'), findsNothing);
   });
 
   testWidgets(
     'Cosmetic result shows Cosmetic Safety Score and not Nutri-Score',
     (tester) async {
-      final result = scanResultFixture(
-        id: 'cosmetic-result',
-        category: ProductCategory.cosmetic,
-      );
+      final result = ScanResult.fromJson(<String, dynamic>{
+        'scan_id': 'cosmetic-result',
+        'id': 'cos-prod-1',
+        'barcode': '8901234567001',
+        'name': 'Gentle Barrier Cleanser',
+        'brand': 'DermCare',
+        'product_type': 'cosmetics',
+        'category': 'cosmetic',
+        'score': 72,
+        'safety_score': 72,
+        'summary': 'Cosmetic Safety Score: 72/100 (Fair). Review fragrance sensitivity.',
+        'ingredients_list': <String>['Aqua', 'Glycerin', 'Parfum'],
+        'flagged_ingredients': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': 'Parfum',
+            'hazard_level': 'moderate',
+            'reason': 'Potential skin sensitizer.',
+          },
+        ],
+        'legal_metrology': <String, dynamic>{
+          'compliant': true,
+          'mandatory_declarations': <String>['MRP', 'Net quantity'],
+          'field_statuses': <String, dynamic>{},
+        },
+        'nutrition_facts': <String, dynamic>{'energy_kcal': 100.0},
+      });
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -62,9 +87,16 @@ void main() {
 
       await tester.pumpAndSettle();
 
+      expect(find.text('Cosmetics'), findsOneWidget);
       expect(find.text('Cosmetic Safety Score'), findsOneWidget);
+      expect(find.text('Formulation & Skin/Hair Safety'), findsOneWidget);
+      expect(find.text('Potential skin sensitizer.'), findsOneWidget);
+      expect(find.text('CDSCO & Legal Metrology'), findsOneWidget);
+      expect(find.text('INCI Ingredients'), findsOneWidget);
       expect(find.byType(ScoreRing), findsWidgets);
       expect(find.text('Nutri-Score'), findsNothing);
+      expect(find.text('Nutrition per 100 g'), findsNothing);
+      expect(find.text('FSSAI license'), findsNothing);
     },
   );
 

@@ -8,7 +8,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 import httpx
 
-from safescan_engines.data_sources.normalizer import merge_product_records
+from safescan_engines.data_sources.normalizer import (
+    is_cosmetic_product,
+    merge_product_records,
+)
 
 OFF_BASE = "https://world.openfoodfacts.org/api/v2/product"
 OBF_BASE = "https://world.openbeautyfacts.org/api/v2/product"
@@ -66,22 +69,30 @@ def infer_product_category(
     requested_category: Optional[str] = "auto",
 ) -> str:
     """Detect whether a barcode record belongs to cosmetics or food."""
-    if source_db == "obf":
-        return "cosmetic"
-
     chunks: list[str] = []
     tags = raw.get("categories_tags")
     if isinstance(tags, (list, tuple)):
         chunks.extend(str(tag) for tag in tags)
     elif isinstance(tags, str):
         chunks.append(tags)
-    for key in ("categories", "category", "product_category", "_safescan_inferred_category"):
+    for key in (
+        "categories",
+        "category",
+        "product_category",
+        "product_type",
+        "_safescan_inferred_category",
+    ):
         val = raw.get(key)
-        if isinstance(val, str):
+        if isinstance(val, str) and val.strip():
             chunks.append(val)
 
     combined = " ".join(chunks).casefold()
-    if any(keyword in combined for keyword in COSMETIC_TAG_KEYWORDS):
+    if is_cosmetic_product(
+        source=source_db or raw.get(SOURCE_KEY),
+        product_name=raw.get("product_name") or raw.get("product_name_en"),
+        ingredients_text=raw.get("ingredients_text") or raw.get("ingredients_text_en"),
+        tags=[*chunks, *(k for k in COSMETIC_TAG_KEYWORDS if k in combined)],
+    ) or any(keyword in combined for keyword in COSMETIC_TAG_KEYWORDS):
         return "cosmetic"
 
     req_norm = normalize_category_value(requested_category)

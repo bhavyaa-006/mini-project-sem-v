@@ -7,11 +7,13 @@ import '../../../../core/theme/app_typography.dart';
 import '../../../../shared/widgets/app_card.dart';
 import '../../../../shared/widgets/primary_button.dart';
 import '../../../../shared/widgets/status_badge.dart';
+import '../../data/models/product.dart';
 import '../../data/models/safety_models.dart';
 
 class LegalMetrologyCard extends StatelessWidget {
   const LegalMetrologyCard({
     required this.legal,
+    this.category,
     this.barcodeOnly = false,
     this.onUpload,
     this.isUploading = false,
@@ -21,6 +23,7 @@ class LegalMetrologyCard extends StatelessWidget {
   });
 
   final LegalMetrologyInfo legal;
+  final ProductCategory? category;
   final bool barcodeOnly;
   final VoidCallback? onUpload;
   final bool isUploading;
@@ -80,10 +83,14 @@ class LegalMetrologyCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isCosmetic = category == ProductCategory.cosmetic;
     final values = <String, (String, String?)>{
       'MRP': ('mrp', legal.mrp),
       'Net quantity': ('net_quantity', legal.netQuantity),
-      'Manufacturer': ('manufacturer_name', legal.manufacturer),
+      if (isCosmetic)
+        'Manufacturer / Importer': ('manufacturer_name', legal.manufacturer)
+      else
+        'Manufacturer': ('manufacturer_name', legal.manufacturer),
       'Expiry date': ('expiry_date', legal.expiryDate),
       'Manufacture date': ('manufacture_date', legal.manufactureDate),
       'Batch number': ('batch_number', legal.batchNumber),
@@ -93,7 +100,8 @@ class LegalMetrologyCard extends StatelessWidget {
       ),
       'Consumer care': ('consumer_care_details', legal.consumerCareDetails),
       'Country of origin': ('country_of_origin', legal.countryOfOrigin),
-      'FSSAI license': ('fssai_license_number', legal.fssaiLicenseNumber),
+      if (!isCosmetic)
+        'FSSAI license': ('fssai_license_number', legal.fssaiLicenseNumber),
     };
 
     final statuses = values.entries
@@ -109,6 +117,12 @@ class LegalMetrologyCard extends StatelessWidget {
         ? AppStatus.unableToVerify
         : AppStatus.needsAttention;
 
+    final sectionTitle = switch (category) {
+      ProductCategory.cosmetic => 'CDSCO & Legal Metrology',
+      ProductCategory.food => 'FSSAI & Legal Metrology',
+      _ => 'Legal Metrology',
+    };
+
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -116,7 +130,7 @@ class LegalMetrologyCard extends StatelessWidget {
           Row(
             children: <Widget>[
               Expanded(
-                child: Text('Legal Metrology', style: AppTypography.title),
+                child: Text(sectionTitle, style: AppTypography.title),
               ),
               StatusBadge(status: overall),
             ],
@@ -134,27 +148,61 @@ class LegalMetrologyCard extends StatelessWidget {
             style: AppTypography.bodySmall,
           ),
           const SizedBox(height: AppSpacing.md),
-          for (final entry in values.entries) ...<Widget>[
-            _LegalField(
-              label: entry.key,
-              value: entry.value.$2,
-              status: _fieldStatus(entry.key),
-              source: _fieldSource(entry.value.$1),
-              barcodeOnly: barcodeOnly,
-              onTap:
-                  _isUnverifiedRow(entry.key, entry.value.$2) &&
-                      onConfirmField != null &&
-                      !isConfirmingField
-                  ? () => _confirmValue(
-                      context,
-                      entry.value.$1,
-                      entry.key,
-                      entry.value.$2,
-                    )
-                  : null,
-            ),
-            const SizedBox(height: AppSpacing.sm),
-          ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final fieldWidgets = <Widget>[
+                for (final entry in values.entries)
+                  _LegalField(
+                    label: entry.key,
+                    value: entry.value.$2,
+                    status: _fieldStatus(
+                      entry.key == 'Manufacturer / Importer'
+                          ? 'Manufacturer'
+                          : entry.key,
+                    ),
+                    source: _fieldSource(entry.value.$1),
+                    barcodeOnly: barcodeOnly,
+                    onTap:
+                        _isUnverifiedRow(
+                              entry.key == 'Manufacturer / Importer'
+                                  ? 'Manufacturer'
+                                  : entry.key,
+                              entry.value.$2,
+                            ) &&
+                            onConfirmField != null &&
+                            !isConfirmingField
+                        ? () => _confirmValue(
+                            context,
+                            entry.value.$1,
+                            entry.key,
+                            entry.value.$2,
+                          )
+                        : null,
+                  ),
+              ];
+              if (constraints.maxWidth >= 520) {
+                final cardWidth = (constraints.maxWidth - AppSpacing.sm) / 2;
+                return Wrap(
+                  spacing: AppSpacing.sm,
+                  runSpacing: AppSpacing.sm,
+                  children: <Widget>[
+                    for (final item in fieldWidgets)
+                      SizedBox(width: cardWidth, child: item),
+                  ],
+                );
+              }
+              return Column(
+                children: <Widget>[
+                  for (var i = 0; i < fieldWidgets.length; i++) ...<Widget>[
+                    fieldWidgets[i],
+                    if (i < fieldWidgets.length - 1)
+                      const SizedBox(height: AppSpacing.sm),
+                  ],
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: AppSpacing.md),
           Text('Mandatory declarations', style: AppTypography.label),
           const SizedBox(height: AppSpacing.xs),
           Wrap(

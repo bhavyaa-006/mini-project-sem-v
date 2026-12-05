@@ -15,11 +15,13 @@ class IngredientSummaryCard extends ConsumerWidget {
   const IngredientSummaryCard({
     required this.ingredients,
     required this.productId,
+    this.category,
     super.key,
   });
 
   final List<Ingredient> ingredients;
   final String productId;
+  final ProductCategory? category;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -40,11 +42,17 @@ class IngredientSummaryCard extends ConsumerWidget {
       }
     }
 
+    final title = switch (category) {
+      ProductCategory.food => 'Ingredients & Additives',
+      ProductCategory.cosmetic => 'INCI Ingredients',
+      _ => 'Ingredients',
+    };
+
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text('Ingredients', style: AppTypography.title),
+          Text(title, style: AppTypography.title),
           const SizedBox(height: AppSpacing.md),
           Wrap(
             spacing: AppSpacing.sm,

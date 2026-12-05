@@ -68,6 +68,7 @@ class ProductAnalysisResponse(BaseModel):
     name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    product_type: Optional[str] = None
     score: Optional[float] = None
     rating_tier: Optional[str] = None
     rating_label: Optional[str] = None

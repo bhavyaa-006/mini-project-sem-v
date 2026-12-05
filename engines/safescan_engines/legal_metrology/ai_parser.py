@@ -6,10 +6,15 @@ from io import BytesIO
 import json
 import logging
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from safescan_engines.data_sources.normalizer import (
+    is_cosmetic_product,
+    normalize_product_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +60,8 @@ Inspect the product label image and extract ONLY values visibly printed on the p
 Return a single JSON object with these keys:
 - "product_name": Product name if clearly shown, else null.
 - "brand": Brand name if clearly shown, else null.
-- "category": "food", "cosmetic", or null.
+- "product_type": "food", "cosmetics", or null (use "cosmetics" for skin/hair/personal-care items or INCI ingredient lists; use "food" for edible packaged food/drinks).
+- "category": "food", "cosmetics", or null.
 - "mrp": Clean printed MRP (preserve "inclusive of all taxes" / "Incl. of all taxes" if visible on pack, else e.g. "MRP: ₹330.00"), ignoring unit prices like "/g" or "/ml".
 - "mrp_value": Numeric MRP float if printed (e.g. 330.0), else null.
 - "mrp_raw": Exact verbatim MRP string printed on the pack including tax wording if present (e.g. "MRP ₹330.00 (Incl. of all taxes)"), else null.
@@ -118,6 +124,7 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
     product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    product_type: Optional[Literal["food", "cosmetics"]] = None
     mrp_value: Optional[float] = None
     mrp_raw: Optional[str] = None
     cdsco_license_number: Optional[str] = None
@@ -143,26 +150,35 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
         return num if num > 0 else None
 
     @model_validator(mode="after")
-    def _backfill_mrp(self) -> "VisionLabelExtraction":
+    def _backfill_mrp_and_product_type(self) -> "VisionLabelExtraction":
         if not self.mrp:
             if self.mrp_raw:
                 self.mrp = self.mrp_raw
             elif self.mrp_value is not None:
                 self.mrp = f"₹{self.mrp_value:.2f}"
+        if is_cosmetic_product(
+            product_name=self.product_name,
+            ingredients=self.ingredients,
+            raw_text=self.raw_ocr_text,
+            cdsco_license=self.cdsco_license_number,
+            tags=self.product_type or self.category,
+        ):
+            self.product_type = "cosmetics"
+            self.category = "cosmetic"
+            self.nutrition_facts = {}
+        else:
+            ptype = self.product_type or normalize_product_type(self.category)
+            self.product_type = ptype
+            self.category = "cosmetic" if ptype == "cosmetics" else ("food" if ptype == "food" else None)
         return self
 
-    @field_validator("category", mode="before")
+    @field_validator("category", "product_type", mode="before")
     @classmethod
     def _normalize_category(cls, value: Any) -> Optional[str]:
         cleaned = _clean_scalar(value)
         if not cleaned:
             return None
-        low = cleaned.casefold()
-        if low in {"food", "foods", "beverage", "beverages"}:
-            return "food"
-        if low in {"cosmetic", "cosmetics", "personal care"}:
-            return "cosmetic"
-        return None
+        return normalize_product_type(cleaned)
 
     @field_validator("ingredients", "allergens", mode="before")
     @classmethod

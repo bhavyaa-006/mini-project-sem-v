@@ -14,6 +14,10 @@ from safescan_engines.alternatives.recommender import (
     AlternativeRecommendation,
     rank_and_explain_alternatives,
 )
+from safescan_engines.data_sources.normalizer import (
+    is_cosmetic_product,
+    normalize_product_type,
+)
 from safescan_engines.health.cosmetic_score import calculate_cosmetic_score
 from safescan_engines.health.ingredient_matcher import (
     HazardEntry,
@@ -157,6 +161,13 @@ def _product_category(product: Product) -> str | None:
     if isinstance(categories, str):
         tag_chunks.append(categories)
     if any(kw in " ".join(tag_chunks).casefold() for kw in COSMETIC_TAG_KEYWORDS):
+        return "cosmetic"
+    if is_cosmetic_product(
+        source=data.get(SOURCE_KEY),
+        product_name=product.name if isinstance(product.name, str) else _off_text(data, "product_name", "product_name_en"),
+        ingredients_text=product.ingredients_text or _off_text(data, "ingredients_text", "ingredients_text_en"),
+        tags=tag_chunks,
+    ):
         return "cosmetic"
 
     values = (product.category, data.get("category"), data.get("product_category"))
@@ -926,8 +937,13 @@ def rebuild_summary_after_merge(
         (category == "food" and bool(nutri_score) and bool(nutrition_facts))
         or (category == "cosmetic" and safety_score is not None)
     )
+    stale_health = "Insufficient nutrition/ingredient data to compute full health score."
+    if category == "cosmetic" and stale_health in cleaned and safety_score is None:
+        cleaned = cleaned.replace(
+            stale_health,
+            "Insufficient INCI ingredient data to compute cosmetic safety score.",
+        )
     if has_merged_health:
-        stale_health = "Insufficient nutrition/ingredient data to compute full health score."
         if stale_health in cleaned:
             if category == "food" and nutri_score:
                 grade = nutri_score.upper()
@@ -2052,6 +2068,14 @@ class EngineAdapter:
                 "cosmetic"
                 if isinstance(category_hint, str)
                 and category_hint.strip().casefold() in {"cosmetic", "cosmetics"}
+                else "cosmetic"
+                if is_cosmetic_product(
+                    product_name=vision.product_name if vision else (product.name if product else None),
+                    ingredients_text=ingredients_text,
+                    ingredients=ingredients_list,
+                    raw_text=text,
+                    cdsco_license=vision.cdsco_license_number if vision else None,
+                )
                 else "food"
                 if isinstance(category_hint, str)
                 and category_hint.strip().casefold() == "food"
@@ -2090,25 +2114,28 @@ class EngineAdapter:
                     if cosmetic_health.status == DataStatus.OK:
                         cosmetic_safety_score = cosmetic_health.cosmetic_score
 
-        vision_nutrition, vision_nutri_grade, vision_score = _vision_nutrition_and_score(
-            vision
-        )
-        if vision_score is not None and flagged:
-            deductions = sum(
-                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+        if effective_category == "cosmetic":
+            vision_nutrition, vision_nutri_grade, vision_score = {}, None, None
+            merged_nutrition = {}
+        else:
+            vision_nutrition, vision_nutri_grade, vision_score = _vision_nutrition_and_score(
+                vision
             )
-            vision_score = max(0.0, min(100.0, vision_score - deductions))
+            if vision_score is not None and flagged:
+                deductions = sum(
+                    HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+                )
+                vision_score = max(0.0, min(100.0, vision_score - deductions))
+            off_nutrition = (
+                _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
+                if product
+                and isinstance(
+                    _read_off_data(product.off_data).get("nutriments"), Mapping
+                )
+                else {}
+            )
+            merged_nutrition = {**vision_nutrition, **off_nutrition}
         effective_score = vision_score if vision_score is not None else cosmetic_safety_score
-
-        off_nutrition = (
-            _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
-            if product
-            and isinstance(
-                _read_off_data(product.off_data).get("nutriments"), Mapping
-            )
-            else {}
-        )
-        merged_nutrition = {**vision_nutrition, **off_nutrition}
 
         negative_points: list[str] = []
         if vision is None or not (vision.product_name or vision.category):
@@ -2150,6 +2177,7 @@ class EngineAdapter:
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
             category=effective_category,
+            product_type=normalize_product_type(effective_category),
             score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
             rating_label=_rating_label(tier) if tier is not None else None,
@@ -2158,8 +2186,9 @@ class EngineAdapter:
             if cosmetic_safety_score is not None
             else None,
             summary=(
-                "Extracted product declarations, nutrition table, and ingredients "
-                "directly from the label image."
+                "Cosmetic formulation and INCI safety declarations extracted directly from the label."
+                if effective_category == "cosmetic"
+                else "Extracted product declarations, nutrition table, and ingredients directly from the label image."
                 if (vision is not None and (vision.product_name or effective_category or merged_nutrition))
                 or effective_category is not None
                 else "Product identity and category could not be verified from the "
@@ -2207,6 +2236,7 @@ class EngineAdapter:
                 "name": _product_name(product),
                 "brand": _product_brand(product),
                 "category": _product_category(product),
+                "product_type": normalize_product_type(_product_category(product)),
                 "image_url": _product_image_url(product),
                 "quantity": _off_text(
                     product.off_data, "quantity", "product_quantity"
@@ -2217,22 +2247,32 @@ class EngineAdapter:
                 "source": _off_text(product.off_data, "_safescan_source"),
                 "source_urls": _off_list(product.off_data, "_safescan_source_urls"),
             })
-        nutriments = _read_off_data(product.off_data).get("nutriments")
-        off_nutrition_facts = (
-            _nutrition_facts(nutriments)
-            if isinstance(nutriments, Mapping)
-            else {}
-        )
+        if domain == ProductDomain.COSMETIC:
+            nutrition_facts = {}
+        else:
+            nutriments = _read_off_data(product.off_data).get("nutriments")
+            off_nutrition_facts = (
+                _nutrition_facts(nutriments)
+                if isinstance(nutriments, Mapping)
+                else {}
+            )
+            vision_input = (
+                precomputed_ai_fields
+                if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+                else None
+            )
+            vision_nutrition_facts, vision_nutri_grade, vision_score = (
+                _vision_nutrition_and_score(vision_input)
+            )
+            # Preserve existing OFF nutrition keys; fill missing ones from Vision label table.
+            nutrition_facts = {**vision_nutrition_facts, **off_nutrition_facts}
         vision_input = (
             precomputed_ai_fields
             if isinstance(precomputed_ai_fields, VisionLabelExtraction)
             else None
         )
-        vision_nutrition_facts, vision_nutri_grade, vision_score = (
-            _vision_nutrition_and_score(vision_input)
-        )
-        # Preserve existing OFF nutrition keys; fill missing ones from Vision label table.
-        nutrition_facts = {**vision_nutrition_facts, **off_nutrition_facts}
+        if domain == ProductDomain.COSMETIC:
+            vision_nutri_grade, vision_score = None, None
 
         # Combine OCR/Vision/OFF ingredients cleanly and deduplicate overlapping variants.
         if vision_input is not None and vision_input.ingredients:
@@ -2404,14 +2444,21 @@ class EngineAdapter:
                 ranked_alternatives,
             )
         )
+        if domain == ProductDomain.COSMETIC:
+            summary = summary.replace(
+                "Insufficient nutrition/ingredient data to compute full health score.",
+                "Insufficient INCI ingredient data to compute cosmetic safety score.",
+            )
         tier = _rating_tier(effective_score)
+        resolved_category = _product_category(product)
         return ProductAnalysisResponse(
             scan_id=scan_id,
             id=str(product.id),
             barcode=product.barcode,
             name=_product_name(product),
             brand=_product_brand(product),
-            category=_product_category(product),
+            category=resolved_category,
+            product_type=normalize_product_type(resolved_category),
             score=round(effective_score, 1),
             rating_tier=tier,
             rating_label=_rating_label(tier),

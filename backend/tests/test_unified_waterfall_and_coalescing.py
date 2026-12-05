@@ -392,8 +392,96 @@ def test_post_merge_rescoring_after_tier3_ocr_upload(client, monkeypatch, tmp_pa
     mb = merged_resp.json()
     assert mb["name"] == "Protein Millet Muesli"
     assert mb["nutri_score"] is not None
+    assert mb["product_type"] == "food"
     assert mb["nutrition_facts"]["sodium_mg"] == 120.0
     assert mb["nutrition_facts"]["salt_g"] == 0.3
     assert round(mb["nutrition_facts"]["energy_kcal"], 1) == 400.0
     assert "Insufficient nutrition/ingredient data" not in mb["summary"]
     assert not any("Nutri-Score unavailable" in item for item in mb["negative_points"])
+
+
+def test_food_vs_cosmetics_product_type_separation_and_inci_detection(db_session):
+    from safescan_engines.legal_metrology.ai_parser import VisionLabelExtraction
+    from safescan_engines.web_lookup import WebProductExtraction
+
+    # Deterministic INCI check catches cosmetics even if an LLM/feed mislabels category="food".
+    vision_cos = VisionLabelExtraction(
+        product_name="Daily Clarifying Face Wash",
+        category="food",
+        ingredients=["Aqua", "Sodium Laureth Sulfate", "Glycerin", "Salicylic Acid", "Parfum"],
+        nutrition_facts={"energy_kcal": 10.0},
+    )
+    assert vision_cos.product_type == "cosmetics"
+    assert vision_cos.category == "cosmetic"
+    assert vision_cos.nutrition_facts == {}
+
+    web_cos = WebProductExtraction(
+        product_name="Hydrating Moisturizer Lotion",
+        category="food",
+        ingredients=["Aqua", "Cetyl Alcohol", "Niacinamide", "Methylparaben"],
+        nutrition_per_100g={"energy_kcal": 20.0},
+        match_confidence="high",
+    )
+    assert web_cos.product_type == "cosmetics"
+    assert web_cos.category == "cosmetic"
+    assert web_cos.nutrition_per_100g == {}
+
+    cosmetic_product = Product(
+        barcode="8901119990001",
+        name="Niacinamide Barrier Serum",
+        brand="GlowLab",
+        category="cosmetic",
+        ingredients_text="Aqua, Niacinamide, Glycerin, Methylparaben",
+        off_data=json.dumps({"nutriments": {"energy-kcal_100g": 50}}),
+    )
+    empty_cosmetic = Product(
+        barcode="8901119990002",
+        name="Herbal Cleansing Shampoo",
+        brand="Botanica",
+        category="food",
+        ingredients_text="",
+    )
+    food_product = Product(
+        barcode="8901119990003",
+        name="Classic Rolled Oats",
+        brand="NutriGrain",
+        category="food",
+        ingredients_text="100% Wholegrain Oats",
+        off_data=json.dumps(
+            {
+                "nutriments": {
+                    "energy-kcal_100g": 370,
+                    "proteins_100g": 13,
+                    "fiber_100g": 10,
+                    "sugars_100g": 1,
+                    "saturated-fat_100g": 1.2,
+                    "sodium-mg_100g": 5,
+                    "fruits-vegetables-nuts_100g": 0,
+                }
+            }
+        ),
+    )
+    db_session.add_all([cosmetic_product, empty_cosmetic, food_product])
+    db_session.flush()
+
+    adapter = EngineAdapter()
+    cos_analysis = adapter.analyze_product(db_session, cosmetic_product, scan_id="sep-cos-1")
+    assert cos_analysis.product_type == "cosmetics"
+    assert cos_analysis.nutri_score is None
+    assert cos_analysis.nutrition_facts == {}
+    assert "nutri-score unavailable" not in cos_analysis.summary.casefold()
+    assert "insufficient nutrition" not in cos_analysis.summary.casefold()
+    assert not any(
+        "nutri-score" in p.casefold() or "nutrition" in p.casefold()
+        for p in (*cos_analysis.positive_points, *cos_analysis.negative_points)
+    )
+
+    empty_cos_analysis = adapter.analyze_product(db_session, empty_cosmetic, scan_id="sep-cos-2")
+    assert empty_cos_analysis.product_type == "cosmetics"
+    assert empty_cos_analysis.nutri_score is None
+    assert "insufficient nutrition" not in empty_cos_analysis.summary.casefold()
+    assert not any("nutri-score unavailable" in p.casefold() for p in empty_cos_analysis.negative_points)
+
+    food_analysis = adapter.analyze_product(db_session, food_product, scan_id="sep-food-1")
+    assert food_analysis.product_type == "food"
+    assert food_analysis.nutri_score == "A"

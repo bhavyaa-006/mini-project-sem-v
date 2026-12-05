@@ -8,8 +8,9 @@ import re
 from typing import Any, Literal, Optional
 
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from safescan_engines.data_sources.normalizer import is_cosmetic_product, normalize_product_type
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.legal_metrology.ai_parser import (
     _clean_scalar,
@@ -28,7 +29,8 @@ Given web search snippets and URLs for a queried barcode or product name, extrac
 Return a single JSON object with keys:
 - "product_name": string or null
 - "brand": string or null
-- "category": "food", "cosmetic", or null
+- "product_type": "food", "cosmetics", or null (use "cosmetics" for skincare, haircare, soaps, shampoos, serums, lotions, sunscreens, or INCI labels; use "food" for edible packaged foods/drinks)
+- "category": "food", "cosmetics", or null
 - "net_quantity": string or null (e.g. "200 g", "100 ml")
 - "mrp": string or null (e.g. "₹150.00")
 - "ingredients": array of ingredient strings ONLY if an ingredient/composition list appears in the snippets (never prices, dates, batch codes, or URLs; [] if absent)
@@ -44,6 +46,7 @@ class WebProductExtraction(BaseModel):
     product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    product_type: Optional[Literal["food", "cosmetics"]] = None
     net_quantity: Optional[str] = None
     mrp: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
@@ -56,18 +59,30 @@ class WebProductExtraction(BaseModel):
     def _clean_text(cls, value: Any) -> Optional[str]:
         return _clean_scalar(value)
 
-    @field_validator("category", mode="before")
+    @field_validator("category", "product_type", mode="before")
     @classmethod
     def _normalize_category(cls, value: Any) -> Optional[str]:
         cleaned = _clean_scalar(value)
         if not cleaned:
             return None
-        low = cleaned.casefold()
-        if low in {"cosmetic", "cosmetics", "personal care", "skincare", "haircare"}:
-            return "cosmetic"
-        if low in {"food", "foods", "beverage", "beverages", "snack", "snacks"}:
-            return "food"
-        return None
+        ptype = normalize_product_type(cleaned)
+        return ptype
+
+    @model_validator(mode="after")
+    def _resolve_product_type(self) -> "WebProductExtraction":
+        if is_cosmetic_product(
+            product_name=self.product_name,
+            ingredients=self.ingredients,
+            tags=self.product_type or self.category,
+        ):
+            self.product_type = "cosmetics"
+            self.category = "cosmetic"
+            self.nutrition_per_100g = {}
+        else:
+            ptype = self.product_type or normalize_product_type(self.category)
+            self.product_type = ptype
+            self.category = "cosmetic" if ptype == "cosmetics" else ("food" if ptype == "food" else None)
+        return self
 
     @field_validator("ingredients", mode="before")
     @classmethod
@@ -392,6 +407,7 @@ def web_extraction_to_off_payload(
         "product_name": extraction.product_name,
         "brands": extraction.brand,
         "category": extraction.category,
+        "product_type": extraction.product_type,
         "quantity": extraction.net_quantity,
         "mrp": extraction.mrp,
         "ingredients_text": ", ".join(extraction.ingredients) if extraction.ingredients else None,
