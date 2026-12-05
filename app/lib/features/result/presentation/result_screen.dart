@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/router/routes.dart';
@@ -20,15 +21,22 @@ import 'widgets/legal_metrology_card.dart';
 import 'widgets/verified_uncertain_section.dart';
 import 'widgets/why_score_section.dart';
 import '../data/models/product.dart';
+import '../data/models/safety_models.dart';
 import '../data/models/scan_result.dart';
+import '../../home/providers/home_provider.dart';
+import '../../history/providers/history_provider.dart';
 import '../../profile/providers/profile_provider.dart';
 import '../../profile/services/personal_warning_service.dart';
+import '../../alternatives/data/models/alternative_product.dart';
 import '../providers/result_provider.dart';
+import '../../scan/data/label_image_helper.dart';
+import '../../scan/providers/scan_provider.dart';
 
 class ResultScreen extends ConsumerStatefulWidget {
-  const ResultScreen({required this.id, super.key});
+  const ResultScreen({required this.id, this.initialResult, super.key});
 
   final String id;
+  final ScanResult? initialResult;
 
   @override
   ConsumerState<ResultScreen> createState() => _ResultScreenState();
@@ -39,10 +47,23 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
   late final AnimationController _controller;
   late final Animation<double> _fade;
   late final Animation<Offset> _slide;
+  bool _isUploadingDataSide = false;
+  bool _isConfirmingLegalField = false;
+  ScanResult? _analysisResult;
+
+  @override
+  void didUpdateWidget(covariant ResultScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.id != widget.id ||
+        oldWidget.initialResult != widget.initialResult) {
+      _analysisResult = widget.initialResult;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _analysisResult = widget.initialResult;
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 550),
@@ -60,9 +81,159 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
     super.dispose();
   }
 
+  bool _hasLegalMetrologyChanges(
+    LegalMetrologyInfo before,
+    LegalMetrologyInfo after,
+  ) {
+    final beforeValues = <String?>[
+      before.mrp,
+      before.netQuantity,
+      before.manufactureDate,
+      before.expiryDate,
+      before.batchNumber,
+      before.manufacturer,
+      before.manufacturerAddress,
+      before.consumerCareDetails,
+      before.countryOfOrigin,
+      before.fssaiLicenseNumber,
+    ];
+    final afterValues = <String?>[
+      after.mrp,
+      after.netQuantity,
+      after.manufactureDate,
+      after.expiryDate,
+      after.batchNumber,
+      after.manufacturer,
+      after.manufacturerAddress,
+      after.consumerCareDetails,
+      after.countryOfOrigin,
+      after.fssaiLicenseNumber,
+    ];
+    for (var i = 0; i < beforeValues.length; i++) {
+      if ((beforeValues[i] ?? '').trim() != (afterValues[i] ?? '').trim()) {
+        return true;
+      }
+    }
+    if (before.isCompliant != after.isCompliant) return true;
+    if (before.fieldStatuses.length != after.fieldStatuses.length) return true;
+    for (final entry in after.fieldStatuses.entries) {
+      if (before.fieldStatuses[entry.key] != entry.value) return true;
+    }
+    return false;
+  }
+
+  Future<void> _uploadDataSide(ScanResult result) async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Take Photo (Camera)'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from Gallery'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+
+    try {
+      final preparedPath = await pickAndPrepareLabelImage(source);
+      if (preparedPath == null || !mounted) return;
+      setState(() => _isUploadingDataSide = true);
+      final updated = await ref
+          .read(productLookupRepositoryProvider)
+          .verifyDataSide(
+            labelImagePath: preparedPath,
+            scanId: result.id.isNotEmpty ? result.id : widget.id,
+            barcode: result.product.barcode,
+          );
+      if (!mounted) return;
+      final changed = _hasLegalMetrologyChanges(
+        result.legalMetrology,
+        updated.legalMetrology,
+      );
+      setState(() => _analysisResult = updated);
+      ref.invalidate(scanResultProvider(widget.id));
+      ref.invalidate(historyProvider);
+      ref.invalidate(homeDashboardProvider);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            changed
+                ? 'Labels updated.'
+                : 'No new label declarations could be read from the photo.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is ApiException
+          ? error.message
+          : 'The label image could not be uploaded. Please try again.';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted) setState(() => _isUploadingDataSide = false);
+    }
+  }
+
+  Future<bool> _confirmLegalField(String field, String value) async {
+    setState(() => _isConfirmingLegalField = true);
+    try {
+      final updated = await ref
+          .read(analysisRepositoryProvider)
+          .confirmLegalMetrologyField(
+            scanId: widget.id,
+            field: field,
+            value: value,
+          );
+      if (!mounted) return false;
+      setState(() => _analysisResult = updated);
+      ref.invalidate(scanResultProvider(widget.id));
+      ref.invalidate(historyProvider);
+      ref.invalidate(homeDashboardProvider);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Declaration confirmed and saved.')),
+      );
+      return true;
+    } catch (error) {
+      if (!mounted) return false;
+      final message = error is ApiException
+          ? error.message
+          : 'The declaration could not be saved. Please try again.';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+      return false;
+    } finally {
+      if (mounted) setState(() => _isConfirmingLegalField = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final result = ref.watch(scanResultProvider(widget.id));
+    final active = _analysisResult;
+    if (active != null) {
+      _controller.forward();
+      return _ResultDataView(
+        result: active,
+        onUploadDataSide: () => _uploadDataSide(active),
+        isUploadingDataSide: _isUploadingDataSide,
+        onConfirmLegalField: _confirmLegalField,
+        isConfirmingLegalField: _isConfirmingLegalField,
+      );
+    }
 
     return result.when(
       loading: () => const Scaffold(body: SafeArea(child: _ResultSkeleton())),
@@ -85,17 +256,34 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
             ),
           );
         }
+        _analysisResult ??= scan;
         _controller.forward();
-        return _ResultDataView(result: scan);
+        return _ResultDataView(
+          result: scan,
+          onUploadDataSide: () => _uploadDataSide(scan),
+          isUploadingDataSide: _isUploadingDataSide,
+          onConfirmLegalField: _confirmLegalField,
+          isConfirmingLegalField: _isConfirmingLegalField,
+        );
       },
     );
   }
 }
 
 class _ResultDataView extends StatelessWidget {
-  const _ResultDataView({required this.result});
+  const _ResultDataView({
+    required this.result,
+    required this.onUploadDataSide,
+    required this.isUploadingDataSide,
+    required this.onConfirmLegalField,
+    required this.isConfirmingLegalField,
+  });
 
   final ScanResult result;
+  final VoidCallback onUploadDataSide;
+  final bool isUploadingDataSide;
+  final Future<bool> Function(String field, String value) onConfirmLegalField;
+  final bool isConfirmingLegalField;
 
   @override
   Widget build(BuildContext context) {
@@ -118,7 +306,9 @@ class _ResultDataView extends StatelessWidget {
                     bottom: 12,
                   ),
                   title: Text(
-                    result.product.name,
+                    result.product.name.isNotEmpty
+                        ? result.product.name
+                        : 'Label Scan Result',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTypography.title,
@@ -166,14 +356,26 @@ class _ResultDataView extends StatelessWidget {
                           const SizedBox(height: AppSpacing.md),
                           if (result.product.category == ProductCategory.food)
                             _FoodScoreSection(result: result)
-                          else
+                          else if (result.product.category ==
+                              ProductCategory.cosmetic)
                             _CosmeticScoreSection(result: result),
                           const SizedBox(height: AppSpacing.md),
+                          if (result.alternatives.isNotEmpty) ...<Widget>[
+                            _AlternativesSection(result: result),
+                            const SizedBox(height: AppSpacing.md),
+                          ],
                           _WarningSection(result: result),
                           const SizedBox(height: AppSpacing.lg),
                           _ActionBar(result: result),
                           const SizedBox(height: AppSpacing.lg),
-                          LegalMetrologyCard(legal: result.legalMetrology),
+                          LegalMetrologyCard(
+                            legal: result.legalMetrology,
+                            barcodeOnly: result.product.barcode.isNotEmpty,
+                            onUpload: onUploadDataSide,
+                            isUploading: isUploadingDataSide,
+                            onConfirmField: onConfirmLegalField,
+                            isConfirmingField: isConfirmingLegalField,
+                          ),
                           const SizedBox(height: AppSpacing.lg),
                           WhyScoreSection(explanation: result.explanation),
                           const SizedBox(height: AppSpacing.md),
@@ -212,9 +414,19 @@ class _ProductIdentity extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(result.product.name, style: AppTypography.headline),
+        Text(
+          result.product.name.isNotEmpty
+              ? result.product.name
+              : 'Label Scan Result',
+          style: AppTypography.headline,
+        ),
         const SizedBox(height: AppSpacing.xs),
-        Text(result.product.brand, style: AppTypography.bodySmall),
+        Text(
+          result.product.brand.isNotEmpty
+              ? result.product.brand
+              : 'Brand not identified',
+          style: AppTypography.bodySmall,
+        ),
         const SizedBox(height: AppSpacing.sm),
         Container(
           padding: const EdgeInsets.symmetric(
@@ -225,12 +437,11 @@ class _ProductIdentity extends StatelessWidget {
             color: AppColors.mint,
             borderRadius: BorderRadius.circular(AppRadius.pill),
           ),
-          child: Text(
-            result.product.category == ProductCategory.food
-                ? 'Food'
-                : 'Cosmetic',
-            style: AppTypography.label.copyWith(color: AppColors.primary),
-          ),
+          child: Text(switch (result.product.category) {
+            ProductCategory.food => 'Food',
+            ProductCategory.cosmetic => 'Cosmetic',
+            ProductCategory.unknown => 'Category not identified',
+          }, style: AppTypography.label.copyWith(color: AppColors.primary)),
         ),
       ],
     );
@@ -254,13 +465,21 @@ class _SafetySection extends StatelessWidget {
 
     final summary = switch (result.safetyClassification) {
       SafetyClassification.safe =>
-        'This mock result indicates a generally safe choice.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'No listed hazards were matched in the available ingredient and product data.',
       SafetyClassification.needsAttention =>
-        'Some details need attention before use.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'Some details need attention before use.',
       SafetyClassification.flagged =>
-        'This mock result contains points to review.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'This result contains points to review.',
       SafetyClassification.unknown =>
-        'The available information is incomplete.',
+        result.summary.isNotEmpty
+            ? result.summary
+            : 'The available information is incomplete.',
     };
 
     return AppCard(
@@ -311,27 +530,129 @@ class _FoodScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (result.nutriScore == null) return const SizedBox.shrink();
-    final grade = result.nutriScore!.name.toUpperCase();
+    if (result.nutriScore == null && result.nutritionFacts.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final grade = result.nutriScore?.name.toUpperCase();
+    const labels = <String, String>{
+      'energy_kcal': 'Energy (kcal / 100 g)',
+      'proteins_g': 'Protein (g / 100 g)',
+      'fat_g': 'Fat (g / 100 g)',
+      'saturated_fat_g': 'Saturated fat (g / 100 g)',
+      'carbohydrates_g': 'Carbohydrates (g / 100 g)',
+      'sugars_g': 'Sugars (g / 100 g)',
+      'fiber_g': 'Fibre (g / 100 g)',
+      'salt_g': 'Salt (g / 100 g)',
+      'sodium_mg': 'Sodium (mg / 100 g)',
+    };
 
     return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          if (grade != null)
+            Row(
+              children: <Widget>[
+                NutriScoreBadge(grade: grade),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('Nutri-Score', style: AppTypography.title),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'Grade $grade — overall food nutritional rating.',
+                        style: AppTypography.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          if (grade != null && result.nutritionFacts.isNotEmpty)
+            const SizedBox(height: AppSpacing.md),
+          if (result.nutritionFacts.isNotEmpty) ...<Widget>[
+            Text('Nutrition per 100 g', style: AppTypography.title),
+            const SizedBox(height: AppSpacing.sm),
+            for (final entry in result.nutritionFacts.entries)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        labels[entry.key] ?? entry.key.replaceAll('_', ' '),
+                        style: AppTypography.bodySmall,
+                      ),
+                    ),
+                    Text(
+                      entry.value.toStringAsFixed(1),
+                      style: AppTypography.label,
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AlternativesSection extends StatelessWidget {
+  const _AlternativesSection({required this.result});
+
+  final ScanResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text('Recommended alternatives', style: AppTypography.title),
+          const SizedBox(height: AppSpacing.sm),
+          for (final alternative in result.alternatives)
+            _AlternativeRow(alternative: alternative),
+          TextButton(
+            onPressed: () => context.push(
+              AppRoutes.alternativesPath(
+                result.product.id ?? result.product.barcode,
+              ),
+            ),
+            child: const Text('Compare alternatives'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AlternativeRow extends StatelessWidget {
+  const _AlternativeRow({required this.alternative});
+
+  final AlternativeProduct alternative;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
       child: Row(
         children: <Widget>[
-          NutriScoreBadge(grade: grade),
-          const SizedBox(width: AppSpacing.md),
+          ProductImage(imageUrl: alternative.product.imageUrl, size: 48),
+          const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('Nutri-Score', style: AppTypography.title),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  'Grade $grade — overall food nutritional rating.',
-                  style: AppTypography.bodySmall,
-                ),
+                Text(alternative.product.name, style: AppTypography.label),
+                Text(alternative.reason, style: AppTypography.bodySmall),
               ],
             ),
           ),
+          const SizedBox(width: AppSpacing.sm),
+          Text('${alternative.safetyScore}', style: AppTypography.title),
         ],
       ),
     );
@@ -345,7 +666,8 @@ class _CosmeticScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final score = result.cosmeticSafetyScore?.value ?? 0;
+    final score = result.cosmeticSafetyScore?.value;
+    if (score == null) return const SizedBox.shrink();
 
     return AppCard(
       child: Row(
@@ -359,7 +681,7 @@ class _CosmeticScoreSection extends StatelessWidget {
                 Text('Cosmetic Safety Score', style: AppTypography.title),
                 const SizedBox(height: AppSpacing.xs),
                 Text(
-                  '$score out of 100 — based on mock ingredient and skin-risk data.',
+                  '$score out of 100 — based on ingredient and cosmetic safety analysis.',
                   style: AppTypography.bodySmall,
                 ),
               ],

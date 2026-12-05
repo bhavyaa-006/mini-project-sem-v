@@ -16,6 +16,7 @@ import '../../../shared/widgets/app_card.dart';
 import '../../../shared/widgets/error_state.dart';
 import '../../../shared/widgets/primary_button.dart';
 import '../../../shared/widgets/secondary_button.dart';
+import '../data/label_image_helper.dart';
 import '../providers/scan_provider.dart';
 
 class LabelCaptureScreen extends ConsumerWidget {
@@ -27,17 +28,12 @@ class LabelCaptureScreen extends ConsumerWidget {
     ImageSource source,
   ) async {
     try {
-      final file = await ImagePicker().pickImage(
-        source: source,
-        imageQuality: 85,
-        maxWidth: 2400,
-        maxHeight: 2400,
-      );
-      if (file == null) return;
+      final preparedPath = await pickAndPrepareLabelImage(source);
+      if (preparedPath == null) return;
 
       final selected = await ref
           .read(labelScanProvider.notifier)
-          .selectImage(file.path);
+          .selectImage(preparedPath);
       if (!selected) return;
     } catch (_) {
       if (!context.mounted) return;

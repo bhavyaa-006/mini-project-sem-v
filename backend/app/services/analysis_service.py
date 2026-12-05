@@ -1,6 +1,7 @@
 """Persistence orchestration for product analysis and scan results."""
 import json
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -8,16 +9,16 @@ from app.models.product import Product
 from app.models.result import Result
 from app.models.scan import Scan
 from app.models.user import User
-from app.schemas.analysis import ProductAnalysisResponse
-from app.services.engine_adapter import EngineAdapter
+from app.schemas.analysis import (
+    LegalMetrology,
+    LegalMetrologyCheck,
+    ProductAnalysisResponse,
+)
+from app.services.engine_adapter import AI_UNSET, EngineAdapter
 
 
-def get_latest_product_analysis(
-    db: Session,
-    user: User,
-    product: Product,
-) -> Optional[ProductAnalysisResponse]:
-    scan = (
+def _latest_product_scan(db: Session, user: User, product: Product) -> Optional[Scan]:
+    return (
         db.query(Scan)
         .join(Result, Result.scan_id == Scan.id)
         .filter(
@@ -28,9 +29,71 @@ def get_latest_product_analysis(
         .order_by(Scan.scanned_at.desc())
         .first()
     )
+
+
+def get_latest_product_analysis(
+    db: Session,
+    user: User,
+    product: Product,
+) -> Optional[ProductAnalysisResponse]:
+    scan = _latest_product_scan(db, user, product)
     if scan is None or scan.result is None or not scan.result.report_json:
         return None
     return ProductAnalysisResponse.model_validate_json(scan.result.report_json)
+
+
+def refresh_latest_product_analysis(
+    db: Session,
+    user: User,
+    product: Product,
+    *,
+    timings: Optional[dict[str, float]] = None,
+) -> Optional[ProductAnalysisResponse]:
+    """Rebuild enriched metadata into the user's existing latest report."""
+    started = time.perf_counter()
+    scan = _latest_product_scan(db, user, product)
+    if scan is None:
+        return None
+    try:
+        previous = get_persisted_analysis(db, scan)
+        response = EngineAdapter().analyze_product(
+            db,
+            product,
+            scan_id=str(scan.id),
+            ocr_text=previous.legal_metrology.raw_ocr_text if previous else None,
+            user_allergies=user.allergies,
+            user_ingredient_preferences=user.ingredient_preferences,
+            user_skin_type=user.skin_type,
+            timings=timings,
+        )
+        if previous is not None:
+            response = response.model_copy(
+                update={
+                    "legal_metrology": _merge_legal_metrology(
+                        previous.legal_metrology,
+                        response.legal_metrology,
+                    )
+                }
+            )
+        result = scan.result
+        if result is None:
+            return None
+        result.health_score = response.score
+        result.rating_tier = response.rating_tier
+        result.nutri_score = response.nutri_score
+        result.safety_score = response.safety_score
+        result.is_compliant = response.legal_metrology.compliant
+        result.compliance_score = response.legal_metrology.compliance_score
+        result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
+        result.report_json = response.model_dump_json()
+        db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
+        return response
+    except Exception:
+        db.rollback()
+        raise
 
 
 def persist_analysis(
@@ -40,7 +103,9 @@ def persist_analysis(
     *,
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> ProductAnalysisResponse:
+    started = time.perf_counter()
     scan = Scan(
         user_id=user.id,
         product_id=product.id,
@@ -58,6 +123,7 @@ def persist_analysis(
             user_allergies=user.allergies,
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
+            timings=timings,
         )
         product.health_score = response.score
         product.nutri_score = response.nutri_score
@@ -75,7 +141,387 @@ def persist_analysis(
         )
         db.add(result)
         db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
         return response
+    except Exception:
+        db.rollback()
+        raise
+
+
+def persist_unidentified_analysis(
+    db: Session,
+    user: User,
+    *,
+    ocr_text: Optional[str] = None,
+    image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
+) -> ProductAnalysisResponse:
+    """Persist an OCR scan without inventing a linked product."""
+    started = time.perf_counter()
+    scan = Scan(
+        user_id=user.id,
+        product_id=None,
+        barcode=None,
+        image_path=image_path,
+    )
+    db.add(scan)
+    try:
+        db.flush()
+        response = EngineAdapter().analyze_unidentified_label(
+            scan_id=str(scan.id),
+            ocr_text=ocr_text,
+            timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
+        )
+        db.add(
+            Result(
+                scan_id=scan.id,
+                health_score=None,
+                rating_tier=None,
+                nutri_score=None,
+                safety_score=None,
+                is_compliant=False,
+                compliance_score=None,
+                missing_fields=json.dumps(response.legal_metrology.missing_fields),
+                report_json=response.model_dump_json(),
+            )
+        )
+        db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
+        return response
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _merge_legal_metrology(
+    previous: LegalMetrology,
+    current: LegalMetrology,
+) -> LegalMetrology:
+    value_fields = (
+        "mrp",
+        "net_quantity",
+        "expiry_date",
+        "manufacture_date",
+        "batch_number",
+        "manufacturer_name",
+        "manufacturer_address",
+        "consumer_care_details",
+        "country_of_origin",
+        "fssai_license_number",
+    )
+    merged_values = {
+        field: getattr(current, field) or getattr(previous, field)
+        for field in value_fields
+    }
+
+    previous_checks = previous.clause_checks or previous.checks
+    current_checks = current.clause_checks or current.checks
+    checks_by_clause = {check.clause_id: check for check in previous_checks}
+    checks = []
+    for check in current_checks:
+        prior = checks_by_clause.pop(check.clause_id, None)
+        if (
+            prior is not None
+            and check.status.casefold() in {"missing", "unknown"}
+            and prior.status.casefold() in {"pass", "compliant", "verified"}
+        ):
+            checks.append(prior)
+        else:
+            checks.append(check)
+    checks.extend(checks_by_clause.values())
+
+    statuses = dict(previous.field_statuses)
+    if "Consumer care details" in statuses and "Consumer care" not in statuses:
+        statuses["Consumer care"] = statuses.pop("Consumer care details")
+    for field, status in current.field_statuses.items():
+        old_status = statuses.get(field, "").casefold().replace("_", "")
+        new_status = status.casefold().replace("_", "")
+        if not (new_status in {"missing", "unabletoverify"} and old_status in {
+            "compliant",
+            "verified",
+            "pass",
+        }):
+            statuses[field] = status
+
+    field_keys = {
+        "mrp": "mrp",
+        "net_quantity": "net_quantity",
+        "expiry_date": "expiry_date",
+        "manufacture_date": "manufacture_date",
+        "batch_number": "batch_number",
+        "manufacturer_name": "manufacturer_name",
+        "manufacturer_address": "manufacturer_address",
+        "consumer_care_details": "consumer_care_details",
+        "country_of_origin": "country_of_origin",
+        "fssai_license_number": "fssai_license_number",
+    }
+    resolved_by_check = {
+        check.field
+        for check in checks
+        if check.field and check.status.casefold() in {"pass", "compliant", "verified"}
+    }
+    missing_fields = list(
+        dict.fromkeys(
+            field
+            for field in (*current.missing_fields, *previous.missing_fields)
+            if not merged_values.get(field_keys.get(field, field))
+            and field not in resolved_by_check
+        )
+    )
+    current_has_failure = any(
+        check.status.casefold() in {"fail", "non_compliant", "noncompliant"}
+        for check in checks
+    )
+    mandatory_clause_ids = {
+        "6(1)(a)", "6(1)(b)", "6(1)(c)", "6(1)(d)",
+        "6(1)(da)", "6(1)(e)", "6(2)", "6(3)",
+    }
+    mandatory_checks = [
+        check for check in checks if check.clause_id in mandatory_clause_ids
+    ]
+    compliance_score = (
+        round(
+            sum(
+                check.status.casefold() in {"pass", "compliant", "verified"}
+                for check in mandatory_checks
+            )
+            / len(mandatory_checks)
+            * 100,
+            1,
+        )
+        if mandatory_checks
+        else current.compliance_score
+    )
+    all_mandatory_pass = bool(mandatory_checks) and all(
+        check.status.casefold() in {"pass", "compliant", "verified"}
+        for check in mandatory_checks
+    )
+    notes = list(dict.fromkeys(filter(None, (previous.notes, current.notes))))
+    return current.model_copy(
+        update={
+            **merged_values,
+            "compliant": (
+                (not current_has_failure and all_mandatory_pass)
+                or current.compliant
+                or (previous.compliant and not current_has_failure)
+            ),
+            "compliance_score": compliance_score,
+            "missing_fields": missing_fields,
+            "field_statuses": statuses,
+            "verified_fields": list(
+                dict.fromkeys((*previous.verified_fields, *current.verified_fields))
+            ),
+            "checks": checks,
+            "clause_checks": checks,
+            "verified_declarations": list(
+                dict.fromkeys(
+                    (
+                        *previous.verified_declarations,
+                        *previous.verified_fields,
+                        *current.verified_declarations,
+                        *current.verified_fields,
+                    )
+                )
+            ),
+            "raw_ocr_text": current.raw_ocr_text or previous.raw_ocr_text,
+            "notes": " ".join(notes) or None,
+        }
+    )
+
+
+def update_existing_scan_analysis(
+    db: Session,
+    user: User,
+    scan: Scan,
+    *,
+    ocr_text: Optional[str],
+    image_path: Optional[str] = None,
+    timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
+) -> ProductAnalysisResponse:
+    """Merge a new label photo into an existing user's scan and report."""
+    started = time.perf_counter()
+    try:
+        adapter = EngineAdapter()
+        if scan.product is not None:
+            response = adapter.analyze_product(
+                db,
+                scan.product,
+                scan_id=str(scan.id),
+                ocr_text=ocr_text,
+                user_allergies=user.allergies,
+                user_ingredient_preferences=user.ingredient_preferences,
+                user_skin_type=user.skin_type,
+                timings=timings,
+                precomputed_ai_fields=precomputed_ai_fields,
+            )
+        else:
+            response = adapter.analyze_unidentified_label(
+                scan_id=str(scan.id),
+                ocr_text=ocr_text,
+                timings=timings,
+                precomputed_ai_fields=precomputed_ai_fields,
+            )
+
+        if scan.product is not None:
+            scan.product.health_score = response.score
+            scan.product.nutri_score = response.nutri_score
+            scan.product.safety_score = response.safety_score
+
+        previous = get_persisted_analysis(db, scan)
+        if previous is not None:
+            merged_legal = _merge_legal_metrology(
+                previous.legal_metrology,
+                response.legal_metrology,
+            )
+            response = response.model_copy(
+                update={
+                    "legal_metrology": merged_legal,
+                    "pack_verified": merged_legal.compliant
+                    if scan.product is not None
+                    else response.pack_verified,
+                }
+            )
+
+        scan.image_path = image_path or scan.image_path
+        if scan.result is None:
+            result = Result(scan_id=scan.id)
+            db.add(result)
+        else:
+            result = scan.result
+        result.health_score = response.score
+        result.rating_tier = response.rating_tier
+        result.nutri_score = response.nutri_score
+        result.safety_score = response.safety_score
+        result.is_compliant = response.legal_metrology.compliant
+        result.compliance_score = response.legal_metrology.compliance_score
+        result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
+        result.report_json = response.model_dump_json()
+        db.commit()
+        if timings is not None:
+            total_ms = (time.perf_counter() - started) * 1000
+            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
+        return response
+    except Exception:
+        db.rollback()
+        raise
+
+
+def confirm_legal_metrology_field(
+    db: Session,
+    scan: Scan,
+    analysis: ProductAnalysisResponse,
+    *,
+    field: str,
+    value: str,
+) -> ProductAnalysisResponse:
+    """Persist a user's confirmation of a printed legal declaration."""
+    normalized_value = value.strip()
+    if not normalized_value:
+        raise ValueError("A confirmed value cannot be empty")
+
+    labels = {
+        "mrp": "MRP",
+        "net_quantity": "Net quantity",
+        "manufacture_date": "Manufacture date",
+        "expiry_date": "Expiry date",
+        "batch_number": "Batch number",
+        "manufacturer_name": "Manufacturer",
+        "manufacturer_address": "Manufacturer address",
+        "consumer_care_details": "Consumer care",
+        "country_of_origin": "Country of origin",
+        "fssai_license_number": "FSSAI license",
+    }
+    if field not in labels:
+        raise ValueError("Unsupported legal-metrology field")
+
+    clause_ids = {
+        "mrp": ("6(1)(e)", "6(3)"),
+        "net_quantity": ("6(1)(c)",),
+        "manufacture_date": ("6(1)(d)",),
+        "expiry_date": ("6(1)(da)",),
+        "manufacturer_name": ("6(1)(a)",),
+        "country_of_origin": ("6(1)(aa)",),
+        "consumer_care_details": ("6(2)",),
+    }
+    legal = analysis.legal_metrology
+    clause_checks = list(legal.clause_checks or legal.checks)
+    target_clause_ids = clause_ids.get(field, ())
+    matching = [
+        check
+        for check in clause_checks
+        if check.field == field or check.clause_id in target_clause_ids
+    ]
+    if matching:
+        clause_checks = [
+            check.model_copy(
+                update={
+                    "status": "pass",
+                    "field": field,
+                    "extracted_value": normalized_value,
+                    "source": "user_confirmed",
+                    "note": "Value confirmed by the user from the package label.",
+                }
+            )
+            if check.field == field or check.clause_id in target_clause_ids
+            else check
+            for check in clause_checks
+        ]
+    else:
+        clause_checks.append(
+            LegalMetrologyCheck(
+                clause_id=(
+                    target_clause_ids[0]
+                    if target_clause_ids
+                    else f"manual.{field}"
+                ),
+                title=labels[field],
+                status="pass",
+                field=field,
+                extracted_value=normalized_value,
+                source="user_confirmed",
+                note="Value confirmed by the user from the package label.",
+            )
+        )
+
+    statuses = dict(legal.field_statuses)
+    statuses[labels[field]] = "compliant"
+    verified = list(
+        dict.fromkeys((*legal.verified_fields, labels[field]))
+    )
+    missing = [
+        item
+        for item in legal.missing_fields
+        if item not in {field, labels[field]}
+    ]
+    updated_legal = legal.model_copy(
+        update={
+            field: normalized_value,
+            "field_statuses": statuses,
+            "missing_fields": missing,
+            "verified_fields": verified,
+            "verified_declarations": verified,
+            "checks": clause_checks,
+            "clause_checks": clause_checks,
+        }
+    )
+    updated_analysis = analysis.model_copy(
+        update={"legal_metrology": updated_legal}
+    )
+
+    try:
+        if scan.result is None:
+            raise ValueError("Analysis result not found")
+        scan.result.report_json = updated_analysis.model_dump_json()
+        scan.result.missing_fields = json.dumps(updated_legal.missing_fields)
+        db.commit()
+        return updated_analysis
     except Exception:
         db.rollback()
         raise

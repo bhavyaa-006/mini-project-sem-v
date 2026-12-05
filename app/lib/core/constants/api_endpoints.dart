@@ -15,6 +15,8 @@ abstract final class ApiEndpoints {
       '$products/${Uri.encodeComponent(barcode)}';
   static String result(String scanId) =>
       '$results/${Uri.encodeComponent(scanId)}';
+  static String legalMetrologyConfirmation(String scanId) =>
+      '/api/v1/scan/${Uri.encodeComponent(scanId)}/legal-metrology';
   static String historyItem(String scanId) =>
       '/api/v1/history/${Uri.encodeComponent(scanId)}';
   static String alternativesFor(String productId) =>

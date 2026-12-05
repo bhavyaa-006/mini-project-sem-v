@@ -5,7 +5,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/router/routes.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_spacing.dart';
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../shared/widgets/app_card.dart';
@@ -188,30 +187,15 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
               child: const Icon(Icons.delete_outline, color: AppColors.white),
             ),
             onDismissed: (_) async {
-              final isMock =
-                  ref.read(repositoryModeProvider) == RepositoryMode.mock;
               try {
                 await ref
                     .read(historyRepositoryProvider)
                     .deleteHistoryItem(item.id);
                 ref.invalidate(historyProvider);
                 if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: const Text('Scan removed'),
-                    action: isMock
-                        ? SnackBarAction(
-                            label: 'Undo',
-                            onPressed: () async {
-                              await ref
-                                  .read(historyRepositoryProvider)
-                                  .addHistoryItem(item);
-                              ref.invalidate(historyProvider);
-                            },
-                          )
-                        : null,
-                  ),
-                );
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(SnackBar(content: const Text('Scan removed')));
               } catch (error) {
                 ref.invalidate(historyProvider);
                 if (!mounted) return;
@@ -279,7 +263,7 @@ class _HistoryTile extends StatelessWidget {
     SafetyClassification.safe => AppStatus.safe,
     SafetyClassification.needsAttention => AppStatus.needsAttention,
     SafetyClassification.flagged => AppStatus.flagged,
-    SafetyClassification.unknown => AppStatus.unableToVerify,
+    SafetyClassification.unknown => AppStatus.informationMissing,
   };
 
   @override
@@ -294,20 +278,27 @@ class _HistoryTile extends StatelessWidget {
       },
       child: Row(
         children: <Widget>[
-          const ProductImage(size: 64),
+          ProductImage(imageUrl: item.product.imageUrl, size: 64),
           const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  item.product.name,
+                  item.product.name.isNotEmpty
+                      ? item.product.name
+                      : 'Product name not identified',
                   style: AppTypography.title,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: AppSpacing.xs),
-                Text(item.product.brand, style: AppTypography.bodySmall),
+                Text(
+                  item.product.brand.isNotEmpty
+                      ? item.product.brand
+                      : 'Brand not identified',
+                  style: AppTypography.bodySmall,
+                ),
                 const SizedBox(height: AppSpacing.xs),
                 StatusBadge(status: _status),
               ],
@@ -316,7 +307,10 @@ class _HistoryTile extends StatelessWidget {
           const SizedBox(width: AppSpacing.sm),
           Column(
             children: <Widget>[
-              Text('${item.safetyScore}', style: AppTypography.headline),
+              Text(
+                item.safetyScore?.toString() ?? '—',
+                style: AppTypography.headline,
+              ),
               Text(time, style: AppTypography.bodySmall),
             ],
           ),

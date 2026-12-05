@@ -1,3 +1,4 @@
+import '../../../alternatives/data/models/alternative_product.dart';
 import 'product.dart';
 import 'safety_models.dart';
 
@@ -22,12 +23,17 @@ class ScanResult {
     this.packVerified,
     this.positivePoints = const <String>[],
     this.negativePoints = const <String>[],
-  }) : assert(overallSafetyScore >= 0 && overallSafetyScore <= 100);
+    this.nutritionFacts = const <String, double>{},
+    this.alternatives = const <AlternativeProduct>[],
+  }) : assert(
+         overallSafetyScore == null ||
+             (overallSafetyScore >= 0 && overallSafetyScore <= 100),
+       );
 
   final String id;
   final Product product;
   final DateTime timestamp;
-  final int overallSafetyScore;
+  final int? overallSafetyScore;
   final SafetyClassification safetyClassification;
   final NutriScore? nutriScore;
   final CosmeticSafetyScore? cosmeticSafetyScore;
@@ -43,13 +49,20 @@ class ScanResult {
   final bool? packVerified;
   final List<String> positivePoints;
   final List<String> negativePoints;
+  final Map<String, double> nutritionFacts;
+  final List<AlternativeProduct> alternatives;
 
   factory ScanResult.fromJson(Map<String, dynamic> json) {
     final productId = json['id']?.toString();
-    final category = json['category']?.toString().toLowerCase() == 'cosmetic'
-        ? ProductCategory.cosmetic
-        : ProductCategory.food;
-    final score = ((json['score'] as num?) ?? 0).round().clamp(0, 100);
+    final category = switch (json['category']?.toString().toLowerCase()) {
+      'food' => ProductCategory.food,
+      'cosmetic' => ProductCategory.cosmetic,
+      _ => ProductCategory.unknown,
+    };
+    final rawScore = json['score'];
+    final score = rawScore is num && rawScore.isFinite
+        ? rawScore.round().clamp(0, 100)
+        : null;
     final flags = _mapList(
       json['flagged_ingredients'],
     ).map(FlaggedIngredient.fromJson).toList();
@@ -66,7 +79,10 @@ class ScanResult {
         'high' => SafetyClassification.flagged,
         'moderate' || 'low' => SafetyClassification.needsAttention,
         'info' => SafetyClassification.unknown,
-        _ => SafetyClassification.unknown,
+        _ =>
+          category == ProductCategory.unknown
+              ? SafetyClassification.unknown
+              : SafetyClassification.safe,
       };
       return Ingredient(
         name: name,
@@ -77,9 +93,9 @@ class ScanResult {
           if (flag?.scientificDetails case final details?) details,
           if (flag?.regulatoryStatus case final status?) status,
         ],
-        verificationStatus: flag?.isVerified == true
-            ? VerificationStatus.verified
-            : VerificationStatus.uncertain,
+        verificationStatus: category == ProductCategory.unknown
+            ? VerificationStatus.uncertain
+            : VerificationStatus.verified,
       );
     }).toList();
     final nutriScoreValue = json['nutri_score']?.toString().toLowerCase();
@@ -87,20 +103,28 @@ class ScanResult {
       (item) => item.name == nutriScoreValue,
     );
     final timestamp = DateTime.tryParse(json['scanned_at']?.toString() ?? '');
+    final alternatives = _mapList(
+      json['alternatives'],
+    ).map(AlternativeProduct.fromJson).toList(growable: false);
 
     return ScanResult(
       id: json['scan_id']?.toString() ?? '',
       product: Product(
-        id: productId,
+        id: json['product_id']?.toString() ?? productId,
         barcode: json['barcode']?.toString() ?? '',
-        name: json['name']?.toString() ?? '',
-        brand: json['brand']?.toString() ?? '',
+        name:
+            (json['name'] ?? json['product_name'] ?? json['product_name_en'])
+                ?.toString() ??
+            '',
+        brand: (json['brand'] ?? json['brands'])?.toString() ?? '',
         category: category,
-        imageUrl: json['image_url']?.toString(),
+        imageUrl: (json['image_url'] ?? json['image_front_url'])?.toString(),
       ),
       timestamp: timestamp ?? DateTime.now(),
       overallSafetyScore: score,
-      safetyClassification: score >= 80
+      safetyClassification: score == null
+          ? SafetyClassification.unknown
+          : score >= 80
           ? SafetyClassification.safe
           : score >= 60
           ? SafetyClassification.needsAttention
@@ -108,9 +132,14 @@ class ScanResult {
           ? SafetyClassification.flagged
           : SafetyClassification.unknown,
       nutriScore: nutriScore.isEmpty ? null : nutriScore.first,
-      cosmeticSafetyScore: category == ProductCategory.cosmetic
+      cosmeticSafetyScore:
+          category == ProductCategory.cosmetic &&
+              ((json['safety_score'] as num?) ?? score) != null
           ? CosmeticSafetyScore(
-              ((json['safety_score'] as num?) ?? score).round().clamp(0, 100),
+              (((json['safety_score'] as num?) ?? score)!).round().clamp(
+                0,
+                100,
+              ),
             )
           : null,
       ingredients: ingredients,
@@ -131,6 +160,8 @@ class ScanResult {
       packVerified: json['pack_verified'] as bool?,
       positivePoints: _stringList(json['positive_points']),
       negativePoints: _stringList(json['negative_points']),
+      nutritionFacts: _numberMap(json['nutrition_facts']),
+      alternatives: alternatives,
     );
   }
 
@@ -156,21 +187,24 @@ class ScanResult {
     'positive_points': positivePoints,
     'negative_points': negativePoints,
     'legal_metrology': legalMetrology.toJson(),
-    'alternatives': const <Map<String, dynamic>>[],
+    'nutrition_facts': nutritionFacts,
+    'alternatives': alternatives.map((item) => item.toJson()).toList(),
     'scanned_at': timestamp.toIso8601String(),
     'pack_verified': packVerified,
   };
 
   SafetyClassification get scoreBand {
-    if (overallSafetyScore >= 80) return SafetyClassification.safe;
-    if (overallSafetyScore >= 60) return SafetyClassification.needsAttention;
-    if (overallSafetyScore > 0) return SafetyClassification.flagged;
+    if (overallSafetyScore == null) return SafetyClassification.unknown;
+    if (overallSafetyScore! >= 80) return SafetyClassification.safe;
+    if (overallSafetyScore! >= 60) return SafetyClassification.needsAttention;
+    if (overallSafetyScore! > 0) return SafetyClassification.flagged;
     return SafetyClassification.unknown;
   }
 }
 
-Map<String, dynamic> _map(Object? value) =>
-    value is Map<String, dynamic> ? value : <String, dynamic>{};
+Map<String, dynamic> _map(Object? value) => value is Map
+    ? value.map((key, entryValue) => MapEntry(key.toString(), entryValue))
+    : <String, dynamic>{};
 
 List<Map<String, dynamic>> _mapList(Object? value) => value is List
     ? value
@@ -184,3 +218,12 @@ List<Map<String, dynamic>> _mapList(Object? value) => value is List
 List<String> _stringList(Object? value) => value is List
     ? value.map((item) => item.toString()).toList()
     : const <String>[];
+
+Map<String, double> _numberMap(Object? value) {
+  if (value is! Map) return const <String, double>{};
+  return <String, double>{
+    for (final entry in value.entries)
+      if (entry.value is num && (entry.value as num).isFinite)
+        entry.key.toString(): (entry.value as num).toDouble(),
+  };
+}

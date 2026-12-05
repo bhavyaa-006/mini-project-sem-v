@@ -1,6 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/dio_client.dart';
 import '../data/alternatives_repository.dart';
 import '../data/models/alternative_product.dart';
@@ -96,10 +95,7 @@ class SelectedAlternativesNotifier extends Notifier<List<AlternativeProduct>> {
 }
 
 final alternativesRepositoryProvider = Provider<AlternativesRepository>((ref) {
-  final mode = ref.watch(repositoryModeProvider);
-  return mode == RepositoryMode.mock
-      ? const MockAlternativesRepository()
-      : RealAlternativesRepository(ref.watch(dioProvider));
+  return RealAlternativesRepository(ref.watch(dioProvider));
 });
 
 final alternativesProvider =

@@ -1,4 +1,4 @@
-enum ProductCategory { food, cosmetic }
+enum ProductCategory { food, cosmetic, unknown }
 
 enum NutriScore { a, b, c, d, e }
 
@@ -45,6 +45,8 @@ class Product {
 }
 
 ProductCategory _categoryFromJson(Object? value) =>
-    value?.toString().toLowerCase() == 'cosmetic'
-    ? ProductCategory.cosmetic
-    : ProductCategory.food;
+    switch (value?.toString().toLowerCase()) {
+      'food' => ProductCategory.food,
+      'cosmetic' => ProductCategory.cosmetic,
+      _ => ProductCategory.unknown,
+    };

@@ -118,6 +118,9 @@ class LegalMetrologyInfo {
     this.missingFields = const <String>[],
     this.complianceScore,
     this.notes,
+    this.verifiedFields = const <String>[],
+    this.checks = const <LegalMetrologyCheck>[],
+    this.rawOcrText,
   });
 
   final String? mrp;
@@ -134,6 +137,9 @@ class LegalMetrologyInfo {
   final List<String> missingFields;
   final double? complianceScore;
   final String? notes;
+  final List<String> verifiedFields;
+  final List<LegalMetrologyCheck> checks;
+  final String? rawOcrText;
   final List<String> mandatoryDeclarations;
   final Map<String, LegalFieldStatus> fieldStatuses;
 
@@ -147,29 +153,50 @@ class LegalMetrologyInfo {
   factory LegalMetrologyInfo.fromJson(Map<String, dynamic> json) {
     final missing = _stringList(json['missing_fields']);
     final declarations = <String>[
-      'MRP',
-      'Net quantity',
-      'Manufacturer',
-      'Expiry date',
-      if (json['batch_number'] != null) 'Batch number',
-      if (json['fssai_license_number'] != null) 'FSSAI license',
+      ..._stringList(json['mandatory_declarations']),
     ];
-    final fieldStatuses = <String, LegalFieldStatus>{
+    if (declarations.isEmpty) {
+      declarations.addAll(<String>[
+        'MRP',
+        'Net quantity',
+        'Manufacturer',
+        'Expiry date',
+        if (json['batch_number'] != null) 'Batch number',
+        if (json['fssai_license_number'] != null) 'FSSAI license',
+      ]);
+    }
+    final verifiedFields = _stringList(
+      json['verified_fields'] ?? json['verified_declarations'],
+    ).map((field) => _legalFieldLabel(field) ?? field).toList(growable: false);
+    final rawStatuses = json['field_statuses'];
+    final fieldStatuses = <String, LegalFieldStatus>{};
+    if (rawStatuses is Map) {
+      for (final entry in rawStatuses.entries) {
+        final label = _legalFieldLabel(entry.key.toString());
+        if (label != null) fieldStatuses[label] = _legalStatus(entry.value);
+      }
+    }
+    if (fieldStatuses.isEmpty) {
       for (final entry in <String, String>{
         'MRP': 'mrp',
         'Net quantity': 'net_quantity',
         'Manufacturer': 'manufacturer_name',
         'Expiry date': 'expiry_date',
         'Batch number': 'batch_number',
-        'FSSAI license': 'fssai',
+        'FSSAI license': 'fssai_license_number',
       }.entries)
         if (declarations.contains(entry.key))
-          entry.key: missing.contains(entry.value)
+          fieldStatuses[entry.key] = missing.contains(entry.value)
               ? LegalFieldStatus.missing
-              : json['compliant'] == true
+              : verifiedFields.contains(entry.key) ||
+                    verifiedFields.contains(entry.value)
               ? LegalFieldStatus.compliant
-              : LegalFieldStatus.unableToVerify,
-    };
+              : LegalFieldStatus.unableToVerify;
+    }
+    final primaryChecks = _mapList(json['checks']);
+    final resolvedChecks = primaryChecks.isNotEmpty
+        ? primaryChecks
+        : _mapList(json['clause_checks']);
 
     return LegalMetrologyInfo(
       compliant: json['compliant'] as bool?,
@@ -186,6 +213,11 @@ class LegalMetrologyInfo {
       missingFields: missing,
       complianceScore: (json['compliance_score'] as num?)?.toDouble(),
       notes: json['notes']?.toString(),
+      verifiedFields: verifiedFields,
+      checks: resolvedChecks
+          .map(LegalMetrologyCheck.fromJson)
+          .toList(growable: false),
+      rawOcrText: json['raw_ocr_text']?.toString(),
       mandatoryDeclarations: declarations,
       fieldStatuses: fieldStatuses,
     );
@@ -206,6 +238,56 @@ class LegalMetrologyInfo {
     'missing_fields': missingFields,
     'compliance_score': complianceScore,
     'notes': notes,
+    'verified_fields': verifiedFields,
+    'verified_declarations': verifiedFields,
+    'checks': checks.map((item) => item.toJson()).toList(),
+    'clause_checks': checks.map((item) => item.toJson()).toList(),
+    'raw_ocr_text': rawOcrText,
+    'mandatory_declarations': mandatoryDeclarations,
+    'field_statuses': <String, String>{
+      for (final entry in fieldStatuses.entries) entry.key: entry.value.name,
+    },
+  };
+}
+
+class LegalMetrologyCheck {
+  const LegalMetrologyCheck({
+    required this.clauseId,
+    required this.title,
+    required this.status,
+    this.field,
+    this.extractedValue,
+    this.note,
+    this.source,
+  });
+
+  final String clauseId;
+  final String title;
+  final String status;
+  final String? field;
+  final String? extractedValue;
+  final String? note;
+  final String? source;
+
+  factory LegalMetrologyCheck.fromJson(Map<String, dynamic> json) =>
+      LegalMetrologyCheck(
+        clauseId: json['clause_id']?.toString() ?? '',
+        title: json['title']?.toString() ?? '',
+        status: json['status']?.toString() ?? 'unknown',
+        field: json['field']?.toString(),
+        extractedValue: json['extracted_value']?.toString(),
+        note: json['note']?.toString(),
+        source: json['source']?.toString(),
+      );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'clause_id': clauseId,
+    'title': title,
+    'status': status,
+    'field': field,
+    'extracted_value': extractedValue,
+    'note': note,
+    'source': source,
   };
 }
 
@@ -251,3 +333,39 @@ VerificationStatus _verificationFromJson(Object? value) =>
 List<String> _stringList(Object? value) => value is List
     ? value.map((item) => item.toString()).toList()
     : const <String>[];
+
+List<Map<String, dynamic>> _mapList(Object? value) => value is List
+    ? value
+          .whereType<Map>()
+          .map(
+            (item) => item.map((key, value) => MapEntry(key.toString(), value)),
+          )
+          .toList()
+    : <Map<String, dynamic>>[];
+
+LegalFieldStatus _legalStatus(Object? value) {
+  final status = value?.toString().toLowerCase().replaceAll('_', '');
+  return switch (status) {
+    'pass' || 'compliant' || 'verified' => LegalFieldStatus.compliant,
+    'fail' || 'noncompliant' => LegalFieldStatus.nonCompliant,
+    'missing' => LegalFieldStatus.missing,
+    _ => LegalFieldStatus.unableToVerify,
+  };
+}
+
+String? _legalFieldLabel(String field) {
+  final normalized = field.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '');
+  return switch (normalized) {
+    'mrp' || 'maximumretailprice' => 'MRP',
+    'netquantity' || 'quantity' => 'Net quantity',
+    'manufacturer' || 'manufacturername' => 'Manufacturer',
+    'expirydate' || 'bestbefore' => 'Expiry date',
+    'manufacturedate' || 'manufacturingdate' => 'Manufacture date',
+    'batchnumber' || 'batchno' => 'Batch number',
+    'manufactureraddress' || 'address' => 'Manufacturer address',
+    'consumercaredetails' || 'consumercare' => 'Consumer care',
+    'countryoforigin' || 'origin' => 'Country of origin',
+    'fssailicensenumber' || 'fssailicense' => 'FSSAI license',
+    _ => null,
+  };
+}

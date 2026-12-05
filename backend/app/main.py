@@ -1,5 +1,11 @@
 from contextlib import asynccontextmanager
 import logging
+from pathlib import Path
+import sys
+
+_ENGINES_DIR = Path(__file__).resolve().parents[2] / "engines"
+if _ENGINES_DIR.is_dir() and str(_ENGINES_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINES_DIR))
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -21,6 +27,13 @@ from app.api.routes import (
 )
 
 logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+logging.getLogger("app").setLevel(logging.INFO)
+logging.getLogger("safescan_engines").setLevel(logging.INFO)
 
 
 @asynccontextmanager
@@ -90,10 +103,11 @@ async def internal_error_handler(request, exc: Exception):
 
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
+_cors_origins = settings.cors_origins_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )

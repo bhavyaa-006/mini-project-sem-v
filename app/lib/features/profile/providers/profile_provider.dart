@@ -1,16 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/network/dio_client.dart';
 import '../data/models/user_preferences.dart';
 import '../data/profile_repository.dart';
 
 final profileRepositoryProvider = Provider<ProfileRepository>((ref) {
-  final mode = ref.watch(repositoryModeProvider);
-  return mode == RepositoryMode.mock
-      ? const MockProfileRepository()
-      : RealProfileRepository(ref.watch(dioProvider));
+  return RealProfileRepository(ref.watch(dioProvider));
 });
 
 class ProfileNotifier extends AsyncNotifier<UserProfile> {

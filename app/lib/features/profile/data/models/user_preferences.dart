@@ -27,7 +27,7 @@ class UserProfile {
 
   factory UserProfile.fromJson(Map<String, dynamic> json) => UserProfile(
     id: json['id']?.toString(),
-    name: json['name']?.toString() ?? '',
+    name: (json['full_name'] ?? json['name'])?.toString() ?? '',
     email: json['email']?.toString() ?? '',
     role: json['role']?.toString() ?? 'user',
     skinType: _skinTypeFromJson(json['skin_type']),

@@ -63,7 +63,7 @@ class _IngredientListScreenState extends ConsumerState<IngredientListScreen> {
             if (scan.ingredients.isEmpty) {
               return const EmptyState(
                 title: 'No ingredient data',
-                message: 'This mock result has no ingredient list yet.',
+                message: 'No ingredients were returned for this product.',
               );
             }
 
@@ -188,6 +188,15 @@ class _IngredientTile extends StatelessWidget {
                 ),
                 const SizedBox(height: AppSpacing.xs),
                 Text(ingredient.purpose, style: AppTypography.bodySmall),
+                if (ingredient.concerns.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: AppSpacing.xs),
+                  Text(
+                    ingredient.concerns.join(' '),
+                    style: AppTypography.bodySmall,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
               ],
             ),
           ),

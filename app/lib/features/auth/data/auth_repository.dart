@@ -33,58 +33,6 @@ abstract interface class AuthRepository {
   Future<void> logout();
 }
 
-class MockAuthRepository implements AuthRepository {
-  const MockAuthRepository({this.simulateNetworkError = false});
-
-  final bool simulateNetworkError;
-
-  @override
-  Future<AuthUser> login(AuthCredentials credentials) async {
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-
-    if (simulateNetworkError) {
-      throw const MockAuthException(
-        'Could not reach the service. Check your connection and try again.',
-      );
-    }
-    if (credentials.email.toLowerCase().trim() == 'wrong@example.com' ||
-        credentials.password == 'wrongpass') {
-      throw const MockAuthException('Email or password is incorrect.');
-    }
-
-    return AuthUser(
-      id: 'mock-user-1',
-      name: 'Aarav',
-      email: credentials.email.trim(),
-    );
-  }
-
-  @override
-  Future<AuthUser> register(RegistrationData data) async {
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-
-    if (simulateNetworkError) {
-      throw const MockAuthException(
-        'Could not reach the service. Check your connection and try again.',
-      );
-    }
-
-    return AuthUser(
-      id: 'mock-user-1',
-      name: data.name.trim(),
-      email: data.email.trim(),
-    );
-  }
-
-  @override
-  Future<void> forgotPassword(String email) async {
-    await Future<void>.delayed(const Duration(milliseconds: 600));
-  }
-
-  @override
-  Future<void> logout() async {}
-}
-
 class ApiAuthRepository implements AuthRepository {
   const ApiAuthRepository({required Dio dio, required AppStorage storage})
     : _dio = dio,
@@ -92,7 +40,6 @@ class ApiAuthRepository implements AuthRepository {
 
   final Dio _dio;
   final AppStorage _storage;
-  static const MockAuthRepository _forgotPasswordMock = MockAuthRepository();
 
   @override
   Future<AuthUser> login(AuthCredentials credentials) => apiCall(() async {
@@ -145,21 +92,16 @@ class ApiAuthRepository implements AuthRepository {
   }
 
   @override
-  Future<void> forgotPassword(String email) =>
-      _forgotPasswordMock.forgotPassword(email);
+  Future<void> forgotPassword(String email) async {
+    throw const ApiException(
+      message: 'Password reset is not available for this account yet.',
+      code: 'password_reset_unavailable',
+    );
+  }
 
   @override
   Future<void> logout() async {
     await _storage.delete(AppStorageKeys.accessToken);
     await _storage.delete(AppStorageKeys.authUser);
   }
-}
-
-class MockAuthException implements Exception {
-  const MockAuthException(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
 }

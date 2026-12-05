@@ -36,3 +36,13 @@ def client():
     with TestClient(fastapi_app) as c:
         yield c
     fastapi_app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def db_session():
+    session = TestingSession()
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()

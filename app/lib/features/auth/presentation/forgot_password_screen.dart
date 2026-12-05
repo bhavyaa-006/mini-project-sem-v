@@ -24,6 +24,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
   String? _emailError;
   bool _loading = false;
   bool _sent = false;
+  String? _requestError;
 
   @override
   void dispose() {
@@ -37,7 +38,16 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
     if (_emailError != null) return;
 
     setState(() => _loading = true);
-    await ref.read(authRepositoryProvider).forgotPassword(_email.text);
+    try {
+      await ref.read(authRepositoryProvider).forgotPassword(_email.text);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _requestError = error.toString();
+      });
+      return;
+    }
     if (!mounted) return;
     setState(() {
       _loading = false;
@@ -74,7 +84,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                           ),
                           const SizedBox(height: AppSpacing.sm),
                           Text(
-                            'If an account exists for ${_email.text.trim()}, a mock reset link would be sent.',
+                            'If an account exists for ${_email.text.trim()}, password reset instructions will be sent.',
                             textAlign: TextAlign.center,
                             style: AppTypography.body,
                           ),
@@ -84,6 +94,15 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                             onPressed: () =>
                                 safeGoBack(context, AppRoutes.login),
                           ),
+                          if (_requestError != null) ...<Widget>[
+                            const SizedBox(height: AppSpacing.sm),
+                            Text(
+                              _requestError!,
+                              style: AppTypography.bodySmall.copyWith(
+                                color: AppColors.danger,
+                              ),
+                            ),
+                          ],
                         ],
                       )
                     : Column(
@@ -97,7 +116,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                           ),
                           const SizedBox(height: AppSpacing.sm),
                           Text(
-                            'Enter your email and we will prepare a reset link.',
+                            'Password reset is not available in this service yet. Contact support if you need help signing in.',
                             style: AppTypography.bodySmall,
                             textAlign: TextAlign.center,
                           ),

@@ -11,7 +11,7 @@ class RecentScan {
 
   final String id;
   final String name;
-  final int score;
+  final int? score;
   final AppStatus status;
   final String? imageUrl;
 }
@@ -21,11 +21,13 @@ class HomeDashboardData {
     required this.totalScans,
     required this.safeProducts,
     required this.needingAttention,
+    required this.flaggedProducts,
     required this.recentScans,
   });
 
   final int totalScans;
   final int safeProducts;
   final int needingAttention;
+  final int flaggedProducts;
   final List<RecentScan> recentScans;
 }

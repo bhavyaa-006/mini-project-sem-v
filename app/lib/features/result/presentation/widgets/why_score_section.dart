@@ -31,20 +31,40 @@ class _WhyScoreSectionState extends State<WhyScoreSection> {
               children: <Widget>[
                 const Icon(Icons.insights_outlined, color: AppColors.primary),
                 const SizedBox(width: AppSpacing.sm),
-                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[Text('Why this score?', style: AppTypography.title), Text('Main factors used in this mock explanation', style: AppTypography.bodySmall)])),
-                Icon(_expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('Why this score?', style: AppTypography.title),
+                      Text(
+                        'Automated FSSAI / CDSCO & nutrition breakdown',
+                        style: AppTypography.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  _expanded
+                      ? Icons.keyboard_arrow_up
+                      : Icons.keyboard_arrow_down,
+                ),
               ],
             ),
           ),
           AnimatedCrossFade(
-            crossFadeState: _expanded ? CrossFadeState.showFirst : CrossFadeState.showSecond,
+            crossFadeState: _expanded
+                ? CrossFadeState.showFirst
+                : CrossFadeState.showSecond,
             duration: const Duration(milliseconds: 250),
             firstChild: Padding(
               padding: const EdgeInsets.only(top: AppSpacing.md),
               child: Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(AppSpacing.md),
-                decoration: BoxDecoration(color: AppColors.surfaceVariant, borderRadius: BorderRadius.circular(AppRadius.md)),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceVariant,
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                ),
                 child: Text(widget.explanation.why, style: AppTypography.body),
               ),
             ),

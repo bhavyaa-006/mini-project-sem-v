@@ -166,7 +166,7 @@ class _AlternativeCard extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const ProductImage(size: 76),
+                ProductImage(imageUrl: item.product.imageUrl, size: 76),
                 const SizedBox(width: AppSpacing.md),
                 Expanded(
                   child: Column(

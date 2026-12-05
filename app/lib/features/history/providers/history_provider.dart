@@ -1,6 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/config/repository_config.dart';
 import '../../../core/network/dio_client.dart';
 import '../data/history_repository.dart';
 import '../../result/data/models/product.dart';
@@ -114,10 +113,7 @@ final historyFiltersProvider =
     );
 
 final historyRepositoryProvider = Provider<HistoryRepository>((ref) {
-  final mode = ref.watch(repositoryModeProvider);
-  return mode == RepositoryMode.mock
-      ? const MockHistoryRepository()
-      : RealHistoryRepository(ref.watch(dioProvider));
+  return RealHistoryRepository(ref.watch(dioProvider));
 });
 
 final historyProvider = FutureProvider<List<HistoryItem>>((ref) {
