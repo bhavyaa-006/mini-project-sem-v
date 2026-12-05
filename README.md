@@ -1,4 +1,4 @@
-```markdown
+
 <p align="center">
   <img src="assets/readme/hero.svg" alt="SafeScan / PackCheck AI — Automated FSSAI, CDSCO, and Legal Metrology Compliance Verification" width="100%" />
 </p>
