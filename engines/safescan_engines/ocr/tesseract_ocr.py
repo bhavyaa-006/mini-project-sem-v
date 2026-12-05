@@ -1,4 +1,9 @@
+import logging
+import os
 import re
+import time
+
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 import cv2
 import numpy as np
@@ -9,6 +14,12 @@ from safescan_engines.ocr.preprocess import (
     load_pil_image,
     preprocess_inkjet,
 )
+
+logger = logging.getLogger(__name__)
+
+_TESSERACT_TIMEOUT_SECONDS = 8
+_OCR_SECOND_PASS_BUDGET_SECONDS = 10.0
+_OCR_RESCUE_BUDGET_SECONDS = 12.0
 
 try:
     import pytesseract
@@ -27,6 +38,7 @@ def run_tesseract_ocr(
         image,
         config=f"--oem 3 --psm {psm}",
         output_type=pytesseract.Output.DICT,
+        timeout=_TESSERACT_TIMEOUT_SECONDS,
     )
     groups: dict[tuple[int, int, int], list[dict[str, object]]] = {}
     count = len(data.get("text", []))
@@ -185,6 +197,7 @@ def _run_grayscale_string_ocr(
     raw_text = pytesseract.image_to_string(
         gray_pil,
         config=f"--oem 3 --psm {psm}",
+        timeout=_TESSERACT_TIMEOUT_SECONDS,
     )
     lines = _lines_from_text(raw_text)
     return OcrDocumentResult(
@@ -196,28 +209,56 @@ def _run_grayscale_string_ocr(
     )
 
 
+def _safe_ocr_pass(label: str, fn) -> OcrDocumentResult | None:
+    try:
+        return fn()
+    except pytesseract.TesseractNotFoundError:
+        raise
+    except (RuntimeError, pytesseract.TesseractError, OSError) as exc:
+        logger.warning("Tesseract %s pass failed/timed out: %s", label, exc)
+        return None
+
+
 def run_tesseract_ensemble(
     image_source: str | bytes | np.ndarray,
 ) -> OcrDocumentResult:
+    ocr_start = time.perf_counter()
     pil_rgb = load_pil_image(image_source)
     clean_gray = ImageOps.autocontrast(ImageOps.grayscale(pil_rgb), cutoff=1)
-    bgr_image = cv2.cvtColor(np.asarray(pil_rgb), cv2.COLOR_RGB2BGR)
-    inkjet = preprocess_inkjet(bgr_image)
 
-    # 2 fast upright passes: grayscale (--psm 6) + adaptive threshold (--psm 11).
-    documents = [
-        _run_grayscale_string_ocr(clean_gray, psm=6),
-        run_tesseract_ocr(inkjet, preprocessed=True, psm=11),
-    ]
+    documents: list[OcrDocumentResult] = []
+    pass1 = _safe_ocr_pass(
+        "grayscale-psm6", lambda: _run_grayscale_string_ocr(clean_gray, psm=6)
+    )
+    if pass1 is not None:
+        documents.append(pass1)
+
+    # Pass 2: adaptive threshold (--psm 11) unless Pass 1 already consumed the CPU budget.
+    if time.perf_counter() - ocr_start < _OCR_SECOND_PASS_BUDGET_SECONDS:
+        bgr_image = cv2.cvtColor(np.asarray(pil_rgb), cv2.COLOR_RGB2BGR)
+        inkjet = preprocess_inkjet(bgr_image)
+        pass2 = _safe_ocr_pass(
+            "inkjet-psm11", lambda: run_tesseract_ocr(inkjet, preprocessed=True, psm=11)
+        )
+        if pass2 is not None:
+            documents.append(pass2)
 
     first_pass_text = "\n".join(
         document.full_text for document in documents if document.full_text
     )
 
-    # Single 90-degree orientation rescue only if combined alphanumeric output < 20 chars.
-    if _alnum_count(first_pass_text) < 20:
+    # Single 90-degree orientation rescue only if combined alphanumeric output < 20 chars
+    # and sufficient OCR budget remains.
+    if (
+        _alnum_count(first_pass_text) < 20
+        and time.perf_counter() - ocr_start < _OCR_RESCUE_BUDGET_SECONDS
+    ):
         rotated_gray = clean_gray.transpose(Image.Transpose.ROTATE_90)
-        documents.append(_run_grayscale_string_ocr(rotated_gray, psm=6))
+        pass3 = _safe_ocr_pass(
+            "rotate90-psm6", lambda: _run_grayscale_string_ocr(rotated_gray, psm=6)
+        )
+        if pass3 is not None:
+            documents.append(pass3)
 
     normalized_lines = [
         line.model_copy(update={"text": normalize_ocr_transcript(line.text)})

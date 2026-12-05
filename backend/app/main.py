@@ -27,6 +27,13 @@ from app.api.routes import (
 )
 
 logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+logging.getLogger("app").setLevel(logging.INFO)
+logging.getLogger("safescan_engines").setLevel(logging.INFO)
 
 
 @asynccontextmanager

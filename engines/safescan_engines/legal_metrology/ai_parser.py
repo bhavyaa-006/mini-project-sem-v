@@ -94,14 +94,16 @@ def _extract_message_text(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def parse_ocr_text_with_openrouter(
+_OPENROUTER_TIMEOUT_SECONDS = 10.0
+
+
+def _build_openrouter_request(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     api_key: Optional[str] = None,
     model: str = "google/gemma-4-26b-a4b-it:free",
     base_url: str = "https://openrouter.ai/api/v1",
-) -> Optional[ParsedLegalMetrologyFields]:
-    """Structure noisy Tesseract OCR text into Legal Metrology fields via OpenRouter."""
+) -> Optional[tuple[str, dict[str, str], dict[str, Any]]]:
     if not ocr_text or not ocr_text.strip():
         return None
     if not api_key or not api_key.strip():
@@ -131,16 +133,10 @@ def parse_ocr_text_with_openrouter(
             {"role": "user", "content": user_payload},
         ],
     }
+    return endpoint, headers, body
 
-    try:
-        with httpx.Client(timeout=12.0) as client:
-            response = client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("OpenRouter Legal Metrology parsing request failed: %s", exc)
-        return None
 
+def _parse_openrouter_response(data: Any) -> Optional[ParsedLegalMetrologyFields]:
     raw_content = _extract_message_text(data) if isinstance(data, Mapping) else None
     if not raw_content:
         logger.warning("OpenRouter response contained no message content.")
@@ -152,3 +148,65 @@ def parse_ocr_text_with_openrouter(
     except Exception as exc:
         logger.warning("OpenRouter returned invalid Legal Metrology JSON: %s", exc)
         return None
+
+
+def parse_ocr_text_with_openrouter(
+    ocr_text: str,
+    existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+    api_key: Optional[str] = None,
+    model: str = "google/gemma-4-26b-a4b-it:free",
+    base_url: str = "https://openrouter.ai/api/v1",
+) -> Optional[ParsedLegalMetrologyFields]:
+    """Structure noisy Tesseract OCR text into Legal Metrology fields via OpenRouter."""
+    req = _build_openrouter_request(
+        ocr_text,
+        existing_fields=existing_fields,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+    )
+    if req is None:
+        return None
+    endpoint, headers, body = req
+
+    try:
+        with httpx.Client(timeout=_OPENROUTER_TIMEOUT_SECONDS) as client:
+            response = client.post(endpoint, headers=headers, json=body)
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("OpenRouter Legal Metrology parsing request failed: %s", exc)
+        return None
+
+    return _parse_openrouter_response(data)
+
+
+async def parse_ocr_text_with_openrouter_async(
+    ocr_text: str,
+    existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+    api_key: Optional[str] = None,
+    model: str = "google/gemma-4-26b-a4b-it:free",
+    base_url: str = "https://openrouter.ai/api/v1",
+) -> Optional[ParsedLegalMetrologyFields]:
+    """Async variant of parse_ocr_text_with_openrouter using httpx.AsyncClient."""
+    req = _build_openrouter_request(
+        ocr_text,
+        existing_fields=existing_fields,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+    )
+    if req is None:
+        return None
+    endpoint, headers, body = req
+
+    try:
+        async with httpx.AsyncClient(timeout=_OPENROUTER_TIMEOUT_SECONDS) as client:
+            response = await client.post(endpoint, headers=headers, json=body)
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("OpenRouter async Legal Metrology parsing failed: %s", exc)
+        return None
+
+    return _parse_openrouter_response(data)

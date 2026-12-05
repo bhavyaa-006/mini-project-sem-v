@@ -78,7 +78,7 @@ def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatc
     )
 
     assert isinstance(result, ParsedLegalMetrologyFields)
-    assert captured["timeout"] == 12.0
+    assert captured["timeout"] == 10.0
     assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer or-test-key"
     assert captured["headers"]["HTTP-Referer"] == "https://safescan.app"
@@ -305,3 +305,36 @@ def test_scan_upload_falls_back_to_barcode_when_scan_id_omitted(
     assert body["scan_id"] == scan_id
     assert body["legal_metrology"]["mrp"] == "MRP Rs. 60.00"
     assert body["legal_metrology"]["batch_number"] == "C42"
+
+
+def test_scan_upload_falls_back_cleanly_when_openrouter_times_out(
+    client, monkeypatch, tmp_path
+):
+    import asyncio
+
+    async def hanging_async_parser(*args, **kwargs):
+        await asyncio.sleep(5)
+        return None
+
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr("app.api.routes.scan._AI_WAIT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        "app.api.routes.scan.parse_ocr_text_with_openrouter_async",
+        hanging_async_parser,
+    )
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_text_from_image",
+        lambda _: "Ingredients: Sugar, Salt\nMRP Rs. 50.00\nNet Wt 100 g",
+    )
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "or-live-key")
+    headers = _register_and_login(client)
+
+    resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"file": ("timeout.png", b"img-bytes", "image/png")},
+    )
+    assert resp.status_code == 200, resp.text
+    legal = resp.json()["legal_metrology"]
+    assert legal["mrp"] == "MRP Rs. 50.00"
+    assert legal["net_quantity"] == "Net Wt 100 g"

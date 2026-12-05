@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -22,7 +22,10 @@ from safescan_engines.health.ingredient_matcher import (
 )
 from safescan_engines.health.nutri_score import calculate_nutri_score
 from safescan_engines.health.personal_flags import check_personal_flags
-from safescan_engines.legal_metrology.ai_parser import parse_ocr_text_with_openrouter
+from safescan_engines.legal_metrology.ai_parser import (
+    parse_ocr_text_with_openrouter,
+    parse_ocr_text_with_openrouter_async,
+)
 from safescan_engines.legal_metrology.compliance import (
     evaluate_legal_metrology,
     parse_batch_number as _batch_number,
@@ -755,6 +758,10 @@ def _should_upgrade_with_ai(
     return False
 
 
+AI_UNSET = object()
+_DEFAULT_SYNC_PARSER = parse_ocr_text_with_openrouter
+
+
 def _apply_openrouter_enrichment(
     raw_text: str,
     *,
@@ -767,35 +774,39 @@ def _apply_openrouter_enrichment(
     off_verified_fields: Mapping[str, str],
     unidentified: bool = False,
     timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
 ) -> tuple[bool, list[str]]:
-    api_key = settings.OPENROUTER_API_KEY
-    if not raw_text.strip() or not api_key or not api_key.strip():
-        logger.info(
-            "OpenRouter enrichment skipped (has_ocr_text=%s, has_api_key=%s)",
-            bool(raw_text.strip()),
-            bool(api_key and api_key.strip()),
-        )
-        return False, missing_fields
+    if precomputed_ai_fields is not AI_UNSET:
+        parsed = precomputed_ai_fields
+    else:
+        api_key = settings.OPENROUTER_API_KEY
+        if not raw_text.strip() or not api_key or not api_key.strip():
+            logger.info(
+                "OpenRouter enrichment skipped (has_ocr_text=%s, has_api_key=%s)",
+                bool(raw_text.strip()),
+                bool(api_key and api_key.strip()),
+            )
+            return False, missing_fields
 
-    logger.info(
-        "Calling parse_ocr_text_with_openrouter model=%s ocr_len=%d",
-        settings.OPENROUTER_MODEL,
-        len(raw_text),
-    )
-    ai_start = time.perf_counter()
-    parsed = parse_ocr_text_with_openrouter(
-        raw_text,
-        existing_fields=legal_values,
-        api_key=api_key,
-        model=settings.OPENROUTER_MODEL,
-        base_url=settings.OPENROUTER_BASE_URL,
-    )
-    if timings is not None:
-        timings["ai_ms"] = round(
-            timings.get("ai_ms", 0.0) + (time.perf_counter() - ai_start) * 1000, 1
+        logger.info(
+            "Calling parse_ocr_text_with_openrouter model=%s ocr_len=%d",
+            settings.OPENROUTER_MODEL,
+            len(raw_text),
         )
+        ai_start = time.perf_counter()
+        parsed = parse_ocr_text_with_openrouter(
+            raw_text,
+            existing_fields=legal_values,
+            api_key=api_key,
+            model=settings.OPENROUTER_MODEL,
+            base_url=settings.OPENROUTER_BASE_URL,
+        )
+        if timings is not None:
+            timings["ai_ms"] = round(
+                timings.get("ai_ms", 0.0) + (time.perf_counter() - ai_start) * 1000, 1
+            )
     if parsed is None:
-        logger.warning("parse_ocr_text_with_openrouter returned None; using Stage 2 regex output")
+        logger.warning("OpenRouter returned None; using Stage 2 regex output")
         return False, missing_fields
 
     returned_non_null = {
@@ -882,13 +893,11 @@ def _apply_openrouter_enrichment(
     return changed, updated_missing
 
 
-def _legal_metrology(
+def _build_product_legal_context(
     raw_text: str,
     product: Product,
     domain: ProductDomain,
-    *,
-    timings: Optional[dict[str, float]] = None,
-) -> tuple[LegalMetrology, ComplianceResult]:
+) -> dict[str, Any]:
     evidence_text = _legal_evidence_text(raw_text, product)
     result = evaluate_legal_metrology(
         evidence_text,
@@ -1340,6 +1349,44 @@ def _legal_metrology(
         for field in missing_fields
         if field not in off_verified_fields
     ]
+    return {
+        "result": result,
+        "legal_values": legal_values,
+        "checks": checks,
+        "field_statuses": field_statuses,
+        "verified_fields": verified_fields,
+        "filtered_missing": filtered_missing,
+        "display_fields": display_fields,
+        "off_verified_fields": off_verified_fields,
+        "mandatory_clause_ids": mandatory_clause_ids,
+        "compliance_score": compliance_score,
+        "country_check": country_check,
+        "notes": notes,
+    }
+
+
+def _legal_metrology(
+    raw_text: str,
+    product: Product,
+    domain: ProductDomain,
+    *,
+    timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
+) -> tuple[LegalMetrology, ComplianceResult]:
+    ctx = _build_product_legal_context(raw_text, product, domain)
+    result = ctx["result"]
+    legal_values = ctx["legal_values"]
+    checks = ctx["checks"]
+    field_statuses = ctx["field_statuses"]
+    verified_fields = ctx["verified_fields"]
+    filtered_missing = ctx["filtered_missing"]
+    display_fields = ctx["display_fields"]
+    off_verified_fields = ctx["off_verified_fields"]
+    mandatory_clause_ids = ctx["mandatory_clause_ids"]
+    compliance_score = ctx["compliance_score"]
+    country_check = ctx["country_check"]
+    notes = ctx["notes"]
+
     ai_updated, filtered_missing = _apply_openrouter_enrichment(
         raw_text,
         legal_values=legal_values,
@@ -1351,6 +1398,7 @@ def _legal_metrology(
         off_verified_fields=off_verified_fields,
         unidentified=False,
         timings=timings,
+        precomputed_ai_fields=precomputed_ai_fields,
     )
     if ai_updated:
         verified_fields = list(
@@ -1577,6 +1625,7 @@ def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
     except (
         pytesseract.TesseractNotFoundError,
         pytesseract.TesseractError,
+        RuntimeError,
         OSError,
         ValueError,
     ) as exc:
@@ -1611,6 +1660,53 @@ def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
     return "\n".join([text, *enrichments]) if enrichments else text
 
 
+def _extract_unidentified_legal_values(
+    evidence_text: str,
+) -> tuple[dict[str, Optional[str]], Optional[str]]:
+    fields = extract_label_fields(evidence_text)
+    manufacturer = parse_manufacturer_and_contact(evidence_text)
+    manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
+    dates = parse_dates(evidence_text)
+    mrp = parse_mrp(evidence_text)
+    quantity = parse_net_quantity(evidence_text)
+    license_number = _fssai_license(evidence_text)
+    legal_values: dict[str, Optional[str]] = {
+        "mrp": ", ".join(mrp.raw_matches) or fields.mrp_text,
+        "net_quantity": quantity.raw_match or fields.net_quantity_text,
+        "manufacture_date": dates.mfg_date_raw,
+        "expiry_date": dates.expiry_raw,
+        "batch_number": _batch_number(evidence_text),
+        "manufacturer_name": manufacturer_name,
+        "manufacturer_address": manufacturer_address,
+        "consumer_care_details": " / ".join(
+            value
+            for value in (
+                manufacturer.consumer_care_phone,
+                manufacturer.consumer_care_email,
+            )
+            if value
+        )
+        or None,
+        "country_of_origin": manufacturer.country_of_origin,
+        "fssai_license_number": license_number,
+    }
+    return legal_values, fields.ingredients_text
+
+
+def extract_existing_legal_fields(
+    ocr_text: str,
+    product: Optional[Product] = None,
+) -> dict[str, Optional[str]]:
+    """Compute Stage 1 (OFF) + Stage 2 (regex) legal fields before calling async AI."""
+    if product is not None:
+        domain = _product_domain(product)
+        if domain is not None:
+            return _build_product_legal_context(ocr_text, product, domain)["legal_values"]
+    evidence_text = _legal_evidence_text(ocr_text, product) if product else ocr_text
+    legal_values, _ = _extract_unidentified_legal_values(evidence_text)
+    return legal_values
+
+
 class EngineAdapter:
     def analyze_unidentified_label(
         self,
@@ -1619,42 +1715,19 @@ class EngineAdapter:
         ocr_text: Optional[str] = None,
         product: Optional[Product] = None,
         timings: Optional[dict[str, float]] = None,
+        precomputed_ai_fields: Any = AI_UNSET,
     ) -> ProductAnalysisResponse:
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
-        fields = extract_label_fields(evidence_text)
+        legal_values, extracted_ingredients = _extract_unidentified_legal_values(
+            evidence_text
+        )
         ingredients_text = (
             _ingredients_for_analysis(product, ocr_text)
             if product
-            else fields.ingredients_text
+            else extracted_ingredients
         )
         ingredients_list = split_ingredients(ingredients_text)
-        manufacturer = parse_manufacturer_and_contact(evidence_text)
-        manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
-        dates = parse_dates(evidence_text)
-        mrp = parse_mrp(evidence_text)
-        quantity = parse_net_quantity(evidence_text)
-        license_number = _fssai_license(evidence_text)
-        legal_values = {
-            "mrp": ", ".join(mrp.raw_matches) or fields.mrp_text,
-            "net_quantity": quantity.raw_match or fields.net_quantity_text,
-            "manufacture_date": dates.mfg_date_raw,
-            "expiry_date": dates.expiry_raw,
-            "batch_number": _batch_number(evidence_text),
-            "manufacturer_name": manufacturer_name,
-            "manufacturer_address": manufacturer_address,
-            "consumer_care_details": " / ".join(
-                value
-                for value in (
-                    manufacturer.consumer_care_phone,
-                    manufacturer.consumer_care_email,
-                )
-                if value
-            )
-            or None,
-            "country_of_origin": manufacturer.country_of_origin,
-            "fssai_license_number": license_number,
-        }
         labels = {
             "mrp": "MRP",
             "net_quantity": "Net quantity",
@@ -1695,6 +1768,7 @@ class EngineAdapter:
             off_verified_fields={},
             unidentified=True,
             timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
         )
         legal = LegalMetrology(
             compliant=False,
@@ -1759,6 +1833,7 @@ class EngineAdapter:
         user_ingredient_preferences: Optional[List[str]] = None,
         user_skin_type: Optional[str] = None,
         timings: Optional[dict[str, float]] = None,
+        precomputed_ai_fields: Any = AI_UNSET,
     ) -> ProductAnalysisResponse:
         ingredients_text = _ingredients_for_analysis(product, ocr_text)
         ingredient_list = split_ingredients(ingredients_text)
@@ -1769,6 +1844,7 @@ class EngineAdapter:
                 ocr_text=ocr_text,
                 product=product,
                 timings=timings,
+                precomputed_ai_fields=precomputed_ai_fields,
             ).model_copy(update={
                 "id": str(product.id),
                 "name": _product_name(product),
@@ -1836,6 +1912,7 @@ class EngineAdapter:
             product,
             domain,
             timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
         )
         ranked_alternatives, alternatives = _rank_and_map_alternatives(
             db,

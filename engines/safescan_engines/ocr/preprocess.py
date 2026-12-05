@@ -5,6 +5,8 @@ import numpy as np
 
 try:
     import cv2
+    if hasattr(cv2, "setNumThreads"):
+        cv2.setNumThreads(1)
 except ImportError as exc:
     raise ImportError(
         "OpenCV is required for OCR preprocessing. Install with pip install -e '.[ocr]'"
@@ -14,8 +16,8 @@ except ImportError as exc:
 def load_pil_image(
     image_source: Path | str | bytes | np.ndarray,
     *,
-    max_side: int = 1280,
-    resize_threshold: int = 1280,
+    max_side: int = 1024,
+    resize_threshold: int = 1024,
 ):
     from PIL import Image, ImageOps
 
@@ -60,7 +62,7 @@ def load_image(image_source: Path | str | bytes | np.ndarray) -> np.ndarray:
 
 def normalize_image_size(
     image: np.ndarray,
-    max_side: int = 1280,
+    max_side: int = 1024,
 ) -> np.ndarray:
     height, width = image.shape[:2]
     longest_side = max(height, width)
@@ -87,7 +89,7 @@ def to_grayscale(img: np.ndarray) -> np.ndarray:
 def upscale_if_small(
     gray: np.ndarray,
     min_height: int = 800,
-    max_side: int = 1280,
+    max_side: int = 1024,
 ) -> np.ndarray:
     height = gray.shape[0]
     if height >= min_height:

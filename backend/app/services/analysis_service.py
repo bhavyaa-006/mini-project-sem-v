@@ -1,7 +1,7 @@
 """Persistence orchestration for product analysis and scan results."""
 import json
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -14,7 +14,7 @@ from app.schemas.analysis import (
     LegalMetrologyCheck,
     ProductAnalysisResponse,
 )
-from app.services.engine_adapter import EngineAdapter
+from app.services.engine_adapter import AI_UNSET, EngineAdapter
 
 
 def _latest_product_scan(db: Session, user: User, product: Product) -> Optional[Scan]:
@@ -157,6 +157,7 @@ def persist_unidentified_analysis(
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
 ) -> ProductAnalysisResponse:
     """Persist an OCR scan without inventing a linked product."""
     started = time.perf_counter()
@@ -173,6 +174,7 @@ def persist_unidentified_analysis(
             scan_id=str(scan.id),
             ocr_text=ocr_text,
             timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
         )
         db.add(
             Result(
@@ -341,6 +343,7 @@ def update_existing_scan_analysis(
     ocr_text: Optional[str],
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
 ) -> ProductAnalysisResponse:
     """Merge a new label photo into an existing user's scan and report."""
     started = time.perf_counter()
@@ -356,12 +359,14 @@ def update_existing_scan_analysis(
                 user_ingredient_preferences=user.ingredient_preferences,
                 user_skin_type=user.skin_type,
                 timings=timings,
+                precomputed_ai_fields=precomputed_ai_fields,
             )
         else:
             response = adapter.analyze_unidentified_label(
                 scan_id=str(scan.id),
                 ocr_text=ocr_text,
                 timings=timings,
+                precomputed_ai_fields=precomputed_ai_fields,
             )
 
         if scan.product is not None:
