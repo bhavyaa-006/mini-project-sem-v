@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="SafeScan / PackCheck AI Hero Banner">
+  <defs>
+    <linearGradient id="canvasGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7FBF8" />
+      <stop offset="60%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F0FDF4" />
+    </linearGradient>
+    <pattern id="softDots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#CBD5E1" fill-opacity="0.55" />
+    </pattern>
+  </defs>
+
+  
+  <rect width="1200" height="380" rx="18" fill="url(#canvasGrad)" />
+  <rect width="1200" height="380" rx="18" fill="url(#softDots)" />
+  <rect x="0.75" y="0.75" width="1198.5" height="378.5" rx="17.25" fill="none" stroke="#E2E8F0" stroke-width="1.5" />
+
+  
+  <g transform="translate(48, 30)">
+    
+    <ellipse cx="14" cy="17" rx="11" ry="13" fill="#16A34A" />
+    <ellipse cx="14" cy="18" rx="7.5" ry="9" fill="#DCFCE7" />
+    <circle cx="14" cy="20" r="4.2" fill="#854D0E" />
+    <path d="M 14 4 C 14 1, 19 0, 21 3 C 18 5, 15 5, 14 4 Z" fill="#22C55E" />
+
+    <text x="34" y="18" fill="#111827" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="18" font-weight="800" letter-spacing="-0.3">Safe<tspan fill="#16A34A">Scan</tspan></text>
+    <rect x="122" y="4" width="24" height="16" rx="4" fill="#F1F5F9" stroke="#CBD5E1" />
+    <text x="134" y="15" text-anchor="middle" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700">AI</text>
+    <text x="34" y="31" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="700" letter-spacing="1.4">PACKCHECK AI</text>
+  </g>
+
+  
+  <rect x="48" y="82" width="332" height="28" rx="14" fill="#ECFDF5" stroke="#BBF7D0" />
+  <text x="64" y="100" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">✦ Independent Health &amp; Statutory Analysis</text>
+
+  
+  <text x="48" y="154" fill="#111827" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-0.8">
+    <tspan x="48" dy="0">Make the <tspan fill="#16A34A" font-style="italic">right choices</tspan> for</tspan>
+    <tspan x="48" dy="46">your health &amp; pantry</tspan>
+  </text>
+
+  
+  <text x="48" y="236" fill="#4B5563" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400">
+    <tspan x="48" dy="0">Automated FSSAI, CDSCO, and Legal Metrology (PCR 2011) verification</tspan>
+    <tspan x="48" dy="23">via barcode lookup, multi-panel label OCR, and toxicological screening.</tspan>
+  </text>
+
+  
+  <g font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">
+    <rect x="48" y="294" width="136" height="34" rx="17" fill="#16A34A" />
+    <text x="116" y="315" text-anchor="middle" fill="#FFFFFF">Nutri-Score &amp; INCI</text>
+
+    <rect x="194" y="294" width="154" height="34" rx="17" fill="#FFFFFF" stroke="#E2E8F0" />
+    <text x="271" y="315" text-anchor="middle" fill="#334155">PCR 2011 Rule 6</text>
+
+    <rect x="358" y="294" width="174" height="34" rx="17" fill="#FFFFFF" stroke="#E2E8F0" />
+    <text x="445" y="315" text-anchor="middle" fill="#334155">Vision + Tesseract OCR</text>
+  </g>
+
+  
+  <g transform="translate(656, 36)">
+    
+    <rect x="6" y="8" width="356" height="300" rx="20" fill="#E2E8F0" fill-opacity="0.45" />
+    
+    <rect x="0" y="0" width="356" height="300" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" />
+
+    
+    <text x="22" y="32" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8">LIVE PRODUCT SCAN</text>
+    <rect x="234" y="16" width="100" height="22" rx="11" fill="#ECFDF5" />
+    <text x="284" y="30" text-anchor="middle" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">FSSAI · CDSCO</text>
+
+    
+    <rect x="22" y="50" width="54" height="54" rx="12" fill="#F8FAFC" stroke="#E2E8F0" />
+    <rect x="41" y="64" width="16" height="26" rx="3" fill="none" stroke="#94A3B8" stroke-width="1.6" />
+    <line x1="45" y1="61" x2="53" y2="61" stroke="#94A3B8" stroke-width="2" />
+
+    <text x="90" y="67" fill="#16A34A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.6">SAFESCAN VERIFIED</text>
+    <text x="90" y="86" fill="#111827" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700">Packaged Food &amp; Care</text>
+    <text x="90" y="103" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="12">Multi-Panel Label + Barcode Audit</text>
+
+    
+    <rect x="22" y="122" width="312" height="78" rx="14" fill="#F8FAFC" stroke="#F1F5F9" />
+    <text x="38" y="143" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700">SAFESCAN SCORE</text>
+    <text x="38" y="178" fill="#16A34A" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="30" font-weight="800">86<tspan fill="#94A3B8" font-size="16" font-weight="600">/100</tspan></text>
+
+    
+    <rect x="190" y="138" width="128" height="44" rx="11" fill="#EF4444" />
+    <text x="254" y="157" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">1 Hazard Flag</text>
+    <text x="254" y="172" text-anchor="middle" fill="#FEE2E2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">INS 102 · Low</text>
+
+    
+    <rect x="22" y="216" width="176" height="26" rx="13" fill="#ECFDF5" stroke="#BBF7D0" />
+    <text x="34" y="233" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">✓ Zero Added Cane Sugar</text>
+
+    <rect x="22" y="250" width="156" height="26" rx="13" fill="#EFF6FF" stroke="#BFDBFE" />
+    <text x="34" y="267" fill="#1D4ED8" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">✓ PCR 2011 Verified</text>
+  </g>
+
+  
+  <g transform="translate(1038, 112)">
+    
+    <path d="M 54 14 C 54 2, 70 -2, 74 8 C 66 15, 58 16, 54 14 Z" fill="#16A34A" />
+    <path d="M 52 15 C 48 5, 36 4, 34 12 C 41 17, 48 17, 52 15 Z" fill="#22C55E" />
+
+    
+    <path d="M 54 16 C 80 16, 98 48, 98 84 C 98 118, 78 136, 54 136 C 30 136, 10 118, 10 84 C 10 48, 28 16, 54 16 Z" fill="#15803D" />
+    
+    <path d="M 54 24 C 74 24, 89 52, 89 83 C 89 111, 73 127, 54 127 C 35 127, 19 111, 19 83 C 19 52, 34 24, 54 24 Z" fill="#DCFCE7" />
+
+    
+    <path d="M 38 62 Q 43 56 48 62" fill="none" stroke="#14532D" stroke-width="2.6" stroke-linecap="round" />
+    <path d="M 60 62 Q 65 56 70 62" fill="none" stroke="#14532D" stroke-width="2.6" stroke-linecap="round" />
+    <circle cx="34" cy="69" r="4" fill="#FCA5A5" fill-opacity="0.7" />
+    <circle cx="74" cy="69" r="4" fill="#FCA5A5" fill-opacity="0.7" />
+    <path d="M 47 70 Q 54 78 61 70" fill="none" stroke="#14532D" stroke-width="2.6" stroke-linecap="round" />
+
+    
+    <circle cx="54" cy="98" r="19" fill="#92400E" />
+    <circle cx="48" cy="92" r="5" fill="#B45309" />
+
+    
+    <path d="M 14 78 Q 2 70 6 58" fill="none" stroke="#14532D" stroke-width="3" stroke-linecap="round" />
+    <path d="M 94 78 Q 106 70 102 58" fill="none" stroke="#14532D" stroke-width="3" stroke-linecap="round" />
+    <path d="M 42 134 L 42 152 L 34 152" fill="none" stroke="#14532D" stroke-width="3" stroke-linecap="round" />
+    <path d="M 66 134 L 66 152 L 74 152" fill="none" stroke="#14532D" stroke-width="3" stroke-linecap="round" />
+
+    
+    <text x="54" y="176" text-anchor="middle" fill="#16A34A" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="13" font-style="italic" font-weight="700">Meet Sprout!</text>
+  </g>
+</svg>
