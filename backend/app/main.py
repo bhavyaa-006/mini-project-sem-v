@@ -96,10 +96,11 @@ async def internal_error_handler(request, exc: Exception):
 
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
+_cors_origins = settings.cors_origins_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )

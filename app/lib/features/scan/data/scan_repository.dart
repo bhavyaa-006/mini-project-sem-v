@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../../core/config/env.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/network/api_exception.dart';
 import '../../result/data/models/scan_result.dart';
@@ -61,7 +62,7 @@ class RealProductLookupRepository implements ProductLookupRepository {
       options: Options(
         contentType: 'multipart/form-data',
         sendTimeout: const Duration(seconds: 60),
-        receiveTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: Env.receiveTimeoutSeconds),
       ),
     );
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
@@ -88,7 +89,7 @@ class RealProductLookupRepository implements ProductLookupRepository {
       options: Options(
         contentType: 'multipart/form-data',
         sendTimeout: const Duration(seconds: 60),
-        receiveTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: Env.receiveTimeoutSeconds),
       ),
     );
     return ScanResult.fromJson(response.data ?? <String, dynamic>{});
@@ -108,11 +109,11 @@ class RealProductLookupRepository implements ProductLookupRepository {
     final filename = (isPng || isWebp || extension.endsWith('.jpg') || extension.endsWith('.jpeg'))
         ? rawName
         : '$rawName.jpg';
-    final fileSize = await File(stablePath).length();
-    debugPrint('Prepared OCR upload file=$filename bytes=$fileSize type=$contentType');
+    final bytes = await File(stablePath).readAsBytes();
+    debugPrint('Prepared OCR upload file=$filename bytes=${bytes.length} type=$contentType');
     return FormData.fromMap(<String, dynamic>{
-      'file': await MultipartFile.fromFile(
-        stablePath,
+      'file': MultipartFile.fromBytes(
+        bytes,
         filename: filename,
         contentType: contentType,
       ),
