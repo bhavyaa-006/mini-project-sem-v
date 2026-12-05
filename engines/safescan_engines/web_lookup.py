@@ -10,7 +10,11 @@ from typing import Any, Literal, Optional
 import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from safescan_engines.data_sources.normalizer import is_cosmetic_product, normalize_product_type
+from safescan_engines.classifier import (
+    detect_product_type,
+    normalize_product_type,
+    to_internal_category,
+)
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.legal_metrology.ai_parser import (
     _clean_scalar,
@@ -70,18 +74,21 @@ class WebProductExtraction(BaseModel):
 
     @model_validator(mode="after")
     def _resolve_product_type(self) -> "WebProductExtraction":
-        if is_cosmetic_product(
-            product_name=self.product_name,
-            ingredients=self.ingredients,
-            tags=self.product_type or self.category,
-        ):
-            self.product_type = "cosmetics"
-            self.category = "cosmetic"
+        detected = detect_product_type(
+            {
+                "product_name": self.product_name,
+                "brand": self.brand,
+                "ingredients": self.ingredients,
+                "nutrition_per_100g": self.nutrition_per_100g,
+                "product_type": self.product_type,
+                "category": self.category,
+            }
+        )
+        ptype = detected or self.product_type or normalize_product_type(self.category)
+        self.product_type = ptype
+        self.category = to_internal_category(ptype)
+        if ptype == "cosmetics":
             self.nutrition_per_100g = {}
-        else:
-            ptype = self.product_type or normalize_product_type(self.category)
-            self.product_type = ptype
-            self.category = "cosmetic" if ptype == "cosmetics" else ("food" if ptype == "food" else None)
         return self
 
     @field_validator("ingredients", mode="before")

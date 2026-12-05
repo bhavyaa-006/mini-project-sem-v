@@ -485,3 +485,207 @@ def test_food_vs_cosmetics_product_type_separation_and_inci_detection(db_session
     food_analysis = adapter.analyze_product(db_session, food_product, scan_id="sep-food-1")
     assert food_analysis.product_type == "food"
     assert food_analysis.nutri_score == "A"
+
+
+def test_shampoo_barcode_stub_from_off_checks_obf_and_web_lookup_and_classifies_cosmetics(
+    client, db_session, monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+    from safescan_engines.classifier import classify_product_type
+
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+
+    # Direct classifier parity check for OFF-sourced shampoo.
+    assert (
+        classify_product_type(
+            {
+                "_safescan_source": "off",
+                "product_name": "Dove Intense Repair Shampoo",
+                "ingredients_text": "Aqua, Sodium Laureth Sulfate, Dimethicone",
+                "nutriments": {},
+            }
+        )
+        == "cosmetics"
+    )
+
+    called_hosts: list[str] = []
+    web_lookup_calls: list[str] = []
+
+    class FakeWaterfallClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None):
+            called_hosts.append(url)
+            req = httpx.Request("GET", url)
+            if "8901030777001" in url:
+                if "openfoodfacts.org" in url:
+                    # Stub entry on world.openfoodfacts.org with empty nutriments & empty ingredients.
+                    return httpx.Response(
+                        200,
+                        request=req,
+                        json={
+                            "status": 1,
+                            "product": {
+                                "code": "8901030777001",
+                                "product_name": "Dove Intense Repair Shampoo",
+                                "nutriments": {},
+                            },
+                        },
+                    )
+                if "openbeautyfacts.org" in url:
+                    return httpx.Response(
+                        200,
+                        request=req,
+                        json={
+                            "status": 1,
+                            "product": {
+                                "code": "8901030777001",
+                                "product_name": "Dove Intense Repair Shampoo",
+                                "brands": "Dove",
+                                "ingredients_text": "Aqua, Sodium Laureth Sulfate, Cocamidopropyl Betaine, Dimethicone",
+                                "categories_tags": ["en:shampoos", "en:hair-care"],
+                            },
+                        },
+                    )
+            if "8901030777002" in url:
+                if "openfoodfacts.org" in url:
+                    return httpx.Response(
+                        200,
+                        request=req,
+                        json={
+                            "status": 1,
+                            "product": {
+                                "code": "8901030777002",
+                                "product_name": "Head & Shoulders Anti-Dandruff Shampoo",
+                                "nutriments": {},
+                            },
+                        },
+                    )
+                return httpx.Response(200, request=req, json={"status": 0})
+            return httpx.Response(404, request=req, json={"status": 0})
+
+    async def fake_web_lookup(**kwargs):
+        web_lookup_calls.append(kwargs.get("barcode") or "")
+        return WebProductExtraction(
+            product_name="Head & Shoulders Anti-Dandruff Shampoo",
+            brand="Head & Shoulders",
+            category="cosmetic",
+            product_type="cosmetics",
+            ingredients=["Aqua", "Sodium Laureth Sulfate", "Sodium Lauryl Sulfate", "Dimethicone"],
+            source_urls=["https://example.in/head-and-shoulders"],
+            match_confidence="high",
+        )
+
+    monkeypatch.setattr("app.services.off_client.httpx.AsyncClient", FakeWaterfallClient)
+    monkeypatch.setattr("app.services.product_service.lookup_product_on_web_async", fake_web_lookup)
+
+    headers = _auth_headers(client, "shampoo-parity")
+
+    # Case 1: OFF has stub, OBF has full shampoo data -> parallel check picks OBF + classifies cosmetics.
+    prod_resp = client.get("/api/v1/products/8901030777001", headers=headers)
+    assert prod_resp.status_code == 200, prod_resp.text
+    assert prod_resp.json()["product_type"] == "cosmetics"
+    assert prod_resp.json()["category"] == "cosmetic"
+    assert any("openfoodfacts.org/api/v2/product/8901030777001" in u for u in called_hosts)
+    assert any("openbeautyfacts.org/api/v2/product/8901030777001" in u for u in called_hosts)
+
+    analyze_resp = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"barcode": "8901030777001", "category": "auto"},
+    )
+    assert analyze_resp.status_code == 200, analyze_resp.text
+    ab = analyze_resp.json()
+    assert ab["product_type"] == "cosmetics"
+    assert ab["category"] == "cosmetic"
+    assert ab["nutri_score"] is None
+    assert ab["nutrition_facts"] == {}
+    assert "nutri-score unavailable" not in ab["summary"].casefold()
+    assert "insufficient nutrition" not in ab["summary"].casefold()
+    assert not any("nutri-score" in n.casefold() for n in ab["negative_points"])
+
+    # Case 2: OFF has stub & empty ingredients, OBF misses -> triggers web_lookup BEFORE returning.
+    prod2_resp = client.get("/api/v1/products/8901030777002", headers=headers)
+    assert prod2_resp.status_code == 200, prod2_resp.text
+    assert "8901030777002" in web_lookup_calls
+    assert prod2_resp.json()["product_type"] == "cosmetics"
+    assert "Sodium Laureth Sulfate" in (prod2_resp.json()["ingredients_text"] or "")
+
+    analyze2_resp = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"barcode": "8901030777002", "category": "auto"},
+    )
+    assert analyze2_resp.status_code == 200, analyze2_resp.text
+    ab2 = analyze2_resp.json()
+    assert ab2["product_type"] == "cosmetics"
+    assert ab2["nutri_score"] is None
+    assert ab2["source"] == "web_search"
+    assert not any("nutri-score" in n.casefold() for n in ab2["negative_points"])
+
+    # Case 3: Barcode vs. Label OCR parity for the exact same shampoo.
+    img = Image.new("RGB", (300, 200), "white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+
+    async def fake_shampoo_vision(*args, **kwargs):
+        return VisionExtractionOutcome(
+            extraction=VisionLabelExtraction(
+                product_name="Head & Shoulders Anti-Dandruff Shampoo",
+                brand="Head & Shoulders",
+                ingredients=["Aqua", "Sodium Laureth Sulfate", "Dimethicone"],
+                mrp="MRP: ₹240.00",
+                net_quantity="180 ml",
+                raw_ocr_text="Head & Shoulders Shampoo Ingredients: Aqua, Sodium Laureth Sulfate",
+            ),
+            model_used="google/gemma-4-26b-a4b-it:free",
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.scan.extract_label_with_openrouter_vision_async",
+        fake_shampoo_vision,
+    )
+    ocr_resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files={"files": ("shampoo.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert ocr_resp.status_code == 200, ocr_resp.text
+    ob = ocr_resp.json()
+    assert ob["product_type"] == ab2["product_type"] == "cosmetics"
+    assert ob["category"] == ab2["category"] == "cosmetic"
+    assert ob["nutri_score"] is None
+
+    # Case 4: Previously misclassified cached shampoo ('food') immediately flips to 'cosmetics'.
+    stale_product = Product(
+        barcode="8901030888001",
+        name="Head & Shoulders Anti-Dandruff Shampoo",
+        brand="Head & Shoulders",
+        category="food",
+        nutri_score="D",
+        ingredients_text="",
+        off_data=json.dumps(
+            {
+                "_safescan_source": "off",
+                "_safescan_last_live_check": datetime.now(timezone.utc).isoformat(),
+                "product_name": "Head & Shoulders Anti-Dandruff Shampoo",
+                "nutriments": {},
+            }
+        ),
+    )
+    db_session.add(stale_product)
+    db_session.commit()
+
+    fixed_resp = client.get("/api/v1/products/8901030888001", headers=headers)
+    assert fixed_resp.status_code == 200, fixed_resp.text
+    assert fixed_resp.json()["product_type"] == "cosmetics"
+    assert fixed_resp.json()["category"] == "cosmetic"
+    assert fixed_resp.json()["nutri_score"] is None

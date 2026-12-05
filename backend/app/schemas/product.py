@@ -1,6 +1,6 @@
 from typing import Optional, Union
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, computed_field
 
 
 class ProductResponse(BaseModel):
@@ -14,5 +14,11 @@ class ProductResponse(BaseModel):
     safety_score: Optional[float] = None
     ingredients_text: Optional[str] = None
     image_url: Optional[str] = None
+
+    @computed_field
+    @property
+    def product_type(self) -> str:
+        low = (self.category or "").strip().casefold()
+        return "cosmetics" if low in {"cosmetic", "cosmetics"} else "food"
 
     model_config = ConfigDict(from_attributes=True)

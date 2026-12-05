@@ -7,6 +7,11 @@ from collections.abc import Mapping
 from typing import Any, Optional
 from sqlalchemy.orm import Session
 
+from safescan_engines.classifier import (
+    classify_product_type,
+    detect_product_type,
+    to_internal_category,
+)
 from safescan_engines.web_lookup import (
     lookup_product_on_web_async,
     web_extraction_to_off_payload,
@@ -35,17 +40,21 @@ def _read_off_data(raw: object) -> dict[str, object]:
 
 
 def _needs_web_enrichment(raw: Optional[Mapping[str, Any]]) -> bool:
-    """Return True when Tier 1 missed or returned empty ingredients and empty nutriments."""
+    """Return True when ingredients are empty, product_name is missing, or product_type is ambiguous."""
     if not raw:
         return True
     has_ingredients = bool(
         str(raw.get("ingredients_text") or raw.get("ingredients_text_en") or "").strip()
     )
-    nutriments = raw.get("nutriments")
-    has_nutriments = isinstance(nutriments, Mapping) and any(
-        v is not None and not isinstance(v, bool) for v in nutriments.values()
-    )
-    return not has_ingredients and not has_nutriments
+    product_name = str(raw.get("product_name") or raw.get("product_name_en") or "").strip()
+    has_name = bool(product_name) and product_name.casefold() not in {
+        "unknown",
+        "unknown product",
+        "none",
+        "null",
+    }
+    has_clear_type = detect_product_type(raw) is not None
+    return not has_ingredients or not has_name or not has_clear_type
 
 
 async def _enrich_with_web_search(
@@ -68,15 +77,30 @@ async def _enrich_with_web_search(
 
 
 async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto") -> Optional[Product]:
-    """Return cached product, enriching sparse OFF/OBF/OPF or web-search metadata."""
-    # 1. Try DB cache first
+    """Return cached product, correcting stale classification and running full Tier 1+2 waterfall."""
+    # 1. Try DB cache first — re-classify and enrich if stale, misclassified, or missing ingredients.
     product = db.query(Product).filter(Product.barcode == barcode).first()
     if product:
         cached_data = _read_off_data(product.off_data)
-        if product_data_needs_refresh(cached_data, category=category):
+        cached_record = {
+            **cached_data,
+            "name": product.name,
+            "brand": product.brand,
+            "category": product.category,
+            "ingredients_text": product.ingredients_text or cached_data.get("ingredients_text") or "",
+        }
+        reclassified_type = classify_product_type(cached_record)
+        expected_category = to_internal_category(reclassified_type) or "food"
+        category_drifted = expected_category != (product.category or "").strip().casefold()
+        missing_ingredients = not bool((product.ingredients_text or "").strip())
+
+        if category_drifted or missing_ingredients or product_data_needs_refresh(cached_data, category=category):
             fetched = await fetch_product(barcode, category)
-            if _needs_web_enrichment(fetched):
-                web_payload = await _enrich_with_web_search(barcode, fetched or cached_data)
+            candidate = merge_product_data(cached_data, fetched) if fetched else dict(cached_data)
+            candidate.setdefault("product_name", product.name if product.name != "Unknown" else "")
+            candidate.setdefault("ingredients_text", product.ingredients_text or "")
+            if _needs_web_enrichment(candidate):
+                web_payload = await _enrich_with_web_search(barcode, candidate)
                 if web_payload:
                     fetched = merge_product_data(fetched or {}, web_payload)
             checked_at = datetime.now(timezone.utc).isoformat()
@@ -88,25 +112,35 @@ async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto"
                     fields["name"] if fields["name"] != "Unknown" else product.name
                 )
                 product.brand = fields["brand"] or product.brand
-                if fields.get("category") and fields["category"] != product.category:
-                    product.category = fields["category"]
+                product.category = fields["category"]
                 product.ingredients_text = (
                     fields["ingredients_text"] or product.ingredients_text
                 )
                 product.image_url = fields["image_url"] or product.image_url
-                product.nutri_score = fields["nutri_score"] or product.nutri_score
+                product.nutri_score = (
+                    None
+                    if fields["category"] == "cosmetic"
+                    else (fields["nutri_score"] or product.nutri_score)
+                )
                 product.off_data = json.dumps(merged)
                 product._off_data_refreshed = True
             else:
+                product.category = expected_category
+                if expected_category == "cosmetic":
+                    product.nutri_score = None
+                cached_data["product_type"] = reclassified_type
+                cached_data["_safescan_inferred_category"] = expected_category
                 cached_data[OFF_CHECKED_AT] = checked_at
                 product.off_data = json.dumps(cached_data)
+                if category_drifted:
+                    product._off_data_refreshed = True
             db.commit()
             db.refresh(product)
         return product
 
-    # 2. Fetch from Tier 1 (OFF / OBF / OPF)
+    # 2. Fetch parallel OFF + OBF (+ OPF when needed)
     raw = await fetch_product(barcode, category)
-    # 3. Tier 2 Open-Web Product Search when Tier 1 misses or lacks ingredients & nutriments
+    # 3. Tier 2 Open-Web Product Search when missing, empty ingredients, missing name, or ambiguous type
     if _needs_web_enrichment(raw):
         web_payload = await _enrich_with_web_search(barcode, raw)
         if web_payload:

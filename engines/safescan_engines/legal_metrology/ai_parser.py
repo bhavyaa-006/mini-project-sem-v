@@ -11,9 +11,10 @@ from typing import Any, Literal, Mapping, Optional, Sequence
 import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from safescan_engines.data_sources.normalizer import (
-    is_cosmetic_product,
+from safescan_engines.classifier import (
+    detect_product_type,
     normalize_product_type,
+    to_internal_category,
 )
 
 logger = logging.getLogger(__name__)
@@ -156,20 +157,24 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
                 self.mrp = self.mrp_raw
             elif self.mrp_value is not None:
                 self.mrp = f"₹{self.mrp_value:.2f}"
-        if is_cosmetic_product(
-            product_name=self.product_name,
-            ingredients=self.ingredients,
-            raw_text=self.raw_ocr_text,
-            cdsco_license=self.cdsco_license_number,
-            tags=self.product_type or self.category,
-        ):
-            self.product_type = "cosmetics"
-            self.category = "cosmetic"
+        detected = detect_product_type(
+            {
+                "product_name": self.product_name,
+                "brand": self.brand,
+                "ingredients": self.ingredients,
+                "raw_ocr_text": self.raw_ocr_text,
+                "cdsco_license_number": self.cdsco_license_number,
+                "fssai_license_number": self.fssai_license_number,
+                "nutrition_facts": self.nutrition_facts,
+                "product_type": self.product_type,
+                "category": self.category,
+            }
+        )
+        ptype = detected or self.product_type or normalize_product_type(self.category)
+        self.product_type = ptype
+        self.category = to_internal_category(ptype)
+        if ptype == "cosmetics":
             self.nutrition_facts = {}
-        else:
-            ptype = self.product_type or normalize_product_type(self.category)
-            self.product_type = ptype
-            self.category = "cosmetic" if ptype == "cosmetics" else ("food" if ptype == "food" else None)
         return self
 
     @field_validator("category", "product_type", mode="before")

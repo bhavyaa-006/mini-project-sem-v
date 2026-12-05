@@ -50,7 +50,9 @@ class RealProductLookupRepository implements ProductLookupRepository {
       ApiEndpoints.analyze,
       data: <String, dynamic>{
         'barcode': barcode,
-        'category': product?['category']?.toString() ?? 'auto',
+        'category':
+            (product?['product_type'] ?? product?['category'])?.toString() ??
+            'auto',
         if (product?['name'] != null) 'product_name': product!['name'],
       },
     );

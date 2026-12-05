@@ -14,9 +14,10 @@ from safescan_engines.alternatives.recommender import (
     AlternativeRecommendation,
     rank_and_explain_alternatives,
 )
-from safescan_engines.data_sources.normalizer import (
-    is_cosmetic_product,
+from safescan_engines.classifier import (
+    detect_product_type,
     normalize_product_type,
+    to_internal_category,
 )
 from safescan_engines.health.cosmetic_score import calculate_cosmetic_score
 from safescan_engines.health.ingredient_matcher import (
@@ -143,46 +144,81 @@ def _product_brand(product: Product) -> str | None:
     )
 
 
-def _product_category(product: Product) -> str | None:
-    from app.services.off_client import COSMETIC_TAG_KEYWORDS, SOURCE_KEY, INFERRED_CATEGORY_KEY
+def resolve_product_classification(
+    product: Optional[Product] = None,
+    *,
+    vision: Optional[VisionLabelExtraction] = None,
+    ocr_text: Optional[str] = None,
+    ingredients_text: Optional[str] = None,
+    ingredients_list: Sequence[str] = (),
+    category_hint: Optional[str] = None,
+    allow_unknown: bool = False,
+) -> Optional[str]:
+    """Unified classification boundary calling engines/safescan_engines/classifier.py."""
+    data = dict(_read_off_data(product.off_data)) if product is not None else {}
+    record: dict[str, Any] = dict(data)
+    if product is not None:
+        if _product_name(product):
+            record["name"] = _product_name(product)
+        if _product_brand(product):
+            record["brand"] = _product_brand(product)
+        if product.ingredients_text and not record.get("ingredients_text"):
+            record["ingredients_text"] = product.ingredients_text
+        if product.category and not record.get("category"):
+            record["category"] = product.category
+    if ingredients_text:
+        record["ingredients_text"] = ingredients_text
+    if ingredients_list:
+        record["ingredients"] = list(ingredients_list)
+    if ocr_text:
+        record["ocr_text"] = ocr_text
+    if vision is not None:
+        if vision.product_name:
+            record["product_name"] = vision.product_name
+        if vision.brand:
+            record["brand"] = vision.brand
+        if vision.ingredients:
+            record["ingredients"] = list(vision.ingredients)
+        if vision.raw_ocr_text:
+            record["raw_ocr_text"] = vision.raw_ocr_text
+        if vision.cdsco_license_number:
+            record["cdsco_license_number"] = vision.cdsco_license_number
+        if vision.fssai_license_number:
+            record["fssai_license_number"] = vision.fssai_license_number
+        if vision.nutrition_facts:
+            record["nutrition_facts"] = vision.nutrition_facts
+        if vision.product_type or vision.category:
+            record["requested_category"] = vision.product_type or vision.category
+    if category_hint and category_hint != "auto":
+        record["requested_category"] = category_hint
 
-    data = _read_off_data(product.off_data)
-    if str(data.get(SOURCE_KEY) or "").strip().casefold() == "obf":
-        return "cosmetic"
-    if str(data.get(INFERRED_CATEGORY_KEY) or "").strip().casefold() in {"cosmetic", "cosmetics"}:
-        return "cosmetic"
-    tag_chunks: list[str] = []
-    tags = data.get("categories_tags")
-    if isinstance(tags, (list, tuple)):
-        tag_chunks.extend(str(tag) for tag in tags)
-    elif isinstance(tags, str):
-        tag_chunks.append(tags)
-    categories = data.get("categories")
-    if isinstance(categories, str):
-        tag_chunks.append(categories)
-    if any(kw in " ".join(tag_chunks).casefold() for kw in COSMETIC_TAG_KEYWORDS):
-        return "cosmetic"
-    if is_cosmetic_product(
-        source=data.get(SOURCE_KEY),
-        product_name=product.name if isinstance(product.name, str) else _off_text(data, "product_name", "product_name_en"),
-        ingredients_text=product.ingredients_text or _off_text(data, "ingredients_text", "ingredients_text_en"),
-        tags=tag_chunks,
+    detected = detect_product_type(record)
+    if allow_unknown:
+        if detected == "cosmetics":
+            return "cosmetic"
+        if vision is not None and vision.category in {"food", "cosmetic"}:
+            return vision.category
+        if category_hint and category_hint != "auto":
+            return to_internal_category(category_hint)
+        return None
+    if detected is not None:
+        return to_internal_category(detected)
+    for fallback in (
+        category_hint if category_hint != "auto" else None,
+        product.category if product is not None else None,
+        data.get("product_type"),
+        data.get("category"),
+        data.get("product_category"),
+        data.get("categories") if isinstance(data.get("categories"), str) else None,
     ):
-        return "cosmetic"
-
-    values = (product.category, data.get("category"), data.get("product_category"))
-    for value in values:
-        if isinstance(value, str):
-            normalized = value.strip().casefold()
-            if normalized in {"food", "cosmetic", "cosmetics"}:
-                return "cosmetic" if normalized == "cosmetics" else normalized
-    if isinstance(categories, str) and categories.strip().casefold() in {
-        "food",
-        "cosmetic",
-        "cosmetics",
-    }:
-        return "cosmetic" if categories.strip().casefold() == "cosmetics" else "food"
+        normalized = normalize_product_type(fallback)
+        if normalized is not None:
+            return to_internal_category(normalized)
     return None
+
+
+def _product_category(product: Product) -> str | None:
+    return resolve_product_classification(product)
 
 
 def _product_domain(product: Product) -> ProductDomain | None:
@@ -2061,26 +2097,14 @@ class EngineAdapter:
             clause_checks=checks,
             raw_ocr_text=text or None,
         )
-        effective_category: Optional[str] = (
-            vision.category
-            if vision is not None and vision.category in {"food", "cosmetic"}
-            else (
-                "cosmetic"
-                if isinstance(category_hint, str)
-                and category_hint.strip().casefold() in {"cosmetic", "cosmetics"}
-                else "cosmetic"
-                if is_cosmetic_product(
-                    product_name=vision.product_name if vision else (product.name if product else None),
-                    ingredients_text=ingredients_text,
-                    ingredients=ingredients_list,
-                    raw_text=text,
-                    cdsco_license=vision.cdsco_license_number if vision else None,
-                )
-                else "food"
-                if isinstance(category_hint, str)
-                and category_hint.strip().casefold() == "food"
-                else None
-            )
+        effective_category: Optional[str] = resolve_product_classification(
+            product=product,
+            vision=vision,
+            ocr_text=text,
+            ingredients_text=ingredients_text,
+            ingredients_list=ingredients_list,
+            category_hint=category_hint,
+            allow_unknown=True,
         )
         flagged: list[FlaggedIngredient] = []
         cosmetic_safety_score: Optional[float] = None

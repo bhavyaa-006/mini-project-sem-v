@@ -1,8 +1,12 @@
 from collections.abc import Mapping
 import math
-import re
 from typing import Any, Literal, Sequence
 
+from safescan_engines.classifier import (
+    classify_product_type,
+    detect_product_type,
+    normalize_product_type,
+)
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens, split_ingredients
 from safescan_engines.schemas import NormalizedProduct, NutrientProfile, ProductDomain
 
@@ -40,37 +44,6 @@ COSMETIC_TAG_KEYWORDS = (
     "beauty",
 )
 
-_COSMETIC_STRONG_CUES_RE = re.compile(
-    r"\b(?:"
-    r"sodium\s+laureth\s+sulfate|sodium\s+lauryl\s+sulfate|"
-    r"cetyl\s+alcohol|cetearyl\s+alcohol|niacinamide|salicylic\s+acid|"
-    r"[a-z]*parabens?|parfum|fragrance|cdsco|spf\s*\d*|"
-    r"shampoo|conditioner|moisturi[sz]er|cleanser|"
-    r"face[\s\-]*wash|body[\s\-]*wash|sunscreen|serum|lotion|soap"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_AQUA_TOKEN_RE = re.compile(r"\baqua\b", re.IGNORECASE)
-_INCI_CO_CUES_RE = re.compile(
-    r"\b(?:glycerin|glycerine|phenoxyethanol|dimethicone|"
-    r"cocamidopropyl\s+betaine|panthenol|carbomer|butylene\s+glycol)\b",
-    re.IGNORECASE,
-)
-
-
-def normalize_product_type(value: object) -> Literal["food", "cosmetics"] | None:
-    """Normalize internal or external category labels to 'food' or 'cosmetics'."""
-    if not isinstance(value, str):
-        return None
-    low = value.strip().casefold()
-    if low in {"cosmetic", "cosmetics", "personal care", "skincare", "haircare"}:
-        return "cosmetics"
-    if low in {"food", "foods", "beverage", "beverages", "snack", "snacks"}:
-        return "food"
-    return None
-
-
 def is_cosmetic_product(
     *,
     source: object = None,
@@ -81,34 +54,21 @@ def is_cosmetic_product(
     cdsco_license: object = None,
     tags: object = None,
 ) -> bool:
-    """Deterministically detect cosmetics across DB provenance, tags, product names, and INCI."""
-    if isinstance(source, str) and source.strip().casefold() in {"obf", "openbeautyfacts"}:
-        return True
-    if isinstance(cdsco_license, str) and cdsco_license.strip():
-        return True
-
-    tag_parts: list[str] = []
-    if isinstance(tags, str):
-        tag_parts.append(tags.casefold())
-    elif isinstance(tags, (list, tuple, set)):
-        tag_parts.extend(str(t).casefold() for t in tags)
-    joined_tags = " ".join(tag_parts)
-    if any(kw in joined_tags for kw in COSMETIC_TAG_KEYWORDS):
-        return True
-
-    text_chunks = [
-        str(part)
-        for part in (product_name, ingredients_text, raw_text, *ingredients)
-        if part is not None and str(part).strip()
-    ]
-    combined = " ".join(text_chunks)
-    if not combined:
-        return False
-    if _COSMETIC_STRONG_CUES_RE.search(combined):
-        return True
-    if _AQUA_TOKEN_RE.search(combined) and _INCI_CO_CUES_RE.search(combined):
-        return True
-    return False
+    """Delegate cosmetic detection to the unified classifier."""
+    return (
+        detect_product_type(
+            {
+                "source": source,
+                "product_name": product_name,
+                "ingredients_text": ingredients_text,
+                "ingredients": list(ingredients),
+                "raw_ocr_text": raw_text,
+                "cdsco_license_number": cdsco_license,
+                "categories_tags": tags if isinstance(tags, (list, tuple, set)) else [tags] if tags else [],
+            }
+        )
+        == "cosmetics"
+    )
 
 
 def _safe_float(value: object) -> float | None:
@@ -338,10 +298,9 @@ def normalize_off_product(
     if not isinstance(product, dict):
         return None
 
+    detected_type = classify_product_type({**product, "source": source, "requested_category": domain.value})
     inferred_domain = (
-        ProductDomain.COSMETIC
-        if source == "obf" or _has_cosmetic_tags(product)
-        else domain
+        ProductDomain.COSMETIC if detected_type == "cosmetics" else ProductDomain.FOOD
     )
 
     ingredients_raw = product.get("ingredients_text")

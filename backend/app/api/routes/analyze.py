@@ -4,6 +4,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from safescan_engines.classifier import classify_product_type, to_internal_category
 from app.api.deps import get_db, get_current_user
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
@@ -32,7 +33,15 @@ async def analyze(
     if payload.barcode:
         product = await get_or_fetch_product(db, payload.barcode, requested_category)
         if not product:
-            fallback_cat = "cosmetic" if requested_category == "cosmetic" else "food"
+            fallback_cat = to_internal_category(
+                classify_product_type(
+                    {
+                        "product_name": payload.product_name,
+                        "ocr_text": payload.ocr_text,
+                        "requested_category": requested_category,
+                    }
+                )
+            ) or "food"
             product = Product(
                 barcode=payload.barcode,
                 name=payload.product_name or "Unknown Product",
@@ -41,7 +50,15 @@ async def analyze(
             db.add(product)
             db.flush()
     elif payload.product_name:
-        inline_cat = "cosmetic" if requested_category == "cosmetic" else "food"
+        inline_cat = to_internal_category(
+            classify_product_type(
+                {
+                    "product_name": payload.product_name,
+                    "ocr_text": payload.ocr_text,
+                    "requested_category": requested_category,
+                }
+            )
+        ) or "food"
         product = Product(
             name=payload.product_name,
             category=inline_cat,
