@@ -111,6 +111,9 @@ def test_web_lookup_ddgs_fallback_and_confidence_guard(monkeypatch):
     fake_ddgs_mod = ModuleType("ddgs")
 
     class FakeDDGS:
+        def __init__(self, *, timeout: float):
+            assert timeout > 0
+
         def __enter__(self):
             return self
 

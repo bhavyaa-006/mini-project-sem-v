@@ -368,9 +368,9 @@ export const HeroMascotScene: React.FC<{
           {/* Yuka-Style Score Gauge Box */}
           <div
             className={`mt-3.5 p-3 rounded-2xl border flex items-center justify-between transition-colors ${
-              (activeProduct?.score ?? 0) >= 75
+              activeProduct?.score != null && activeProduct.score >= 75
                 ? 'bg-emerald-50/80 border-emerald-200 text-[#1E8449]'
-                : (activeProduct?.score ?? 0) >= 25
+                : activeProduct?.score != null && activeProduct.score >= 25
                 ? 'bg-rose-50/80 border-rose-200 text-rose-800'
                 : 'bg-neutral-50 border-neutral-200 text-neutral-500'
             }`}
@@ -387,7 +387,7 @@ export const HeroMascotScene: React.FC<{
 
             <span
               className={`px-3 py-1 rounded-full text-xs font-extrabold text-white shadow-2xs ${
-                (activeProduct?.score ?? 0) >= 75 ? 'bg-[#1E8449]' : 'bg-[#E74C3C]'
+                activeProduct?.score == null ? 'bg-neutral-300' : activeProduct.score >= 75 ? 'bg-[#1E8449]' : 'bg-[#E74C3C]'
               }`}
             >
               {activeProduct?.ratingLabel ?? 'Search a product'}

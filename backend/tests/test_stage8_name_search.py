@@ -221,6 +221,7 @@ def test_name_search_known_product_cache_hit_no_duplicate_stubs_and_unverified_l
     assert body["resolution_status"] == "resolved"
     assert body["name"] == "Pintola Classic Peanut Butter"
     assert body["data_source"] == "web_search"
+    assert body["extraction_path"] == "name_search_llm"
     assert body["sources"] == ["https://www.pintola.in/products/classic-peanut-butter"]
     assert body["field_sources"]["ingredients"] == "web_search"
     assert body["field_confidences"]["ingredients"] == "high"
@@ -393,6 +394,7 @@ def test_ambiguous_disambiguation_then_candidate_selection_and_off_verified_prot
     assert step1.status_code == 200, step1.text
     b1 = step1.json()
     assert b1["resolution_status"] == "ambiguous"
+    assert b1["extraction_path"] == "name_search_llm"
     assert len(b1["candidates"]) == 2
     assert b1["score"] is None
     assert b1["score_status"] == "insufficient_data"
@@ -419,6 +421,7 @@ def test_ambiguous_disambiguation_then_candidate_selection_and_off_verified_prot
     assert b2["score_status"] == "ok"
     assert b2["legal_metrology"]["overall_status"] == "insufficient_data"
     assert b2["legal_metrology"]["compliant"] is False
+    assert b2["is_unverified_web_result"] is False
     # OFF record stays intact
     db_session.refresh(off_prod)
     assert json_lib.loads(off_prod.off_data)["_safescan_source"] == "off"

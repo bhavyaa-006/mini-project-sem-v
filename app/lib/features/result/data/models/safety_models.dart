@@ -51,6 +51,8 @@ class Ingredient {
 
 enum LegalFieldStatus { compliant, nonCompliant, missing, unableToVerify }
 
+enum LegalMetrologyOverallStatus { compliant, nonCompliant, insufficientData }
+
 class FlaggedIngredient {
   const FlaggedIngredient({
     required this.name,
@@ -121,6 +123,16 @@ class LegalMetrologyInfo {
     this.verifiedFields = const <String>[],
     this.checks = const <LegalMetrologyCheck>[],
     this.rawOcrText,
+    this.overallStatus,
+    this.missingRequiredFields = const <String>[],
+    this.failedFields = const <String>[],
+    this.fieldConfidences = const <String, String>{},
+    this.fieldSources = const <String, String>{},
+    this.isiBisNumber,
+    this.cdscoLicenseNumber,
+    this.vegNonVegMark,
+    this.productExpired = false,
+    this.expiryWarning,
   });
 
   final String? mrp;
@@ -142,13 +154,28 @@ class LegalMetrologyInfo {
   final String? rawOcrText;
   final List<String> mandatoryDeclarations;
   final Map<String, LegalFieldStatus> fieldStatuses;
+  final LegalMetrologyOverallStatus? overallStatus;
+  final List<String> missingRequiredFields;
+  final List<String> failedFields;
+  final Map<String, String> fieldConfidences;
+  final Map<String, String> fieldSources;
+  final String? isiBisNumber;
+  final String? cdscoLicenseNumber;
+  final String? vegNonVegMark;
+  final bool productExpired;
+  final String? expiryWarning;
 
-  bool get isCompliant =>
-      compliant ??
-      (fieldStatuses.isNotEmpty &&
-          fieldStatuses.values.every(
-            (status) => status == LegalFieldStatus.compliant,
-          ));
+  LegalMetrologyOverallStatus get status =>
+      overallStatus ??
+      (compliant == true
+          ? LegalMetrologyOverallStatus.compliant
+          : compliant == false &&
+                fieldStatuses.values.any(
+                  (s) => s == LegalFieldStatus.nonCompliant,
+                )
+          ? LegalMetrologyOverallStatus.nonCompliant
+          : LegalMetrologyOverallStatus.insufficientData);
+  bool get isCompliant => status == LegalMetrologyOverallStatus.compliant;
 
   factory LegalMetrologyInfo.fromJson(Map<String, dynamic> json) {
     final missing = _stringList(json['missing_fields']);
@@ -200,6 +227,14 @@ class LegalMetrologyInfo {
 
     return LegalMetrologyInfo(
       compliant: json['compliant'] as bool?,
+      overallStatus: switch (json['overall_status']?.toString()) {
+        'compliant' => LegalMetrologyOverallStatus.compliant,
+        'non_compliant' => LegalMetrologyOverallStatus.nonCompliant,
+        _ =>
+          json.containsKey('overall_status')
+              ? LegalMetrologyOverallStatus.insufficientData
+              : null,
+      },
       mrp: json['mrp']?.toString(),
       netQuantity: json['net_quantity']?.toString(),
       expiryDate: json['expiry_date']?.toString(),
@@ -218,6 +253,15 @@ class LegalMetrologyInfo {
           .map(LegalMetrologyCheck.fromJson)
           .toList(growable: false),
       rawOcrText: json['raw_ocr_text']?.toString(),
+      missingRequiredFields: _stringList(json['missing_required_fields']),
+      failedFields: _stringList(json['failed_fields']),
+      fieldConfidences: _stringMap(json['field_confidences']),
+      fieldSources: _stringMap(json['field_sources']),
+      isiBisNumber: json['isi_bis_number']?.toString(),
+      cdscoLicenseNumber: json['cdsco_license_number']?.toString(),
+      vegNonVegMark: json['veg_non_veg_mark']?.toString(),
+      productExpired: json['product_expired'] == true,
+      expiryWarning: json['expiry_warning']?.toString(),
       mandatoryDeclarations: declarations,
       fieldStatuses: fieldStatuses,
     );
@@ -225,6 +269,11 @@ class LegalMetrologyInfo {
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'compliant': isCompliant,
+    'overall_status': status.name == 'nonCompliant'
+        ? 'non_compliant'
+        : status.name == 'insufficientData'
+        ? 'insufficient_data'
+        : 'compliant',
     'mrp': mrp,
     'net_quantity': netQuantity,
     'expiry_date': expiryDate,
@@ -247,6 +296,15 @@ class LegalMetrologyInfo {
     'field_statuses': <String, String>{
       for (final entry in fieldStatuses.entries) entry.key: entry.value.name,
     },
+    'missing_required_fields': missingRequiredFields,
+    'failed_fields': failedFields,
+    'field_confidences': fieldConfidences,
+    'field_sources': fieldSources,
+    'isi_bis_number': isiBisNumber,
+    'cdsco_license_number': cdscoLicenseNumber,
+    'veg_non_veg_mark': vegNonVegMark,
+    'product_expired': productExpired,
+    'expiry_warning': expiryWarning,
   };
 }
 
@@ -259,6 +317,9 @@ class LegalMetrologyCheck {
     this.extractedValue,
     this.note,
     this.source,
+    this.checkStatus,
+    this.reason,
+    this.confidence,
   });
 
   final String clauseId;
@@ -268,6 +329,9 @@ class LegalMetrologyCheck {
   final String? extractedValue;
   final String? note;
   final String? source;
+  final String? checkStatus;
+  final String? reason;
+  final String? confidence;
 
   factory LegalMetrologyCheck.fromJson(Map<String, dynamic> json) =>
       LegalMetrologyCheck(
@@ -278,6 +342,9 @@ class LegalMetrologyCheck {
         extractedValue: json['extracted_value']?.toString(),
         note: json['note']?.toString(),
         source: json['source']?.toString(),
+        checkStatus: json['check_status']?.toString(),
+        reason: json['reason']?.toString(),
+        confidence: json['confidence']?.toString(),
       );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -288,6 +355,9 @@ class LegalMetrologyCheck {
     'extracted_value': extractedValue,
     'note': note,
     'source': source,
+    'check_status': checkStatus,
+    'reason': reason,
+    'confidence': confidence,
   };
 }
 
@@ -333,6 +403,13 @@ VerificationStatus _verificationFromJson(Object? value) =>
 List<String> _stringList(Object? value) => value is List
     ? value.map((item) => item.toString()).toList()
     : const <String>[];
+
+Map<String, String> _stringMap(Object? value) => value is Map
+    ? <String, String>{
+        for (final entry in value.entries)
+          if (entry.value != null) entry.key.toString(): entry.value.toString(),
+      }
+    : const <String, String>{};
 
 List<Map<String, dynamic>> _mapList(Object? value) => value is List
     ? value

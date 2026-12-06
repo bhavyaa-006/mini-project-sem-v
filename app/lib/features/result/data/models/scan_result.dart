@@ -27,6 +27,26 @@ class ScanResult {
     this.alternatives = const <AlternativeProduct>[],
     this.source,
     this.sourceUrls = const <String>[],
+    this.scoreStatus = 'insufficient_data',
+    this.scoreConfidence,
+    this.scoreReason,
+    this.missingScoreFields = const <String>[],
+    this.scoreFactors = const <Map<String, dynamic>>[],
+    this.scoreAssumptions = const <String>[],
+    this.scoreSource,
+    this.resolutionStatus = 'resolved',
+    this.candidates = const <SearchCandidate>[],
+    this.dataSource,
+    this.fieldSources = const <String, String>{},
+    this.fieldConfidences = const <String, String>{},
+    this.isUnverifiedWebResult = false,
+    this.extractionPath,
+    this.listedPrice,
+    this.listedPriceLabel,
+    this.alternativesStatus = 'insufficient_data',
+    this.alternativesReason,
+    this.productExpired = false,
+    this.expiryWarning,
   }) : assert(
          overallSafetyScore == null ||
              (overallSafetyScore >= 0 && overallSafetyScore <= 100),
@@ -55,6 +75,26 @@ class ScanResult {
   final List<AlternativeProduct> alternatives;
   final String? source;
   final List<String> sourceUrls;
+  final String scoreStatus;
+  final String? scoreConfidence;
+  final String? scoreReason;
+  final List<String> missingScoreFields;
+  final List<Map<String, dynamic>> scoreFactors;
+  final List<String> scoreAssumptions;
+  final String? scoreSource;
+  final String resolutionStatus;
+  final List<SearchCandidate> candidates;
+  final String? dataSource;
+  final Map<String, String> fieldSources;
+  final Map<String, String> fieldConfidences;
+  final bool isUnverifiedWebResult;
+  final String? extractionPath;
+  final String? listedPrice;
+  final String? listedPriceLabel;
+  final String alternativesStatus;
+  final String? alternativesReason;
+  final bool productExpired;
+  final String? expiryWarning;
 
   String? get productType => switch (product.category) {
     ProductCategory.food => 'food',
@@ -197,7 +237,32 @@ class ScanResult {
           : _numberMap(json['nutrition_facts']),
       alternatives: alternatives,
       source: json['source']?.toString(),
-      sourceUrls: _stringList(json['source_urls']),
+      sourceUrls: _stringList(json['sources'] ?? json['source_urls']),
+      scoreStatus:
+          json['score_status']?.toString() ??
+          (score == null ? 'insufficient_data' : 'ok'),
+      scoreConfidence: json['score_confidence']?.toString(),
+      scoreReason: json['score_reason']?.toString(),
+      missingScoreFields: _stringList(json['missing_score_fields']),
+      scoreFactors: _mapList(json['score_factors']),
+      scoreAssumptions: _stringList(json['score_assumptions']),
+      scoreSource: json['score_source']?.toString(),
+      resolutionStatus: json['resolution_status']?.toString() ?? 'resolved',
+      candidates: _mapList(
+        json['candidates'],
+      ).map(SearchCandidate.fromJson).toList(growable: false),
+      dataSource: json['data_source']?.toString(),
+      fieldSources: _stringMap(json['field_sources']),
+      fieldConfidences: _stringMap(json['field_confidences']),
+      isUnverifiedWebResult: json['is_unverified_web_result'] == true,
+      extractionPath: json['extraction_path']?.toString(),
+      listedPrice: json['listed_price']?.toString(),
+      listedPriceLabel: json['listed_price_label']?.toString(),
+      alternativesStatus:
+          json['alternatives_status']?.toString() ?? 'insufficient_data',
+      alternativesReason: json['alternatives_reason']?.toString(),
+      productExpired: json['product_expired'] == true,
+      expiryWarning: json['expiry_warning']?.toString(),
     );
   }
 
@@ -230,6 +295,27 @@ class ScanResult {
     'pack_verified': packVerified,
     'source': source,
     'source_urls': sourceUrls,
+    'score_status': scoreStatus,
+    'score_source': scoreSource,
+    'score_confidence': scoreConfidence,
+    'score_reason': scoreReason,
+    'missing_score_fields': missingScoreFields,
+    'score_factors': scoreFactors,
+    'score_assumptions': scoreAssumptions,
+    'resolution_status': resolutionStatus,
+    'candidates': candidates.map((item) => item.toJson()).toList(),
+    'data_source': dataSource,
+    'sources': sourceUrls,
+    'field_sources': fieldSources,
+    'field_confidences': fieldConfidences,
+    'is_unverified_web_result': isUnverifiedWebResult,
+    'extraction_path': extractionPath,
+    'listed_price': listedPrice,
+    'listed_price_label': listedPriceLabel,
+    'alternatives_status': alternativesStatus,
+    'alternatives_reason': alternativesReason,
+    'product_expired': productExpired,
+    'expiry_warning': expiryWarning,
   };
 
   SafetyClassification get scoreBand {
@@ -241,9 +327,52 @@ class ScanResult {
   }
 }
 
+class SearchCandidate {
+  const SearchCandidate({
+    required this.name,
+    this.brand,
+    this.variant,
+    this.size,
+    this.barcode,
+    this.category,
+    this.sourceUrl,
+    this.dataSource,
+  });
+  final String name;
+  final String? brand, variant, size, barcode, category, sourceUrl, dataSource;
+  factory SearchCandidate.fromJson(Map<String, dynamic> json) =>
+      SearchCandidate(
+        name: json['name']?.toString() ?? '',
+        brand: json['brand']?.toString(),
+        variant: json['variant']?.toString(),
+        size: json['size']?.toString(),
+        barcode: json['barcode']?.toString(),
+        category: json['category']?.toString(),
+        sourceUrl: json['source_url']?.toString(),
+        dataSource: json['data_source']?.toString(),
+      );
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'name': name,
+    'brand': brand,
+    'variant': variant,
+    'size': size,
+    'barcode': barcode,
+    'category': category,
+    'source_url': sourceUrl,
+    'data_source': dataSource,
+  };
+}
+
 Map<String, dynamic> _map(Object? value) => value is Map
     ? value.map((key, entryValue) => MapEntry(key.toString(), entryValue))
     : <String, dynamic>{};
+
+Map<String, String> _stringMap(Object? value) => value is Map
+    ? <String, String>{
+        for (final entry in value.entries)
+          if (entry.value != null) entry.key.toString(): entry.value.toString(),
+      }
+    : const <String, String>{};
 
 List<Map<String, dynamic>> _mapList(Object? value) => value is List
     ? value

@@ -95,17 +95,22 @@ class _ComparisonCard extends StatelessWidget {
           const SizedBox(height: AppSpacing.lg),
           Text('Safety score', style: AppTypography.label),
           const SizedBox(height: AppSpacing.xs),
-          Text('${item.safetyScore}/100', style: AppTypography.headline),
+          Text(
+            item.safetyScore == null
+                ? 'Insufficient data'
+                : '${item.safetyScore}/100',
+            style: AppTypography.headline,
+          ),
           const SizedBox(height: AppSpacing.lg),
           Text('Nutri-Score', style: AppTypography.label),
           const SizedBox(height: AppSpacing.xs),
           Text(
-            item.product.category.name == 'food'
-                ? (item.safetyScore >= 75
-                    ? 'A / B (Clean)'
-                    : item.safetyScore >= 50
-                    ? 'C (Moderate)'
-                    : 'D / E (Limit)')
+            item.product.category.name == 'food' && item.safetyScore != null
+                ? (item.safetyScore! >= 75
+                      ? 'A / B (Clean)'
+                      : item.safetyScore! >= 50
+                      ? 'C (Moderate)'
+                      : 'D / E (Limit)')
                 : 'Not applicable',
             style: AppTypography.body,
           ),

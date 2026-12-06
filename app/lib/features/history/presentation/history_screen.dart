@@ -304,6 +304,11 @@ class _HistoryTile extends StatelessWidget {
                 ),
                 const SizedBox(height: AppSpacing.xs),
                 StatusBadge(status: _status),
+                if (item.complianceStatus == 'insufficient_data')
+                  Text(
+                    'Needs Verification · ${item.scoreStatus == 'insufficient_data' ? 'Insufficient data' : 'Score available'}',
+                    style: AppTypography.bodySmall,
+                  ),
               ],
             ),
           ),

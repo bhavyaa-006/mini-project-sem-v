@@ -20,14 +20,20 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
   legalMetrology,
   category = 'food',
 }) => {
-  const isCompliant = legalMetrology.compliant;
+  const status = legalMetrology.overallStatus ?? (legalMetrology.compliant ? 'compliant' : 'insufficient_data');
+  const isCompliant = status === 'compliant';
+  const isNonCompliant = status === 'non_compliant';
+  const sourceTag = (field: string) => {
+    const source = legalMetrology.fieldSources?.[field];
+    return source ? <span className="ml-1 text-[9px] font-semibold text-amber-700">from {source}</span> : null;
+  };
 
   return (
     <div
       className={`rounded-2xl border transition-all overflow-hidden ${
         isCompliant
           ? 'bg-[#F9FAF8] border-emerald-200/80 shadow-xs'
-          : 'bg-rose-50/40 border-rose-200/90 shadow-xs'
+          : isNonCompliant ? 'bg-rose-50/40 border-rose-200/90 shadow-xs' : 'bg-amber-50/40 border-amber-200/90 shadow-xs'
       }`}
     >
       {/* Header Banner */}
@@ -35,7 +41,7 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
         className={`px-5 py-4 border-b flex items-center justify-between ${
           isCompliant
             ? 'bg-emerald-50/70 border-emerald-100 text-emerald-900'
-            : 'bg-rose-100/60 border-rose-200 text-rose-950'
+            : isNonCompliant ? 'bg-rose-100/60 border-rose-200 text-rose-950' : 'bg-amber-100/60 border-amber-200 text-amber-950'
         }`}
       >
         <div className="flex items-center gap-2.5">
@@ -43,11 +49,11 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
             <div className="w-8 h-8 rounded-xl bg-[#27AE60] text-white flex items-center justify-center shadow-xs">
               <ShieldCheck className="w-5 h-5" />
             </div>
-          ) : (
+          ) : isNonCompliant ? (
             <div className="w-8 h-8 rounded-xl bg-[#E74C3C] text-white flex items-center justify-center shadow-xs">
               <AlertTriangle className="w-5 h-5" />
             </div>
-          )}
+          ) : <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-xs"><AlertTriangle className="w-5 h-5" /></div>}
 
           <div>
             <h3 className="text-sm font-bold tracking-tight">
@@ -63,23 +69,25 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
           className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold tracking-wide ${
             isCompliant
               ? 'bg-[#27AE60] text-white shadow-2xs'
-              : 'bg-[#E74C3C] text-white shadow-2xs'
+            : isNonCompliant ? 'bg-[#E74C3C] text-white shadow-2xs' : 'bg-amber-500 text-white shadow-2xs'
           }`}
         >
-          {isCompliant ? '100% Compliant' : 'Non-Compliant'}
+          {isCompliant ? 'Compliant' : isNonCompliant ? 'Non-Compliant' : 'Needs Verification'}
         </span>
       </div>
 
       <div className="p-5 space-y-4">
+        {legalMetrology.productExpired && <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm font-semibold text-rose-900">Product expired. {legalMetrology.expiryWarning}</div>}
         {/* Missing Fields Warning Banner if Non-Compliant */}
-        {!isCompliant && legalMetrology.missingFields.length > 0 && (
-          <div className="p-3.5 rounded-xl bg-rose-100/80 border border-rose-300/80 text-rose-900 text-xs">
+        {status === 'insufficient_data' && <p className="text-xs font-semibold text-amber-800">Needs verification from a clear package photo.</p>}
+        {((legalMetrology.missingRequiredFields?.length ?? 0) > 0 || (legalMetrology.failedFields?.length ?? 0) > 0) && (
+          <div className={`p-3.5 rounded-xl text-xs ${isNonCompliant ? 'bg-rose-100/80 border border-rose-300/80 text-rose-900' : 'bg-amber-100/80 border border-amber-300/80 text-amber-950'}`}>
             <div className="flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div>
-                <span className="font-bold">Missing Mandatory Label Declarations:</span>
-                <ul className="list-disc list-inside mt-1 space-y-0.5 text-rose-800">
-                  {legalMetrology.missingFields.map((field, idx) => (
+                <span className="font-bold">{isNonCompliant ? 'Missing or failed mandatory declarations:' : 'Declarations requiring photo verification:'}</span>
+                  <ul className={`list-disc list-inside mt-1 space-y-0.5 ${isNonCompliant ? 'text-rose-800' : 'text-amber-900'}`}>
+                  {[...(legalMetrology.missingRequiredFields ?? legalMetrology.missingFields).map((f) => `Missing: ${f}`), ...(legalMetrology.failedFields ?? []).map((f) => `Failed: ${f}`)].map((field, idx) => (
                     <li key={idx} className="font-medium">
                       {field}
                     </li>
@@ -103,6 +111,7 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
               </span>
               <p className="text-sm font-bold text-neutral-900">
                 {legalMetrology.mrp || 'Not Specified'}
+                {sourceTag('mrp')}
               </p>
             </div>
           </div>
@@ -118,6 +127,7 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
               </span>
               <p className="text-sm font-bold text-neutral-900">
                 {legalMetrology.netQuantity || 'Missing'}
+                {sourceTag('net_quantity')}
               </p>
             </div>
           </div>
@@ -150,7 +160,8 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
                     : 'text-rose-700'
                 }`}
               >
-                {legalMetrology.expiryDate || 'OMITTED (Violation)'}
+                {legalMetrology.expiryDate || 'Not available'}
+                {sourceTag('expiry_date')}
               </p>
             </div>
           </div>
@@ -206,6 +217,10 @@ export const LegalMetrologyCard: React.FC<LegalMetrologyCardProps> = ({
             {legalMetrology.notes}
           </div>
         )}
+        {((legalMetrology.checks?.length ?? 0) > 0 || legalMetrology.isiBisNumber || legalMetrology.cdscoLicenseNumber || legalMetrology.vegNonVegMark) && <div className="space-y-2 text-xs">
+          {(legalMetrology.checks ?? []).map((check) => <div key={check.clauseId} className="flex justify-between gap-3 rounded-lg border border-neutral-200 bg-white p-2"><span>{check.title}: {check.reason ?? 'No details available'}{check.confidence && ` · confidence ${check.confidence}`}{check.source && ` · source ${check.source}`}</span><strong className={check.checkStatus === 'pass' ? 'text-emerald-700' : check.checkStatus === 'fail' ? 'text-rose-700' : 'text-amber-700'}>{check.checkStatus ?? 'insufficient_data'}</strong></div>)}
+          <p className="text-neutral-600">ISI/BIS: {legalMetrology.isiBisNumber ?? 'Not available'} · CDSCO: {legalMetrology.cdscoLicenseNumber ?? 'Not available'} · Veg/Non-veg: {legalMetrology.vegNonVegMark ?? 'Not available'}</p>
+        </div>}
       </div>
     </div>
   );

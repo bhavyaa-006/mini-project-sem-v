@@ -302,7 +302,7 @@ def _ddgs_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
         return []
 
     try:
-        with DDGS() as ddgs:
+        with DDGS(timeout=_SEARCH_TIMEOUT_SECONDS) as ddgs:
             raw_results = list(ddgs.text(query, max_results=max_results))
     except Exception as exc:
         logger.warning("ddgs search failed (%s)", type(exc).__name__)

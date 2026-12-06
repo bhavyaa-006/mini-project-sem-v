@@ -241,6 +241,7 @@ def _ambiguous_response(
         sources=sources,
         is_unverified_web_result=True,
         unverified_banner="unverified, from web sources",
+        extraction_path="name_search_llm",
     )
 
 
@@ -339,6 +340,7 @@ def _annotate_name_search_response(
     sources: list[str],
     notes: list[str],
     product: Optional[Product],
+    extraction_path: str = "name_search_llm",
 ) -> ProductAnalysisResponse:
     existing_warnings = list(response.warnings or [])
     for note in notes:
@@ -354,6 +356,10 @@ def _annotate_name_search_response(
 
     merged_sources = list(dict.fromkeys([*(response.sources or []), *(response.source_urls or []), *sources]))
     src = response.data_source or response.source or raw_off.get("_safescan_source") or "web_search"
+    is_unverified_web = bool(
+        raw_off.get("_safescan_unverified_web")
+        or str(raw_off.get("_safescan_source") or src).casefold() == "web_search"
+    )
     return response.model_copy(
         update={
             "resolution_status": "resolved",
@@ -362,8 +368,9 @@ def _annotate_name_search_response(
             "data_source": src,
             "source_urls": merged_sources,
             "sources": merged_sources,
-            "is_unverified_web_result": True,
-            "unverified_banner": "unverified, from web sources",
+            "is_unverified_web_result": is_unverified_web,
+            "unverified_banner": "unverified, from web sources" if is_unverified_web else None,
+            "extraction_path": extraction_path,
         }
     )
 
@@ -449,6 +456,7 @@ async def resolve_and_analyze_by_name(
                     sources=([candidate.source_url] if candidate.source_url else []),
                     notes=[],
                     product=prod_bc,
+                    extraction_path="candidate_barcode",
                 )
 
     norm_query = normalize_name_query(product_name)
@@ -485,6 +493,7 @@ async def resolve_and_analyze_by_name(
                     sources=cached.sources,
                     notes=cached.notes,
                     product=stored_prod,
+                    extraction_path="name_search_llm_cache",
                 )
 
     # Cache miss -> retrieve local DB + OFF/OBF + web search snippets, then run 1 grounded LLM call.
@@ -581,7 +590,9 @@ async def resolve_and_analyze_by_name(
                             "_safescan_source": top_rec.get("source") or "off",
                             "_safescan_source_urls": [top_rec["url"]] if top_rec.get("url") else [],
                             "_safescan_name_search": True,
-                            "_safescan_unverified_web": True,
+                            "_safescan_unverified_web": (
+                                str(top_rec.get("source") or "").casefold() == "web_search"
+                            ),
                         }
                     ),
                 )
@@ -599,6 +610,7 @@ async def resolve_and_analyze_by_name(
                     sources=([str(top_rec["url"])] if top_rec.get("url") else []),
                     notes=extra_notes,
                     product=fallback_prod,
+                    extraction_path="name_search_catalog_fallback",
                 )
 
         raise HTTPException(status_code=404, detail="No matching product found")
@@ -662,4 +674,5 @@ async def resolve_and_analyze_by_name(
         sources=resolution.sources,
         notes=extra_notes,
         product=stored_product,
+        extraction_path="name_search_llm",
     )

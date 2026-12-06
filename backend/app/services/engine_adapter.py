@@ -3436,6 +3436,7 @@ class EngineAdapter:
 
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
+            extraction_path="label_ocr",
             id=None,
             barcode=structured_extraction.barcode.value if structured_extraction else None,
             name=vision.product_name if vision is not None else None,
@@ -3849,6 +3850,7 @@ class EngineAdapter:
         source_urls_val = _off_list(product.off_data, "_safescan_source_urls")
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
+            extraction_path="barcode_analysis",
             id=str(product.id),
             barcode=product.barcode,
             name=_product_name(product),

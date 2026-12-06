@@ -89,6 +89,7 @@ interface BackendFlaggedIngredient {
 // Backend: LegalMetrology (snake_case)
 interface BackendLegalMetrology {
   compliant: boolean;
+  overall_status?: LegalMetrology['overallStatus'];
   mrp?: string;
   net_quantity?: string;
   expiry_date?: string;
@@ -100,6 +101,16 @@ interface BackendLegalMetrology {
   country_of_origin?: string;
   fssai_license_number?: string;
   missing_fields?: string[];
+  missing_required_fields?: string[];
+  failed_fields?: string[];
+  checks?: Array<{ clause_id: string; title: string; check_status?: 'pass' | 'fail' | 'insufficient_data' | null; reason?: string; confidence?: string; source?: string }>;
+  field_confidences?: Record<string, string>;
+  field_sources?: Record<string, string>;
+  isi_bis_number?: string;
+  cdsco_license_number?: string;
+  veg_non_veg_mark?: string;
+  product_expired?: boolean;
+  expiry_warning?: string;
   compliance_score?: number;
   notes?: string;
 }
@@ -110,12 +121,20 @@ interface BackendAlternativeProduct {
   name: string;
   brand: string;
   category: string;
-  score: number;
-  rating_tier: string;
+  score?: number | null;
+  rating_tier?: string | null;
   highlight_reason: string;
   mrp?: string;
   net_quantity?: string;
   image_url?: string;
+  why_better?: string[];
+  trade_offs?: string[];
+  unverified_fields?: string[];
+  price_per_unit?: number;
+  price_unit?: string;
+  compliance_status?: AlternativeProduct['complianceStatus'];
+  sub_category?: string;
+  data_source?: string;
 }
 
 // Backend: ProductAnalysisResponse (snake_case)
@@ -142,6 +161,13 @@ interface BackendProductAnalysis {
   alternatives?: BackendAlternativeProduct[];
   scanned_at?: string;
   pack_verified?: boolean;
+  score_status?: 'ok' | 'insufficient_data'; score_source?: string; score_confidence?: string; score_reason?: string;
+  missing_score_fields?: string[]; score_factors?: ProductAnalysis['scoreFactors']; score_assumptions?: string[];
+  resolution_status?: 'resolved' | 'ambiguous'; candidates?: ProductAnalysis['candidates']; data_source?: string;
+  sources?: string[]; field_sources?: Record<string, string>; field_confidences?: Record<string, string>;
+  is_unverified_web_result?: boolean; extraction_path?: string; listed_price?: string; listed_price_label?: string;
+  alternatives_status?: ProductAnalysis['alternativesStatus']; alternatives_reason?: string;
+  product_expired?: boolean; expiry_warning?: string;
 }
 
 // Backend: ScanHistoryItem (snake_case)
@@ -155,6 +181,8 @@ interface BackendScanHistoryItem {
   rating_tier?: string;
   rating_label?: string;
   is_compliant: boolean;
+  compliance_status?: ScanHistoryItem['complianceStatus'];
+  score_status?: ScanHistoryItem['scoreStatus'];
   flagged_count: number;
   timestamp: string;
   thumbnail_url?: string;
@@ -214,8 +242,9 @@ function transformFlaggedIngredient(raw: BackendFlaggedIngredient): FlaggedIngre
 function transformLegalMetrology(raw: BackendLegalMetrology): LegalMetrology {
   return {
     compliant: raw.compliant,
-    mrp: raw.mrp ?? '',
-    netQuantity: raw.net_quantity ?? '',
+    overallStatus: raw.overall_status ?? (raw.compliant ? 'compliant' : 'insufficient_data'),
+    mrp: raw.mrp ?? null,
+    netQuantity: raw.net_quantity ?? null,
     expiryDate: raw.expiry_date,
     manufactureDate: raw.manufacture_date,
     batchNumber: raw.batch_number,
@@ -225,6 +254,13 @@ function transformLegalMetrology(raw: BackendLegalMetrology): LegalMetrology {
     countryOfOrigin: raw.country_of_origin,
     fssaiLicenseNumber: raw.fssai_license_number,
     missingFields: raw.missing_fields ?? [],
+    missingRequiredFields: raw.missing_required_fields ?? raw.missing_fields ?? [],
+    failedFields: raw.failed_fields ?? [],
+    checks: (raw.checks ?? []).map((item) => ({ clauseId: item.clause_id, title: item.title, checkStatus: item.check_status ?? null, reason: item.reason, confidence: item.confidence, source: item.source })),
+    fieldConfidences: raw.field_confidences ?? {}, fieldSources: raw.field_sources ?? {},
+    isiBisNumber: raw.isi_bis_number, cdscoLicenseNumber: raw.cdsco_license_number,
+    vegNonVegMark: raw.veg_non_veg_mark, productExpired: raw.product_expired,
+    expiryWarning: raw.expiry_warning,
     complianceScore: raw.compliance_score,
     notes: raw.notes,
   };
@@ -236,18 +272,21 @@ function transformAlternative(raw: BackendAlternativeProduct): AlternativeProduc
     name: raw.name,
     brand: raw.brand,
     category: raw.category as AlternativeProduct['category'],
-    score: raw.score,
-    ratingTier: raw.rating_tier as RatingTier,
+    score: raw.score ?? null,
+    ratingTier: raw.rating_tier ? raw.rating_tier as RatingTier : null,
     highlightReason: raw.highlight_reason,
     mrp: raw.mrp,
     netQuantity: raw.net_quantity,
     imageUrl: raw.image_url,
+    whyBetter: raw.why_better ?? [], tradeOffs: raw.trade_offs ?? [], unverifiedFields: raw.unverified_fields ?? [],
+    pricePerUnit: raw.price_per_unit, priceUnit: raw.price_unit, complianceStatus: raw.compliance_status,
+    subCategory: raw.sub_category, dataSource: raw.data_source,
   };
 }
 
 function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis {
-  const score = raw.score ?? 0;
-  const ratingTier = (raw.rating_tier ?? 'poor') as RatingTier;
+  const score = raw.score ?? null;
+  const ratingTier = raw.rating_tier ? raw.rating_tier as RatingTier : null;
   return {
     // Use scan_id as the primary id when product id is absent
     id: raw.id ?? raw.scan_id,
@@ -257,7 +296,7 @@ function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis 
     category: (raw.category ?? 'food') as ProductAnalysis['category'],
     score,
     ratingTier,
-    ratingLabel: raw.rating_label ?? ratingTier,
+    ratingLabel: raw.rating_label ?? (ratingTier ? ratingTier : null),
     nutriScore: raw.nutri_score as NutriScoreGrade | undefined,
     safetyScore: raw.safety_score,
     summary: raw.summary ?? '',
@@ -273,6 +312,14 @@ function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis 
     packVerified: raw.pack_verified,
     // Carry scan_id through so the PDF endpoint can use it
     _scanId: raw.scan_id,
+    scoreStatus: raw.score_status ?? (score === null ? 'insufficient_data' : 'ok'), scoreSource: raw.score_source,
+    scoreConfidence: raw.score_confidence, scoreReason: raw.score_reason, missingScoreFields: raw.missing_score_fields ?? [],
+    scoreFactors: raw.score_factors ?? [], scoreAssumptions: raw.score_assumptions ?? [],
+    resolutionStatus: raw.resolution_status ?? 'resolved', candidates: raw.candidates ?? [], dataSource: raw.data_source,
+    sources: raw.sources ?? [], fieldSources: raw.field_sources ?? {}, fieldConfidences: raw.field_confidences ?? {},
+    isUnverifiedWebResult: raw.is_unverified_web_result ?? false, extractionPath: raw.extraction_path,
+    listedPrice: raw.listed_price, listedPriceLabel: raw.listed_price_label,
+    alternativesStatus: raw.alternatives_status ?? 'insufficient_data', alternativesReason: raw.alternatives_reason,
   } as ProductAnalysis & { _scanId: string };
 }
 
@@ -283,10 +330,12 @@ function transformHistoryItem(raw: BackendScanHistoryItem): ScanHistoryItem {
     productName: raw.product_name ?? 'Unknown Product',
     brand: raw.brand ?? '',
     category: (raw.category ?? 'food') as ScanHistoryItem['category'],
-    score: raw.score ?? 0,
-    ratingTier: (raw.rating_tier ?? 'poor') as RatingTier,
-    ratingLabel: raw.rating_label ?? '',
+    score: raw.score ?? null,
+    ratingTier: raw.rating_tier ? raw.rating_tier as RatingTier : null,
+    ratingLabel: raw.rating_label ?? null,
     isCompliant: raw.is_compliant,
+    complianceStatus: raw.compliance_status ?? (raw.is_compliant ? 'compliant' : 'insufficient_data'),
+    scoreStatus: raw.score_status ?? (raw.score == null ? 'insufficient_data' : 'ok'),
     flaggedCount: raw.flagged_count,
     timestamp: raw.timestamp,
     thumbnailUrl: raw.thumbnail_url,
@@ -406,14 +455,16 @@ export async function getCurrentUser(): Promise<AuthUser> {
  */
 export async function getProductAnalysis(
   query: string,
-  category: 'auto' | 'food' | 'cosmetic' = 'auto'
+  category: 'auto' | 'food' | 'cosmetic' = 'auto',
+  candidate?: NonNullable<ProductAnalysis['candidates']>[number]
 ): Promise<ProductAnalysis> {
   const trimmed = query.trim();
   const isBarcodeQuery = /^\d{8,14}$/.test(trimmed);
+  const isNumericQuery = /^\d+$/.test(trimmed);
 
-  const payload = isBarcodeQuery
+  const payload = isBarcodeQuery || isNumericQuery
     ? { barcode: trimmed, category }
-    : { product_name: trimmed, category };
+    : { product_name: trimmed, category, ...(candidate ? { candidate } : {}) };
 
   const response = await apiClient.post<BackendProductAnalysis>(
     '/api/v1/analyze/',
@@ -445,8 +496,8 @@ export async function getProductByBarcode(barcode: string): Promise<ProductAnaly
     `/api/v1/products/${encodeURIComponent(barcode)}`
   );
   const raw = response.data;
-  const score = raw.health_score ?? raw.safety_score ?? 0;
-  const ratingTier: RatingTier =
+  const score = raw.health_score ?? raw.safety_score ?? null;
+  const ratingTier: RatingTier | null = score === null ? null :
     score >= 75 ? 'excellent' : score >= 50 ? 'good' : score >= 25 ? 'mediocre' : 'poor';
   return {
     id: raw.id,
@@ -469,11 +520,16 @@ export async function getProductByBarcode(barcode: string): Promise<ProductAnaly
     negativePoints: [],
     legalMetrology: {
       compliant: false,
+      overallStatus: 'insufficient_data',
       mrp: '',
       netQuantity: '',
       missingFields: [],
+      missingRequiredFields: [], failedFields: [], checks: [], fieldConfidences: {}, fieldSources: {},
     },
     alternatives: [],
+    scoreStatus: score === null ? 'insufficient_data' : 'ok', missingScoreFields: [], scoreFactors: [], scoreAssumptions: [],
+    resolutionStatus: 'resolved', candidates: [], sources: [], fieldSources: {}, fieldConfidences: {},
+    isUnverifiedWebResult: false, alternativesStatus: 'insufficient_data',
   };
 }
 
@@ -512,9 +568,9 @@ export async function analyzePackageImage(
  * GET /api/v1/history/
  * Returns the authenticated user's scan history.
  */
-export async function getScanHistory(): Promise<ScanHistoryItem[]> {
-  const response = await apiClient.get<BackendScanHistoryItem[]>('/api/v1/history/');
-  return response.data.map(transformHistoryItem);
+export async function getScanHistory(page = 1, limit = 20): Promise<{ items: ScanHistoryItem[]; total: number }> {
+  const response = await apiClient.get<BackendScanHistoryItem[]>('/api/v1/history/', { params: { page, limit } });
+  return { items: response.data.map(transformHistoryItem), total: Number(response.headers['x-total-count'] ?? response.data.length) };
 }
 
 /**

@@ -70,8 +70,7 @@ class LegalMetrologyCard extends StatelessWidget {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () =>
-                Navigator.pop(dialogContext, enteredValue.trim()),
+            onPressed: () => Navigator.pop(dialogContext, enteredValue.trim()),
             child: const Text('Confirm'),
           ),
         ],
@@ -104,18 +103,12 @@ class LegalMetrologyCard extends StatelessWidget {
         'FSSAI license': ('fssai_license_number', legal.fssaiLicenseNumber),
     };
 
-    final statuses = values.entries
-        .map((entry) => _fieldStatus(entry.key))
-        .toList(growable: false);
-    final overall = legal.isCompliant
-        ? AppStatus.compliant
-        : statuses.contains(LegalFieldStatus.nonCompliant)
-        ? AppStatus.nonCompliant
-        : statuses.contains(LegalFieldStatus.missing)
-        ? AppStatus.informationMissing
-        : statuses.contains(LegalFieldStatus.unableToVerify)
-        ? AppStatus.unableToVerify
-        : AppStatus.needsAttention;
+    final overall = switch (legal.status) {
+      LegalMetrologyOverallStatus.compliant => AppStatus.compliant,
+      LegalMetrologyOverallStatus.nonCompliant => AppStatus.nonCompliant,
+      LegalMetrologyOverallStatus.insufficientData =>
+        AppStatus.needsVerification,
+    };
 
     final sectionTitle = switch (category) {
       ProductCategory.cosmetic => 'CDSCO & Legal Metrology',
@@ -129,13 +122,34 @@ class LegalMetrologyCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Expanded(
-                child: Text(sectionTitle, style: AppTypography.title),
-              ),
+              Expanded(child: Text(sectionTitle, style: AppTypography.title)),
               StatusBadge(status: overall),
             ],
           ),
           const SizedBox(height: AppSpacing.md),
+          if (legal.status == LegalMetrologyOverallStatus.insufficientData)
+            const Text(
+              'Needs Verification — pack declarations require a clear photo of the product label.',
+              style: TextStyle(color: AppColors.warning),
+            ),
+          if (legal.productExpired) ...<Widget>[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(AppSpacing.sm),
+              decoration: BoxDecoration(
+                color: AppColors.danger.withValues(alpha: .10),
+                borderRadius: BorderRadius.circular(AppRadius.md),
+              ),
+              child: Text(
+                'Product expired. ${legal.expiryWarning ?? ''}',
+                style: const TextStyle(
+                  color: AppColors.danger,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+          ],
           PrimaryButton(
             label: 'Upload All Sides With Data to Verify',
             icon: Icons.camera_alt_outlined,
@@ -161,6 +175,7 @@ class LegalMetrologyCard extends StatelessWidget {
                           : entry.key,
                     ),
                     source: _fieldSource(entry.value.$1),
+                    confidence: legal.fieldConfidences[entry.value.$1],
                     barcodeOnly: barcodeOnly,
                     onTap:
                         _isUnverifiedRow(
@@ -233,6 +248,34 @@ class LegalMetrologyCard extends StatelessWidget {
                 child: Text('• $field', style: AppTypography.bodySmall),
               ),
           ],
+          if (legal.missingRequiredFields.isNotEmpty ||
+              legal.failedFields.isNotEmpty) ...<Widget>[
+            const SizedBox(height: AppSpacing.md),
+            Text(
+              legal.status == LegalMetrologyOverallStatus.insufficientData
+                  ? 'Fields to verify from the pack photo'
+                  : 'Missing and failed fields',
+              style: AppTypography.label,
+            ),
+            for (final field in legal.missingRequiredFields)
+              Text('Missing: $field', style: AppTypography.bodySmall),
+            for (final field in legal.failedFields)
+              Text(
+                'Failed: $field',
+                style: AppTypography.bodySmall.copyWith(
+                  color: AppColors.danger,
+                ),
+              ),
+          ],
+          if (legal.isiBisNumber != null ||
+              legal.cdscoLicenseNumber != null ||
+              legal.vegNonVegMark != null) ...<Widget>[
+            const SizedBox(height: AppSpacing.sm),
+            Text(
+              'ISI/BIS: ${legal.isiBisNumber ?? 'Not available'} · CDSCO: ${legal.cdscoLicenseNumber ?? 'Not available'} · Veg/Non-veg: ${legal.vegNonVegMark ?? 'Not available'}',
+              style: AppTypography.bodySmall,
+            ),
+          ],
           if (legal.checks.isNotEmpty) ...<Widget>[
             const SizedBox(height: AppSpacing.md),
             Text('Clause checks', style: AppTypography.label),
@@ -251,7 +294,11 @@ class LegalMetrologyCard extends StatelessWidget {
                             style: AppTypography.bodySmall,
                           ),
                         ),
-                        StatusBadge(status: _checkBadge(check.status)),
+                        StatusBadge(
+                          status: _checkBadge(
+                            check.checkStatus ?? check.status,
+                          ),
+                        ),
                       ],
                     ),
                     if (check.extractedValue?.isNotEmpty == true)
@@ -261,6 +308,14 @@ class LegalMetrologyCard extends StatelessWidget {
                       ),
                     if (check.note?.isNotEmpty == true)
                       Text(check.note!, style: AppTypography.bodySmall),
+                    if (check.reason?.isNotEmpty == true)
+                      Text(check.reason!, style: AppTypography.bodySmall),
+                    if (check.confidence?.isNotEmpty == true ||
+                        check.source?.isNotEmpty == true)
+                      Text(
+                        'Confidence: ${check.confidence ?? 'not available'} · Source: ${check.source ?? 'not available'}',
+                        style: AppTypography.bodySmall,
+                      ),
                   ],
                 ),
               ),
@@ -323,6 +378,8 @@ class LegalMetrologyCard extends StatelessWidget {
   }
 
   String? _fieldSource(String fieldKey) {
+    if (legal.fieldSources[fieldKey] != null)
+      return legal.fieldSources[fieldKey];
     final matching = legal.checks.where((check) => check.field == fieldKey);
     for (final check in matching) {
       if (check.source == 'user_confirmed') return 'user_confirmed';
@@ -356,6 +413,7 @@ class _LegalField extends StatelessWidget {
     required this.status,
     required this.barcodeOnly,
     this.source,
+    this.confidence,
     this.onTap,
   });
 
@@ -364,6 +422,7 @@ class _LegalField extends StatelessWidget {
   final LegalFieldStatus status;
   final bool barcodeOnly;
   final String? source;
+  final String? confidence;
   final VoidCallback? onTap;
 
   @override
@@ -395,6 +454,11 @@ class _LegalField extends StatelessWidget {
                       : value!,
                   style: AppTypography.bodySmall,
                 ),
+                if (confidence != null)
+                  Text(
+                    'Confidence: $confidence',
+                    style: AppTypography.bodySmall,
+                  ),
                 if (onTap != null) ...<Widget>[
                   const SizedBox(height: AppSpacing.xs),
                   Row(
@@ -453,6 +517,13 @@ class _LegalField extends StatelessWidget {
   }
 
   Widget? _buildSourceBadge() {
+    if (source == 'web_search' || source == 'off') {
+      return _SourceTag(
+        label: 'From web · unverified',
+        icon: Icons.travel_explore_outlined,
+        color: AppColors.warning,
+      );
+    }
     if (source == 'user_confirmed') {
       return _SourceTag(
         label: 'Manually entered',
