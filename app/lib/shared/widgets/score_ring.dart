@@ -62,7 +62,8 @@ class _ScoreRingState extends State<ScoreRing>
   }
 
   Color get _color {
-    final score = (widget.score ?? 0).clamp(0, 100);
+    if (widget.score == null) return AppColors.secondaryText;
+    final score = widget.score!.clamp(0, 100);
     if (score >= 80) return AppScoreColors.safetyBands[80]!;
     if (score >= 60) return AppScoreColors.safetyBands[60]!;
     if (score >= 40) return AppScoreColors.safetyBands[40]!;
@@ -83,7 +84,7 @@ class _ScoreRingState extends State<ScoreRing>
             children: <Widget>[
               SizedBox.expand(
                 child: CircularProgressIndicator(
-                  value: _animation.value / 100,
+                  value: widget.score == null ? 0 : _animation.value / 100,
                   strokeWidth: 10,
                   backgroundColor: AppColors.border,
                   color: _color,
@@ -97,7 +98,7 @@ class _ScoreRingState extends State<ScoreRing>
                     style: AppTypography.display,
                   ),
                   Text(
-                    widget.label,
+                    widget.score == null ? 'Insufficient data' : widget.label,
                     textAlign: TextAlign.center,
                     style: AppTypography.bodySmall,
                   ),

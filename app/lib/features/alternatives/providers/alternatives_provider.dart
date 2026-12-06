@@ -45,13 +45,16 @@ List<AlternativeProduct> filterAlternatives(
       AlternativeCategoryFilter.cosmetic =>
         item.product.category == ProductCategory.cosmetic,
     };
-    return categoryMatches && item.safetyScore >= filters.minimumScore;
+    return categoryMatches &&
+        (item.safetyScore == null
+            ? filters.minimumScore == 0
+            : item.safetyScore! >= filters.minimumScore);
   }).toList();
 
   filtered.sort(
     (a, b) => filters.sort == AlternativeSort.scoreDesc
-        ? b.safetyScore.compareTo(a.safetyScore)
-        : a.safetyScore.compareTo(b.safetyScore),
+        ? (b.safetyScore ?? -1).compareTo(a.safetyScore ?? -1)
+        : (a.safetyScore ?? 101).compareTo(b.safetyScore ?? 101),
   );
   return filtered;
 }

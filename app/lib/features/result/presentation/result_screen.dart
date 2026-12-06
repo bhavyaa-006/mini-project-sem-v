@@ -133,7 +133,9 @@ class _ResultScreenState extends ConsumerState<ResultScreen>
             ListTile(
               leading: const Icon(Icons.camera_alt_outlined),
               title: const Text('Take Photos (Camera, up to 4)'),
-              subtitle: const Text('Snap panels sequentially (ingredients, nutrition, MRP)'),
+              subtitle: const Text(
+                'Snap panels sequentially (ingredients, nutrition, MRP)',
+              ),
               onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
             ),
             ListTile(
@@ -443,13 +445,22 @@ class _ResultDataView extends StatelessWidget {
                             const SizedBox(height: AppSpacing.md),
                             _CosmeticScoreSection(result: result),
                           ],
-                          if (result.alternatives.isNotEmpty) ...<Widget>[
-                            const SizedBox(height: AppSpacing.md),
-                            _AlternativesSection(result: result),
-                          ],
+                          const SizedBox(height: AppSpacing.md),
+                          _AlternativesSection(result: result),
                           const SizedBox(height: AppSpacing.md),
                           _WarningSection(result: result),
                           const SizedBox(height: AppSpacing.md),
+                          if (result.productExpired) ...<Widget>[
+                            AppCard(
+                              child: Text(
+                                'Product expired. ${result.expiryWarning ?? ''}',
+                                style: AppTypography.title.copyWith(
+                                  color: AppColors.danger,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: AppSpacing.md),
+                          ],
                           LegalMetrologyCard(
                             legal: result.legalMetrology,
                             category: result.product.category,
@@ -552,18 +563,53 @@ class _ProductIdentity extends StatelessWidget {
                     color: AppColors.primary,
                   ),
                   const SizedBox(width: AppSpacing.xs),
-                  Text(switch (result.product.category) {
-                    ProductCategory.food => 'Food',
-                    ProductCategory.cosmetic => 'Cosmetics',
-                    ProductCategory.unknown => 'Category not identified',
-                  }, style: AppTypography.label.copyWith(color: AppColors.primary)),
+                  Text(
+                    switch (result.product.category) {
+                      ProductCategory.food => 'Food',
+                      ProductCategory.cosmetic => 'Cosmetics',
+                      ProductCategory.unknown => 'Category not identified',
+                    },
+                    style: AppTypography.label.copyWith(
+                      color: AppColors.primary,
+                    ),
+                  ),
                 ],
               ),
             ),
-            if (result.source == 'web_search')
+            if (result.isUnverifiedWebResult ||
+                result.dataSource == 'web_search' ||
+                result.source == 'web_search')
               _WebSearchProvenanceBadge(sourceUrls: result.sourceUrls),
           ],
         ),
+        if (result.listedPrice != null) ...<Widget>[
+          const SizedBox(height: AppSpacing.sm),
+          Text(
+            'Listed price (unverified): ${result.listedPrice}',
+            style: AppTypography.bodySmall,
+          ),
+        ],
+        if (result.sourceUrls.isNotEmpty) ...<Widget>[
+          const SizedBox(height: AppSpacing.sm),
+          Text('Sources', style: AppTypography.label),
+          for (final url in result.sourceUrls)
+            SelectableText(
+              url,
+              style: AppTypography.bodySmall.copyWith(color: AppColors.primary),
+            ),
+        ],
+        for (final entry in result.fieldSources.entries.where(
+          (entry) => entry.value == 'web_search' || entry.value == 'off',
+        ))
+          Text(
+            '${entry.key}: from web',
+            style: AppTypography.bodySmall.copyWith(color: AppColors.warning),
+          ),
+        if (result.fieldConfidences.isNotEmpty)
+          Text(
+            'Field confidence: ${result.fieldConfidences.entries.map((entry) => '${entry.key}: ${entry.value}').join(' · ')}',
+            style: AppTypography.bodySmall,
+          ),
       ],
     );
   }
@@ -582,8 +628,8 @@ class _WebSearchProvenanceBadge extends StatelessWidget {
           Uri.parse(raw).host.replaceFirst(RegExp(r'^www\.'), ''),
     }.take(3).toList();
     final label = domains.isEmpty
-        ? 'Matched via Web Search'
-        : 'Matched via Web Search (${domains.join(', ')})';
+        ? 'Unverified, from web sources'
+        : 'Unverified, from web sources (${domains.join(', ')})';
 
     return Container(
       padding: const EdgeInsets.symmetric(
@@ -666,6 +712,31 @@ class _SafetySection extends StatelessWidget {
               Text('Overall safety', style: AppTypography.title),
               const SizedBox(height: AppSpacing.sm),
               StatusBadge(status: status),
+              if (result.scoreStatus == 'insufficient_data') ...<Widget>[
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  'Insufficient data',
+                  style: AppTypography.title.copyWith(color: AppColors.warning),
+                ),
+                if (result.scoreReason?.isNotEmpty == true)
+                  Text(result.scoreReason!, style: AppTypography.bodySmall),
+                if (result.missingScoreFields.isNotEmpty)
+                  Text(
+                    'Missing: ${result.missingScoreFields.join(', ')}',
+                    style: AppTypography.bodySmall,
+                  ),
+              ],
+              Text(
+                'Confidence: ${result.scoreConfidence ?? 'not available'} · Source: ${result.scoreSource == 'web_enriched' ? 'Based on web-sourced data' : result.scoreSource ?? 'not available'}',
+                style: AppTypography.bodySmall,
+              ),
+              for (final assumption in result.scoreAssumptions)
+                Text('Assumption: $assumption', style: AppTypography.bodySmall),
+              for (final factor in result.scoreFactors)
+                Text(
+                  '${factor['factor'] ?? 'Score factor'} (${factor['impact'] ?? 'neutral'}): ${factor['detail'] ?? ''}${factor['points'] == null ? '' : ' · ${factor['points']} points'}',
+                  style: AppTypography.bodySmall,
+                ),
               const SizedBox(height: AppSpacing.sm),
               for (var i = 0; i < summaryBullets.length; i++) ...<Widget>[
                 _SummaryBulletRow(text: summaryBullets[i]),
@@ -789,6 +860,13 @@ class _AlternativesSection extends StatelessWidget {
         children: <Widget>[
           Text('Recommended alternatives', style: AppTypography.title),
           const SizedBox(height: AppSpacing.sm),
+          if (result.alternatives.isEmpty)
+            Text(
+              result.alternativesStatus == 'none_found'
+                  ? 'No alternatives found. ${result.alternativesReason ?? ''}'
+                  : 'Insufficient data for alternatives. ${result.alternativesReason ?? ''}',
+              style: AppTypography.bodySmall,
+            ),
           for (final alternative in result.alternatives)
             _AlternativeRow(alternative: alternative),
           TextButton(
@@ -824,6 +902,35 @@ class _AlternativeRow extends StatelessWidget {
               children: <Widget>[
                 Text(alternative.product.name, style: AppTypography.label),
                 Text(alternative.reason, style: AppTypography.bodySmall),
+                for (final item in alternative.whyBetter)
+                  Text('Why better: $item', style: AppTypography.bodySmall),
+                for (final item in alternative.tradeOffs)
+                  Text('Trade-off: $item', style: AppTypography.bodySmall),
+                if (alternative.unverifiedFields.isNotEmpty)
+                  Text(
+                    'Unverified: ${alternative.unverifiedFields.join(', ')}',
+                    style: AppTypography.bodySmall,
+                  ),
+                if (alternative.pricePerUnit != null)
+                  Text(
+                    'Price per unit: ${alternative.pricePerUnit} ${alternative.priceUnit ?? ''}',
+                    style: AppTypography.bodySmall,
+                  ),
+                if (alternative.complianceStatus != null)
+                  Text(
+                    'Compliance: ${alternative.complianceStatus}',
+                    style: AppTypography.bodySmall,
+                  ),
+                if (alternative.subCategory != null)
+                  Text(
+                    'Sub-category: ${alternative.subCategory}',
+                    style: AppTypography.bodySmall,
+                  ),
+                if (alternative.dataSource != null)
+                  Text(
+                    'Source: ${alternative.dataSource}',
+                    style: AppTypography.bodySmall,
+                  ),
               ],
             ),
           ),
@@ -842,7 +949,8 @@ class _CosmeticScoreSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final score = result.cosmeticSafetyScore?.value ?? result.overallSafetyScore;
+    final score =
+        result.cosmeticSafetyScore?.value ?? result.overallSafetyScore;
     final attentionInci = result.ingredients
         .where(
           (item) =>
@@ -932,7 +1040,8 @@ class _CosmeticScoreSection extends StatelessWidget {
                             : (ing.warnings.isNotEmpty
                                   ? ing.warnings.first
                                   : 'Review for skin or hair sensitivity.'),
-                        isHigh: ing.classification == SafetyClassification.flagged,
+                        isHigh:
+                            ing.classification == SafetyClassification.flagged,
                       ),
                     ),
               ],

@@ -15,11 +15,8 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from fastapi.responses import JSONResponse
 
-from app.core.admin_seed import ensure_admin_user
 from app.core.config import settings, validate_security_settings
 from app.core.rate_limit import limiter
-from app.db.base import Base
-from app.db.session import SessionLocal, engine
 import app.models  # noqa: F401 - ensure all models are registered in SQLAlchemy registry
 
 # Import all route modules
@@ -39,19 +36,8 @@ logging.getLogger("safescan_engines").setLevel(logging.INFO)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Fail fast outside development when unsafe default secrets are configured
+    # Validate configuration without connecting to the database or external APIs.
     validate_security_settings(settings)
-
-    # Create tables if database is available
-    try:
-        Base.metadata.create_all(bind=engine)
-        db = SessionLocal()
-        try:
-            ensure_admin_user(db)
-        finally:
-            db.close()
-    except Exception as e:
-        print(f"[warning] Could not connect to DB on startup: {e}")
     yield
 
 

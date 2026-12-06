@@ -21,6 +21,8 @@ class ApiException implements Exception {
     final envelope = data is Map ? data : const <Object?, Object?>{};
     final code = envelope['code']?.toString() ?? 'request_failed';
     final detail = envelope['detail']?.toString();
+    final reason = envelope['reason']?.toString();
+    final guidance = envelope['guidance']?.toString();
     final targetUrl = error.requestOptions.uri.toString();
     final innerType = error.error?.runtimeType.toString() ?? error.type.name;
 
@@ -41,9 +43,17 @@ class ApiException implements Exception {
       DioExceptionType.cancel => 'The request was cancelled.',
       DioExceptionType.badResponse => switch (statusCode) {
         401 => 'Your session expired. Please sign in again.',
-        404 => detail ?? 'The requested information was not found.',
-        422 => detail ?? 'Some of the submitted information is invalid.',
-        500 => 'SafeScan could not complete the request (HTTP 500). Please try again.',
+        404 =>
+          code == 'not_found'
+              ? 'No matching product found.'
+              : detail ?? 'The requested information was not found.',
+        422 =>
+          code == 'retake_photo'
+              ? 'Retake photo${reason == null ? '' : ' ($reason)'}. ${guidance ?? detail ?? 'Use a clear, well-lit photo with the full label visible.'}'
+              : detail ?? 'Some of the submitted information is invalid.',
+        429 => 'Too many requests. Please wait a minute and try again.',
+        500 =>
+          'SafeScan could not complete the request (HTTP 500). Please try again.',
         _ => detail ?? 'The request failed (HTTP ${statusCode ?? 'unknown'}).',
       },
       DioExceptionType.unknown =>

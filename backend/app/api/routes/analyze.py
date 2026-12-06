@@ -2,13 +2,17 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from safescan_engines.classifier import classify_product_type, to_internal_category
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
 from app.api.deps import get_db, get_current_user
+from app.core.config import settings
+from app.core.rate_limit import name_search_user_limiter
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
+from app.services.name_search_service import resolve_and_analyze_by_name
 from app.services.off_client import normalize_category_value
 from app.services.product_service import get_or_fetch_product
 from app.services.analysis_service import (
@@ -28,7 +32,7 @@ async def analyze(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Full product analysis: health scoring + legal metrology."""
+    """Full product analysis: barcode waterfall, LLM-grounded name search, or inline OCR."""
     requested_category = normalize_category_value(payload.category) or "auto"
     if payload.barcode:
         cleaned_barcode, ok, err = validate_barcode_query_format(payload.barcode)
@@ -53,7 +57,30 @@ async def analyze(
             )
             db.add(product)
             db.flush()
-    elif payload.product_name:
+    elif payload.product_name and payload.product_name.strip():
+        has_inline_ocr = bool(payload.ocr_text and payload.ocr_text.strip())
+        if payload.candidate is not None or not has_inline_ocr:
+            if not name_search_user_limiter.allow(
+                str(current_user.id),
+                limit=settings.NAME_SEARCH_USER_RATE_LIMIT_PER_MINUTE,
+                window_seconds=60.0,
+            ):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": "Product search rate limit exceeded. Please wait before trying again.",
+                        "code": "rate_limit_exceeded",
+                    },
+                )
+            return await resolve_and_analyze_by_name(
+                db,
+                current_user,
+                product_name=payload.product_name.strip(),
+                category=requested_category,
+                ocr_text=payload.ocr_text,
+                candidate=payload.candidate,
+            )
+
         inline_cat = to_internal_category(
             classify_product_type(
                 {

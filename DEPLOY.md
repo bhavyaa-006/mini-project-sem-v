@@ -90,7 +90,10 @@ When `APP_ENV` is anything outside development (`production`, `staging`, etc.), 
 
 ## 5. Rotating an Existing Admin Password Without Lockout
 
-Startup seeding (`ensure_admin_user`) creates the admin account **only if `ADMIN_EMAIL` does not exist yet** and **never overwrites an existing admin's password on startup or login**.
+The app does not connect to the database during startup. Migrations run as a
+deployment step; the configured admin account is created lazily on its first
+login if it does not exist. `ensure_admin_user` never overwrites an existing
+admin's password on login.
 
 To rotate an existing production admin password safely:
 1. Run one-off rotation against Neon Postgres (from local shell or Render Shell) **with your new strong password**:

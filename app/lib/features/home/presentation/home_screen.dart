@@ -20,6 +20,8 @@ import '../../../shared/widgets/section_header.dart';
 import '../../../shared/widgets/skeleton_loader.dart';
 import '../../../shared/widgets/status_badge.dart';
 import '../../profile/providers/profile_provider.dart';
+import '../../scan/providers/scan_provider.dart';
+import '../../result/data/models/scan_result.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../models/recent_scan.dart';
 import '../providers/home_provider.dart';
@@ -197,8 +199,101 @@ class _Header extends ConsumerWidget {
   }
 }
 
-class _ScanCard extends StatelessWidget {
+class _ScanCard extends ConsumerStatefulWidget {
   const _ScanCard();
+
+  @override
+  ConsumerState<_ScanCard> createState() => _ScanCardState();
+}
+
+class _ScanCardState extends ConsumerState<_ScanCard> {
+  final _query = TextEditingController();
+  bool _searching = false;
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _search() async {
+    final query = _query.text.trim();
+    if (query.isEmpty || _searching) return;
+    setState(() => _searching = true);
+    try {
+      final result = await ref
+          .read(productLookupRepositoryProvider)
+          .analyseByName(query);
+      if (!mounted) return;
+      if (result.resolutionStatus == 'ambiguous' &&
+          result.candidates.isNotEmpty) {
+        final selected = await showDialog<SearchCandidate>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Did you mean?'),
+            content: SizedBox(
+              width: 420,
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final candidate in result.candidates)
+                    ListTile(
+                      title: Text(candidate.name),
+                      subtitle: Text(
+                        [
+                          candidate.brand,
+                          candidate.variant,
+                          candidate.size,
+                        ].where((s) => s?.isNotEmpty == true).join(' · '),
+                      ),
+                      onTap: () => Navigator.pop(dialogContext, candidate),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+            ],
+          ),
+        );
+        if (selected == null || !mounted) return;
+        final resolved = await ref
+            .read(productLookupRepositoryProvider)
+            .analyseByName(
+              query,
+              category: selected.category ?? 'auto',
+              candidate: selected.toJson(),
+            );
+        if (!mounted) return;
+        context.push(AppRoutes.productResultPath(resolved.id), extra: resolved);
+      } else {
+        context.push(AppRoutes.productResultPath(result.id), extra: result);
+      }
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error.code == 'not_found'
+                ? 'No matching product found.'
+                : error.message,
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Product search failed. Please try again.'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -217,6 +312,33 @@ class _ScanCard extends StatelessWidget {
           Text(
             'Check what goes on or into your body.',
             style: AppTypography.bodySmall,
+          ),
+          const SizedBox(height: AppSpacing.md),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  controller: _query,
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: (_) => _search(),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.search),
+                    hintText: 'Search product name',
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              IconButton.filled(
+                onPressed: _searching ? null : _search,
+                icon: _searching
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.arrow_forward),
+                tooltip: 'Search product',
+              ),
+            ],
           ),
           const SizedBox(height: AppSpacing.md),
           LayoutBuilder(

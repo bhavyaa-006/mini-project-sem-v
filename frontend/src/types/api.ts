@@ -105,8 +105,9 @@ export interface HazardIngredient {
  */
 export interface LegalMetrology {
   compliant: boolean;
-  mrp: string;
-  netQuantity: string;
+  overallStatus?: 'compliant' | 'non_compliant' | 'insufficient_data';
+  mrp: string | null;
+  netQuantity: string | null;
   expiryDate?: string;
   manufactureDate?: string;
   batchNumber?: string;
@@ -116,6 +117,16 @@ export interface LegalMetrology {
   countryOfOrigin?: string;
   fssaiLicenseNumber?: string;
   missingFields: string[];
+  missingRequiredFields?: string[];
+  failedFields?: string[];
+  checks?: Array<{ clauseId: string; title: string; checkStatus: 'pass' | 'fail' | 'insufficient_data' | null; reason?: string; confidence?: string; source?: string }>;
+  fieldConfidences?: Record<string, string>;
+  fieldSources?: Record<string, string>;
+  isiBisNumber?: string;
+  cdscoLicenseNumber?: string;
+  vegNonVegMark?: string;
+  productExpired?: boolean;
+  expiryWarning?: string;
   complianceScore?: number;
   notes?: string;
 }
@@ -128,12 +139,20 @@ export interface AlternativeProduct {
   name: string;
   brand: string;
   category: ProductCategory;
-  score: number;
-  ratingTier: RatingTier;
+  score: number | null;
+  ratingTier: RatingTier | null;
   highlightReason: string;
   mrp?: string;
   netQuantity?: string;
   imageUrl?: string;
+  whyBetter?: string[];
+  tradeOffs?: string[];
+  unverifiedFields?: string[];
+  pricePerUnit?: number;
+  priceUnit?: string;
+  complianceStatus?: 'compliant' | 'non_compliant' | 'insufficient_data';
+  subCategory?: string;
+  dataSource?: string;
 }
 
 /**
@@ -145,9 +164,9 @@ export interface ProductAnalysis {
   name: string;
   brand: string;
   category: ProductCategory;
-  score: number; // 0 to 100
-  ratingTier: RatingTier;
-  ratingLabel: string;
+  score: number | null; // 0 to 100
+  ratingTier: RatingTier | null;
+  ratingLabel: string | null;
   nutriScore?: NutriScoreGrade; // For foods (A-E)
   safetyScore?: number; // For cosmetics (0-100)
   summary: string;
@@ -174,6 +193,25 @@ export interface ProductAnalysis {
   fieldProvenance?: Record<string, { source?: string; confidence?: string; source_url?: string }>;
   /** Internal: UUID scan_id from the backend, used for PDF report downloads. */
   _scanId?: string;
+  scoreStatus?: 'ok' | 'insufficient_data';
+  scoreSource?: string;
+  scoreConfidence?: string;
+  scoreReason?: string;
+  missingScoreFields?: string[];
+  scoreFactors?: Array<{ factor: string; impact: 'positive' | 'negative' | 'neutral' | 'cap'; detail: string; points?: number | null; source?: string | null }>;
+  scoreAssumptions?: string[];
+  resolutionStatus?: 'resolved' | 'ambiguous';
+  candidates?: Array<{ name: string; brand?: string | null; variant?: string | null; size?: string | null; barcode?: string | null; category?: string | null; source_url?: string | null }>;
+  dataSource?: string;
+  sources?: string[];
+  fieldSources?: Record<string, string>;
+  fieldConfidences?: Record<string, string>;
+  isUnverifiedWebResult?: boolean;
+  extractionPath?: string;
+  listedPrice?: string;
+  listedPriceLabel?: string;
+  alternativesStatus?: 'ok' | 'insufficient_data' | 'none_found';
+  alternativesReason?: string;
 }
 
 /**
@@ -185,10 +223,12 @@ export interface ScanHistoryItem {
   productName: string;
   brand: string;
   category: ProductCategory;
-  score: number;
-  ratingTier: RatingTier;
-  ratingLabel: string;
+  score: number | null;
+  ratingTier: RatingTier | null;
+  ratingLabel: string | null;
   isCompliant: boolean;
+  complianceStatus?: 'compliant' | 'non_compliant' | 'insufficient_data';
+  scoreStatus?: 'ok' | 'insufficient_data';
   flaggedCount: number;
   timestamp: string;
   thumbnailUrl?: string;

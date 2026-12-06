@@ -74,17 +74,20 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.text('Matched via Web Search (pintola.in)'),
+      find.text('Unverified, from web sources (pintola.in)'),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
   });
 
-  test('labelScannerPath encodes optional cosmetic category query parameter', () {
-    expect(AppRoutes.labelScannerPath(), AppRoutes.labelScanner);
-    expect(
-      AppRoutes.labelScannerPath(category: 'cosmetics'),
-      '${AppRoutes.labelScanner}?category=cosmetics',
-    );
-  });
+  test(
+    'labelScannerPath encodes optional cosmetic category query parameter',
+    () {
+      expect(AppRoutes.labelScannerPath(), AppRoutes.labelScanner);
+      expect(
+        AppRoutes.labelScannerPath(category: 'cosmetics'),
+        '${AppRoutes.labelScanner}?category=cosmetics',
+      );
+    },
+  );
 }

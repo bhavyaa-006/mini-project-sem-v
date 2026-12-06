@@ -127,6 +127,13 @@ class FakeProductLookupRepository implements ProductLookupRepository {
   }
 
   @override
+  Future<ScanResult> analyseByName(
+    String name, {
+    String category = 'auto',
+    Map<String, dynamic>? candidate,
+  }) async => result ?? scanResultFixture(id: 'name-search-1');
+
+  @override
   Future<ScanResult> analyseLabel(String labelImagePath) =>
       analyseLabels(<String>[labelImagePath]);
 

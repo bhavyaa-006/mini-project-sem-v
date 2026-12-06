@@ -8,6 +8,8 @@ class HistoryItem {
     required this.classification,
     required this.scannedAt,
     this.resultId,
+    this.scoreStatus = 'insufficient_data',
+    this.complianceStatus = 'insufficient_data',
   });
 
   final String id;
@@ -16,6 +18,8 @@ class HistoryItem {
   final int? safetyScore;
   final SafetyClassification classification;
   final DateTime scannedAt;
+  final String scoreStatus;
+  final String complianceStatus;
 
   factory HistoryItem.fromJson(Map<String, dynamic> json) {
     final rawScore = json['score'];
@@ -38,6 +42,12 @@ class HistoryItem {
         imageUrl: json['thumbnail_url']?.toString(),
       ),
       safetyScore: score,
+      scoreStatus:
+          json['score_status']?.toString() ??
+          (score == null ? 'insufficient_data' : 'ok'),
+      complianceStatus:
+          json['compliance_status']?.toString() ??
+          (json['is_compliant'] == true ? 'compliant' : 'insufficient_data'),
       classification: score == null
           ? SafetyClassification.unknown
           : score >= 80
@@ -62,7 +72,9 @@ class HistoryItem {
     'score': safetyScore,
     'rating_tier': _ratingTier(safetyScore),
     'rating_label': _ratingLabel(safetyScore),
-    'is_compliant': false,
+    'is_compliant': complianceStatus == 'compliant',
+    'score_status': scoreStatus,
+    'compliance_status': complianceStatus,
     'flagged_count': 0,
     'timestamp': scannedAt.toIso8601String(),
     'thumbnail_url': product.imageUrl,

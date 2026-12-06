@@ -21,6 +21,8 @@ interface HistoryViewProps {
 
 export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => {
   const [history, setHistory] = useState<ScanHistoryItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(() => isAuthenticated());
   const [loadError, setLoadError] = useState<string | null>(() =>
     isAuthenticated() ? null : 'Sign in to view your scan history.'
@@ -36,9 +38,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
       return;
     }
     let active = true;
-    getScanHistory()
+    getScanHistory(page, 20)
       .then((data) => {
-        if (active) setHistory(data);
+        if (active) { setHistory(data.items); setTotal(data.total); }
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -59,7 +61,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
     return () => {
       active = false;
     };
-  }, []);
+  }, [page]);
 
   const filteredHistory = history.filter((item) => {
     const matchesSearch =
@@ -111,7 +113,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
         <div className="flex items-center gap-2 text-xs font-semibold text-neutral-600 bg-[#F9FAF8] px-3.5 py-2 rounded-xl border border-neutral-200">
           <span>Total Scans Logged:</span>
           <span className="font-bold text-neutral-900 bg-white px-2 py-0.5 rounded-lg border border-neutral-200 shadow-2xs">
-            {history.length}
+            {total}
           </span>
         </div>
       </div>
@@ -206,7 +208,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
           </div>
         ) : (
           filteredHistory.map((item: ScanHistoryItem) => {
-            const scoreColor = RATING_COLORS[item.ratingTier] || '#27AE60';
+            const scoreColor = item.ratingTier ? RATING_COLORS[item.ratingTier] : '#9CA3AF';
             const isDownloading = downloadingId === item.id;
 
             return (
@@ -249,17 +251,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
 
                       <span>•</span>
 
-                      {item.isCompliant ? (
+                      {item.complianceStatus === 'compliant' ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1E8449]">
                           <CheckCircle2 className="w-3 h-3 text-[#27AE60]" />
                           Compliant Metrology
                         </span>
-                      ) : (
+                      ) : item.complianceStatus === 'non_compliant' ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#E74C3C]">
                           <AlertTriangle className="w-3 h-3 text-[#E74C3C]" />
                           Metrology Violation
                         </span>
-                      )}
+                      ) : <span className="text-[11px] font-semibold text-amber-700">Needs Verification</span>}
 
                       <span>•</span>
 
@@ -281,8 +283,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
                       borderColor: scoreColor,
                     }}
                   >
-                    <span>{item.score}</span>
-                    <span className="text-[9px] font-medium opacity-90 leading-none">/ 100</span>
+                    <span>{item.score ?? '—'}</span>
+                    <span className="text-[9px] font-medium opacity-90 leading-none">{item.score === null ? 'Insufficient data' : '/ 100'}</span>
                   </div>
 
                   {/* 'Download PDF' pill button on every history row */}
@@ -321,6 +323,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ onSelectProduct }) => 
           })
         )}
       </div>
+      {total > 20 && <div className="flex justify-center gap-3"><button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Previous</button><span className="py-2 text-xs text-neutral-600">Page {page} of {Math.ceil(total / 20)}</span><button type="button" disabled={page >= Math.ceil(total / 20)} onClick={() => setPage((value) => value + 1)} className="rounded-lg border px-3 py-2 text-xs disabled:opacity-40">Next</button></div>}
       </>
       )}
     </div>

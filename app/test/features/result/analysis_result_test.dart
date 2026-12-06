@@ -59,56 +59,102 @@ void main() {
       expect(history.classification, SafetyClassification.unknown);
     });
 
-    test('maps all FastAPI legal_metrology snake_case fields and clause_checks', () {
-      final result = ScanResult.fromJson(<String, dynamic>{
-        'scan_id': 'scan-lm-1',
-        'name': 'Masala Oats',
-        'brand': 'Acme Foods',
-        'category': 'food',
-        'score': 78,
-        'summary': 'Parsed label.',
-        'legal_metrology': <String, dynamic>{
-          'compliant': true,
-          'mrp': '₹95.00',
-          'net_quantity': '200 g',
-          'manufacture_date': '04/2026',
-          'expiry_date': '10/2027',
-          'batch_number': 'AB12-3',
-          'manufacturer_name': 'Acme Foods Pvt Ltd',
-          'manufacturer_address': 'Bengaluru - 560064',
-          'consumer_care_details': '1800-123-4567',
-          'country_of_origin': 'India',
-          'fssai_license_number': '10012021000071',
-          'raw_ocr_text': 'MRP Rs 95.00',
-          'checks': <Map<String, dynamic>>[],
-          'clause_checks': <Map<String, dynamic>>[
+    test(
+      'maps nullable scores, tri-state compliance, candidates, and web provenance',
+      () {
+        final result = ScanResult.fromJson(<String, dynamic>{
+          'scan_id': 'name-1',
+          'name': 'Oat Drink',
+          'score': null,
+          'score_status': 'insufficient_data',
+          'score_reason': 'Nutrition is missing.',
+          'missing_score_fields': <String>['sugars_g'],
+          'resolution_status': 'ambiguous',
+          'candidates': <Map<String, dynamic>>[
             <String, dynamic>{
-              'clause_id': '6(1)(e)',
-              'title': 'Maximum Retail Price',
-              'status': 'PASS',
-              'field': 'mrp',
-              'extracted_value': '₹95.00',
-              'source': 'ocr_ai',
+              'name': 'Oat Drink Original',
+              'brand': 'Acme',
+              'source_url': 'https://example.test/product',
             },
           ],
-        },
-      });
+          'is_unverified_web_result': true,
+          'listed_price': '₹120',
+          'sources': <String>['https://example.test/product'],
+          'legal_metrology': <String, dynamic>{
+            'overall_status': 'insufficient_data',
+            'compliant': false,
+            'missing_required_fields': <String>['MRP'],
+            'failed_fields': <String>[],
+            'product_expired': true,
+            'expiry_warning': 'Past best-before date.',
+          },
+        });
 
-      final legal = result.legalMetrology;
-      expect(legal.compliant, isTrue);
-      expect(legal.mrp, '₹95.00');
-      expect(legal.netQuantity, '200 g');
-      expect(legal.manufactureDate, '04/2026');
-      expect(legal.expiryDate, '10/2027');
-      expect(legal.batchNumber, 'AB12-3');
-      expect(legal.manufacturer, 'Acme Foods Pvt Ltd');
-      expect(legal.manufacturerAddress, 'Bengaluru - 560064');
-      expect(legal.consumerCareDetails, '1800-123-4567');
-      expect(legal.countryOfOrigin, 'India');
-      expect(legal.fssaiLicenseNumber, '10012021000071');
-      expect(legal.rawOcrText, 'MRP Rs 95.00');
-      expect(legal.checks, hasLength(1));
-      expect(legal.checks.first.source, 'ocr_ai');
-    });
+        expect(result.overallSafetyScore, isNull);
+        expect(result.scoreStatus, 'insufficient_data');
+        expect(result.missingScoreFields, <String>['sugars_g']);
+        expect(result.resolutionStatus, 'ambiguous');
+        expect(result.candidates.single.name, 'Oat Drink Original');
+        expect(result.isUnverifiedWebResult, isTrue);
+        expect(result.listedPrice, '₹120');
+        expect(result.legalMetrology.status.name, 'insufficientData');
+        expect(result.legalMetrology.productExpired, isTrue);
+      },
+    );
+
+    test(
+      'maps all FastAPI legal_metrology snake_case fields and clause_checks',
+      () {
+        final result = ScanResult.fromJson(<String, dynamic>{
+          'scan_id': 'scan-lm-1',
+          'name': 'Masala Oats',
+          'brand': 'Acme Foods',
+          'category': 'food',
+          'score': 78,
+          'summary': 'Parsed label.',
+          'legal_metrology': <String, dynamic>{
+            'compliant': true,
+            'mrp': '₹95.00',
+            'net_quantity': '200 g',
+            'manufacture_date': '04/2026',
+            'expiry_date': '10/2027',
+            'batch_number': 'AB12-3',
+            'manufacturer_name': 'Acme Foods Pvt Ltd',
+            'manufacturer_address': 'Bengaluru - 560064',
+            'consumer_care_details': '1800-123-4567',
+            'country_of_origin': 'India',
+            'fssai_license_number': '10012021000071',
+            'raw_ocr_text': 'MRP Rs 95.00',
+            'checks': <Map<String, dynamic>>[],
+            'clause_checks': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'clause_id': '6(1)(e)',
+                'title': 'Maximum Retail Price',
+                'status': 'PASS',
+                'field': 'mrp',
+                'extracted_value': '₹95.00',
+                'source': 'ocr_ai',
+              },
+            ],
+          },
+        });
+
+        final legal = result.legalMetrology;
+        expect(legal.compliant, isTrue);
+        expect(legal.mrp, '₹95.00');
+        expect(legal.netQuantity, '200 g');
+        expect(legal.manufactureDate, '04/2026');
+        expect(legal.expiryDate, '10/2027');
+        expect(legal.batchNumber, 'AB12-3');
+        expect(legal.manufacturer, 'Acme Foods Pvt Ltd');
+        expect(legal.manufacturerAddress, 'Bengaluru - 560064');
+        expect(legal.consumerCareDetails, '1800-123-4567');
+        expect(legal.countryOfOrigin, 'India');
+        expect(legal.fssaiLicenseNumber, '10012021000071');
+        expect(legal.rawOcrText, 'MRP Rs 95.00');
+        expect(legal.checks, hasLength(1));
+        expect(legal.checks.first.source, 'ocr_ai');
+      },
+    );
   });
 }

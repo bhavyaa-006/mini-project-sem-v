@@ -17,7 +17,7 @@ interface FlaggedIngredientsListProps {
   ingredients: FlaggedIngredient[];
   positivePoints?: string[];
   negativePoints?: string[];
-  score?: number;
+  score?: number | null;
   category?: 'food' | 'cosmetic';
   isCompliant?: boolean;
 }
@@ -26,7 +26,7 @@ export const FlaggedIngredientsList: React.FC<FlaggedIngredientsListProps> = ({
   ingredients,
   positivePoints = [],
   negativePoints = [],
-  score = 90,
+  score,
   category = 'food',
   isCompliant = true,
 }) => {
@@ -87,7 +87,7 @@ export const FlaggedIngredientsList: React.FC<FlaggedIngredientsListProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-[#F9FAF8] text-[#1E8449] border border-emerald-200/80 hover:bg-emerald-50 transition-all self-start sm:self-auto shadow-2xs"
           >
             <Calculator className="w-3.5 h-3.5 text-[#27AE60]" />
-            <span>Why this score ({score}/100)?</span>
+            <span>{score == null ? 'Why no score? Insufficient data' : `Why this score (${score}/100)?`}</span>
             {showScoreExplanation ? (
               <ChevronUp className="w-3.5 h-3.5 ml-0.5" />
             ) : (

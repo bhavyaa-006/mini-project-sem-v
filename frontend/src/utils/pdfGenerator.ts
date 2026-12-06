@@ -18,8 +18,9 @@ export function generateAuditReportPdf(product: ProductAnalysis): Blob {
   const barcode = sanitize(product.barcode || 'N/A');
   const category = sanitize(product.category.toUpperCase());
   const score = product.score;
-  const ratingTier = sanitize(product.ratingLabel.toUpperCase());
-  const compliant = product.legalMetrology.compliant ? 'COMPLIANT' : 'NON-COMPLIANT (CRITICAL VIOLATION)';
+  const ratingTier = sanitize((product.ratingLabel ?? 'Insufficient data').toUpperCase());
+  const complianceStatus = product.legalMetrology.overallStatus;
+  const compliant = complianceStatus === 'compliant' ? 'COMPLIANT' : complianceStatus === 'non_compliant' ? 'NON-COMPLIANT' : 'NEEDS VERIFICATION';
   const mrp = sanitize(product.legalMetrology.mrp || 'N/A');
   const netQty = sanitize(product.legalMetrology.netQuantity || 'N/A');
   const expiry = sanitize(product.legalMetrology.expiryDate || 'OMITTED / MISSING');
@@ -72,7 +73,7 @@ BT
 ET
 
 q
-${score >= 75 ? '0.12 0.52 0.29' : score >= 50 ? '0.18 0.80 0.44' : score >= 25 ? '0.95 0.61 0.07' : '0.91 0.30 0.24'} rg
+${score === null ? '0.55 0.58 0.62' : score >= 75 ? '0.12 0.52 0.29' : score >= 50 ? '0.18 0.80 0.44' : score >= 25 ? '0.95 0.61 0.07' : '0.91 0.30 0.24'} rg
 30 635 250 50 re f
 Q
 
@@ -80,7 +81,7 @@ BT
 /F2 18 Tf
 1 1 1 rg
 45 658 Td
-(SCORE: ${score} / 100) Tj
+(SCORE: ${score === null ? 'INSUFFICIENT DATA' : `${score} / 100`}) Tj
 /F1 10 Tf
 45 643 Td
 (Yuka Tier: ${ratingTier}) Tj
@@ -99,7 +100,7 @@ BT
 312 666 Td
 (LEGAL METROLOGY PCR 2011) Tj
 /F2 10 Tf
-${product.legalMetrology.compliant ? '0.12 0.52 0.29' : '0.91 0.30 0.24'} rg
+${complianceStatus === 'compliant' ? '0.12 0.52 0.29' : complianceStatus === 'non_compliant' ? '0.91 0.30 0.24' : '0.75 0.48 0.05'} rg
 312 648 Td
 (Status: ${compliant}) Tj
 ET
