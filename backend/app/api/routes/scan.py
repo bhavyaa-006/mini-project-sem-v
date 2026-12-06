@@ -87,6 +87,7 @@ def _apply_web_gaps(
     candidates = {
         "ingredients": web.ingredients or None,
         "nutrition_per_100g": web.nutrition_per_100g or None,
+        "allergens": web.allergens or None,
         "category": web.category,
     }
     for name, value in candidates.items():
@@ -798,6 +799,7 @@ async def scan_label(
         if fallback_used
         else "vision"
     )
+    _log_scan_step("extraction_path", path=extraction_path, panels=len(panel_bytes_list))
     response.extraction_path = extraction_path
     if extraction_path == "tesseract_fallback":
         response.extraction_note = "Text was read with Tesseract and may be incomplete."

@@ -46,6 +46,7 @@ Return a single JSON object with keys:
 - "mrp": string or null (e.g. "₹150.00")
 - "manufacturer_name": string or null (manufacturer, marketer, or importer company name if stated)
 - "ingredients": array of ingredient strings ONLY if an ingredient/composition list appears in the snippets (never prices, dates, batch codes, or URLs; [] if absent)
+- "allergens": array of explicitly declared allergen strings ONLY when the snippets state them; [] if absent
 - "nutrition_per_100g": object mapping numeric keys ("energy_kcal", "energy_kj", "fat_g", "saturated_fat_g", "carbohydrates_g", "sugars_g", "protein_g", "fiber_g", "salt_g", "sodium_g", "sodium_mg") to numbers if nutrition per 100g/100ml is stated, else {}
 - "source_urls": array of supporting URL strings from the provided search results
 - "match_confidence": "high", "medium", or "none"
@@ -64,6 +65,7 @@ class WebProductExtraction(BaseModel):
     mrp: Optional[str] = None
     manufacturer_name: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
+    allergens: list[str] = Field(default_factory=list)
     nutrition_per_100g: dict[str, float] = Field(default_factory=dict)
     source_urls: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "none"] = "none"
@@ -113,6 +115,11 @@ class WebProductExtraction(BaseModel):
         else:
             return []
         return filter_ingredient_tokens(raw_list)
+
+    @field_validator("allergens", mode="before")
+    @classmethod
+    def _clean_allergens(cls, value: Any) -> list[str]:
+        return WebProductExtraction._clean_ingredients(value)
 
     @field_validator("nutrition_per_100g", mode="before")
     @classmethod
@@ -420,6 +427,7 @@ async def extract_web_product_with_openrouter(
     if not (
         parsed.product_name
         or parsed.ingredients
+        or parsed.allergens
         or parsed.nutrition_per_100g
         or parsed.net_quantity
         or parsed.mrp
@@ -473,6 +481,7 @@ def web_extraction_to_off_payload(
         "manufacturer": extraction.manufacturer_name,
         "manufacturer_name": extraction.manufacturer_name,
         "ingredients_text": ", ".join(extraction.ingredients) if extraction.ingredients else None,
+        "allergens": extraction.allergens,
         "nutriments": nutriments,
         "_safescan_source": "web_search",
         "_safescan_source_urls": extraction.source_urls,
