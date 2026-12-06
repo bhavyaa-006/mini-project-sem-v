@@ -566,6 +566,34 @@ export const ProductAnalysisView: React.FC = () => {
           )}
 
           {/* Report header bar */}
+          {(currentProduct.enrichmentStatus === 'applied' || currentProduct.extractionPath === 'tesseract_fallback' || (currentProduct.missingPanelsHint?.length ?? 0) > 0) && (
+            <aside className="space-y-2 border-l-2 border-emerald-700 pl-4 text-sm text-neutral-800" aria-label="Scan data notes">
+              {currentProduct.enrichmentStatus === 'applied' && (
+                <p>Some product details were filled from web sources and are unverified.</p>
+              )}
+              {currentProduct.enrichmentNote && <p>{currentProduct.enrichmentNote}</p>}
+              {currentProduct.enrichmentCandidates?.map((candidate, index) => (
+                <p key={`${candidate.product_name ?? 'candidate'}-${index}`}>
+                  Possible match: {candidate.brand} {candidate.product_name} {candidate.variant} {candidate.net_quantity}
+                </p>
+              ))}
+              {currentProduct.isUnverifiedWebData && (
+                <span className="inline-flex rounded-sm border border-amber-500 px-2 py-0.5 text-xs font-semibold text-amber-900">From web, unverified</span>
+              )}
+              {Object.entries(currentProduct.fieldSources ?? {}).filter(([, source]) => source === 'web_search').map(([field]) => (
+                <span key={field} className="ml-2 inline-flex rounded-sm border border-amber-500 px-2 py-0.5 text-xs font-semibold text-amber-900">{field.replaceAll('_', ' ')} · from web, unverified</span>
+              ))}
+              {currentProduct.enrichmentSources?.length ? (
+                <p>Sources: {currentProduct.enrichmentSources.map((url) => <a key={url} className="mr-2 underline" href={url} target="_blank" rel="noreferrer">{new URL(url).hostname}</a>)}</p>
+              ) : null}
+              {currentProduct.extractionPath === 'tesseract_fallback' && (
+                <p>{currentProduct.extractionNote ?? 'Text was read with Tesseract and may be incomplete.'}</p>
+              )}
+              {currentProduct.missingPanelsHint?.length ? (
+                <p>Scan the back panel for ingredients and legal details.</p>
+              ) : null}
+            </aside>
+          )}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 sm:p-5 rounded-2xl border border-neutral-200/80 shadow-xs">
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-neutral-400">

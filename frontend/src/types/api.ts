@@ -161,6 +161,17 @@ export interface ProductAnalysis {
   alternatives: AlternativeProduct[];
   scannedAt?: string;
   packVerified?: boolean;
+  extractionPath?: 'vision' | 'vision_fallback_model' | 'tesseract_fallback';
+  extractionNote?: string;
+  missingPanelsHint?: string[];
+  enrichmentStatus?: 'not_needed' | 'applied' | 'skipped_low_identity' | 'no_match' | 'ambiguous';
+  enrichmentNote?: string;
+  enrichmentCandidates?: Array<{ brand?: string; product_name?: string; variant?: string; net_quantity?: string; source_urls?: string[] }>;
+  enrichmentSources?: string[];
+  isUnverifiedWebData?: boolean;
+  scoreSource?: 'label' | 'off' | 'web_enriched';
+  fieldSources?: Record<string, string>;
+  fieldProvenance?: Record<string, { source?: string; confidence?: string; source_url?: string }>;
   /** Internal: UUID scan_id from the backend, used for PDF report downloads. */
   _scanId?: string;
 }

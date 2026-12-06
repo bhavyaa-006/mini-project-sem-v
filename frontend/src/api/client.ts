@@ -142,6 +142,17 @@ interface BackendProductAnalysis {
   alternatives?: BackendAlternativeProduct[];
   scanned_at?: string;
   pack_verified?: boolean;
+  extraction_path?: ProductAnalysis['extractionPath'];
+  extraction_note?: string;
+  missing_panels_hint?: string[];
+  enrichment_status?: ProductAnalysis['enrichmentStatus'];
+  enrichment_note?: string;
+  enrichment_candidates?: ProductAnalysis['enrichmentCandidates'];
+  enrichment_sources?: string[];
+  is_unverified_web_data?: boolean;
+  score_source?: ProductAnalysis['scoreSource'];
+  field_sources?: Record<string, string>;
+  field_provenance?: ProductAnalysis['fieldProvenance'];
 }
 
 // Backend: ScanHistoryItem (snake_case)
@@ -271,6 +282,17 @@ function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis 
     alternatives: (raw.alternatives ?? []).map(transformAlternative),
     scannedAt: raw.scanned_at,
     packVerified: raw.pack_verified,
+    extractionPath: raw.extraction_path,
+    extractionNote: raw.extraction_note,
+    missingPanelsHint: raw.missing_panels_hint,
+    enrichmentStatus: raw.enrichment_status,
+    enrichmentNote: raw.enrichment_note,
+    enrichmentCandidates: raw.enrichment_candidates,
+    enrichmentSources: raw.enrichment_sources,
+    isUnverifiedWebData: raw.is_unverified_web_data,
+    scoreSource: raw.score_source,
+    fieldSources: raw.field_sources,
+    fieldProvenance: raw.field_provenance,
     // Carry scan_id through so the PDF endpoint can use it
     _scanId: raw.scan_id,
   } as ProductAnalysis & { _scanId: string };

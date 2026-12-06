@@ -406,6 +406,32 @@ class _ResultDataView extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
                           _ProductIdentity(result: result),
+                          if (result.enrichmentStatus == 'applied' ||
+                              result.extractionPath == 'tesseract_fallback' ||
+                              result.missingPanelsHint.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: AppSpacing.sm),
+                            AppCard(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  if (result.enrichmentStatus == 'applied')
+                                    const Text('Some details are from web sources and are unverified.'),
+                                  if (result.enrichmentNote != null)
+                                    Text(result.enrichmentNote!),
+                                  if (result.isUnverifiedWebData)
+                                    const Text('From web, unverified'),
+                                  for (final field in result.fieldSources.entries.where((entry) => entry.value == 'web_search'))
+                                    Text('${field.key.replaceAll('_', ' ')} · from web, unverified'),
+                                  if (result.enrichmentSources.isNotEmpty)
+                                    Text('Sources: ${result.enrichmentSources.join(', ')}'),
+                                  if (result.extractionPath == 'tesseract_fallback')
+                                    Text(result.extractionNote ?? 'Text was read with Tesseract and may be incomplete.'),
+                                  if (result.missingPanelsHint.isNotEmpty)
+                                    const Text('Scan the back panel for ingredients and legal details.'),
+                                ],
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: AppSpacing.md),
                           _SafetySection(result: result),
                           if (result.product.category ==

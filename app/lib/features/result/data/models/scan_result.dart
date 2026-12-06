@@ -27,6 +27,14 @@ class ScanResult {
     this.alternatives = const <AlternativeProduct>[],
     this.source,
     this.sourceUrls = const <String>[],
+    this.extractionPath,
+    this.extractionNote,
+    this.missingPanelsHint = const <String>[],
+    this.enrichmentStatus,
+    this.enrichmentNote,
+    this.isUnverifiedWebData = false,
+    this.enrichmentSources = const <String>[],
+    this.fieldSources = const <String, String>{},
   }) : assert(
          overallSafetyScore == null ||
              (overallSafetyScore >= 0 && overallSafetyScore <= 100),
@@ -55,6 +63,14 @@ class ScanResult {
   final List<AlternativeProduct> alternatives;
   final String? source;
   final List<String> sourceUrls;
+  final String? extractionPath;
+  final String? extractionNote;
+  final List<String> missingPanelsHint;
+  final String? enrichmentStatus;
+  final String? enrichmentNote;
+  final bool isUnverifiedWebData;
+  final List<String> enrichmentSources;
+  final Map<String, String> fieldSources;
 
   String? get productType => switch (product.category) {
     ProductCategory.food => 'food',
@@ -198,6 +214,14 @@ class ScanResult {
       alternatives: alternatives,
       source: json['source']?.toString(),
       sourceUrls: _stringList(json['source_urls']),
+      extractionPath: json['extraction_path']?.toString(),
+      extractionNote: json['extraction_note']?.toString(),
+      missingPanelsHint: _stringList(json['missing_panels_hint']),
+      enrichmentStatus: json['enrichment_status']?.toString(),
+      enrichmentNote: json['enrichment_note']?.toString(),
+      isUnverifiedWebData: json['is_unverified_web_data'] == true,
+      enrichmentSources: _stringList(json['enrichment_sources']),
+      fieldSources: _stringMap(json['field_sources']),
     );
   }
 
@@ -230,6 +254,14 @@ class ScanResult {
     'pack_verified': packVerified,
     'source': source,
     'source_urls': sourceUrls,
+    'extraction_path': extractionPath,
+    'extraction_note': extractionNote,
+    'missing_panels_hint': missingPanelsHint,
+    'enrichment_status': enrichmentStatus,
+    'enrichment_note': enrichmentNote,
+    'is_unverified_web_data': isUnverifiedWebData,
+    'enrichment_sources': enrichmentSources,
+    'field_sources': fieldSources,
   };
 
   SafetyClassification get scoreBand {
@@ -244,6 +276,10 @@ class ScanResult {
 Map<String, dynamic> _map(Object? value) => value is Map
     ? value.map((key, entryValue) => MapEntry(key.toString(), entryValue))
     : <String, dynamic>{};
+
+Map<String, String> _stringMap(Object? value) => _map(value).map(
+  (key, entryValue) => MapEntry(key, entryValue.toString()),
+);
 
 List<Map<String, dynamic>> _mapList(Object? value) => value is List
     ? value
