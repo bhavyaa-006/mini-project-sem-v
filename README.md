@@ -23,7 +23,7 @@
 | Surface | Target | Capabilities |
 |---|---|---|
 | **Search Web App** | [**mini-project-sem-v.vercel.app**](https://mini-project-sem-v.vercel.app/) | Camera-free instant search by product, brand, EAN/UPC barcode, or additive/INS code (`INS 102`, `Methylparaben`), allergen/dietary profile alerts, PDF audit downloads, and RBAC Admin Panel (`/admin`). |
-| **Android Mobile App** | [**Download `app-release.apk` (v1.1.1)**](https://github.com/bhavyaa-006/mini-project-sem-v/releases/download/v1.1.1/app-release.apk) | Flutter client (`safescan_app`) with live `mobile_scanner` barcode detection, 1–4 panel label capture, inline Legal Metrology confirmation, side-by-side alternatives, and native PDF sharing (`share_plus`). |
+| **Android Mobile App** | [**Download `app-release.apk` (v1.1.2)**](https://github.com/bhavyaa-006/mini-project-sem-v/releases/download/v1.1.2/app-release.apk) | Flutter client (`safescan_app`) with live `mobile_scanner` barcode detection, 1–4 panel label capture, inline Legal Metrology confirmation, side-by-side alternatives, and native PDF sharing (`share_plus`). |
 
 ---
 
