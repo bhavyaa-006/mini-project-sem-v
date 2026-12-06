@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 import html
+from html.parser import HTMLParser
 import json
 import logging
 import re
@@ -15,6 +16,14 @@ from safescan_engines.classifier import (
     detect_product_type,
     normalize_product_type,
     to_internal_category,
+)
+from safescan_engines.cleaners import (
+    build_clean_sources,
+    clean_nullable_scalar,
+    clean_product_title_and_brand,
+    format_mrp_rupees,
+    format_net_quantity,
+    sanitize_ingredients_list,
 )
 from safescan_engines.extraction_schema import (
     DOMAIN_CLASSIFICATION_PROMPT,
@@ -53,12 +62,27 @@ from safescan_engines.schemas import (
 logger = logging.getLogger(__name__)
 
 _SEARCH_TIMEOUT_SECONDS = 8.0
+_PAGE_FETCH_TIMEOUT_SECONDS = 5.0
 _LLM_WEB_TIMEOUT_SECONDS = 12.0
 _MAX_SNIPPETS_FOR_LLM = 6
 _MAX_SNIPPET_TITLE_CHARS = 160
 _MAX_SNIPPET_BODY_CHARS = 500
+_MAX_PAGE_BODY_CHARS = 12000
+_MAX_PAGES_TO_FETCH = 3
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
-_SCRIPT_OR_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE)
+_SCRIPT_OR_STYLE_RE = re.compile(r"<(script|style|nav|footer|header|aside|noscript|svg)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE)
+_JSON_LD_SCRIPT_RE = re.compile(
+    r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>',
+    re.IGNORECASE,
+)
+_NOISE_SECTION_RE = re.compile(
+    r"<(?:section|div)\b[^>]*(?:review|rating|carousel|related[-_]?product|recommend)[^>]*>[\s\S]*?</(?:section|div)>",
+    re.IGNORECASE,
+)
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -95,6 +119,212 @@ def is_prompt_injection_snippet(text: Optional[str]) -> bool:
     return any(pattern.search(text) for pattern in _INJECTION_PATTERNS)
 
 
+def extract_json_ld_products(raw_html: Optional[str]) -> list[dict[str, Any]]:
+    """Extract schema.org/Product objects from <script type='application/ld+json'> blocks."""
+    if not raw_html:
+        return []
+    products: list[dict[str, Any]] = []
+
+    def _collect_nodes(node: Any) -> None:
+        if isinstance(node, list):
+            for child in node:
+                _collect_nodes(child)
+            return
+        if not isinstance(node, Mapping):
+            return
+        raw_type = node.get("@type")
+        type_list = (
+            [str(t).casefold() for t in raw_type]
+            if isinstance(raw_type, list)
+            else ([str(raw_type).casefold()] if raw_type else [])
+        )
+        if any("product" in t for t in type_list):
+            brand_raw = node.get("brand")
+            brand_name = (
+                clean_nullable_scalar(brand_raw.get("name"))
+                if isinstance(brand_raw, Mapping)
+                else clean_nullable_scalar(brand_raw)
+            )
+            offers_raw = node.get("offers")
+            first_offer = offers_raw[0] if isinstance(offers_raw, list) and offers_raw else offers_raw
+            price_str = None
+            if isinstance(first_offer, Mapping):
+                raw_price = first_offer.get("price") or first_offer.get("lowPrice")
+                currency = str(first_offer.get("priceCurrency") or "").strip().upper()
+                if raw_price is not None and (not currency or currency == "INR"):
+                    price_str = format_mrp_rupees(raw_price)
+            gtin = clean_nullable_scalar(
+                node.get("gtin13") or node.get("gtin14") or node.get("gtin") or node.get("sku")
+            )
+            products.append(
+                {
+                    "name": clean_nullable_scalar(node.get("name")),
+                    "brand": brand_name,
+                    "gtin13": gtin,
+                    "description": clean_nullable_scalar(node.get("description")),
+                    "price_inr": price_str,
+                    "ingredients": node.get("ingredients"),
+                }
+            )
+        if "@graph" in node:
+            _collect_nodes(node["@graph"])
+
+    for match in _JSON_LD_SCRIPT_RE.finditer(raw_html):
+        raw_json = html.unescape(match.group(1)).strip()
+        if not raw_json:
+            continue
+        try:
+            parsed = json.loads(raw_json)
+        except (ValueError, TypeError):
+            continue
+        _collect_nodes(parsed)
+    return products
+
+
+class _VisibleTextHTMLParser(HTMLParser):
+    _SKIP_TAGS = {"script", "style", "nav", "footer", "header", "aside", "noscript", "svg"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in self._SKIP_TAGS:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data.strip():
+            self.chunks.append(data.strip())
+
+
+def extract_clean_html_body(
+    raw_html: Optional[str],
+    *,
+    max_chars: int = _MAX_PAGE_BODY_CHARS,
+) -> str:
+    """Extract clean visible body text from HTML (~12k chars), stripping scripts/nav/footer/reviews."""
+    if not raw_html:
+        return ""
+    try:
+        from bs4 import BeautifulSoup  # type: ignore[import-not-found]
+
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript", "svg"]):
+            tag.decompose()
+        for div in soup.find_all(["section", "div"]):
+            classes = " ".join(div.get("class") or []).casefold()
+            elem_id = str(div.get("id") or "").casefold()
+            if any(tok in classes or tok in elem_id for tok in ("review", "carousel", "related-product")):
+                div.decompose()
+        visible = soup.get_text(" ", strip=True)
+    except ImportError:
+        stripped = _NOISE_SECTION_RE.sub(" ", raw_html)
+        stripped = _SCRIPT_OR_STYLE_RE.sub(" ", stripped)
+        stripped = _HTML_COMMENT_RE.sub(" ", stripped)
+        parser = _VisibleTextHTMLParser()
+        try:
+            parser.feed(stripped)
+            parser.close()
+            visible = " ".join(parser.chunks)
+        except Exception:
+            visible = _HTML_TAG_RE.sub(" ", stripped)
+
+    cleaned = html.unescape(visible)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "..."
+    return cleaned
+
+
+def _format_json_ld_summary(products: Sequence[Mapping[str, Any]]) -> str:
+    parts: list[str] = []
+    for prod in products[:2]:
+        fields = [
+            f"{k}: {v}"
+            for k, v in (
+                ("Product", prod.get("name")),
+                ("Brand", prod.get("brand")),
+                ("GTIN", prod.get("gtin13")),
+                ("Price", prod.get("price_inr")),
+                ("Description", prod.get("description")),
+                ("Ingredients", prod.get("ingredients")),
+            )
+            if v
+        ]
+        if fields:
+            parts.append(" | ".join(fields))
+    return "\n".join(parts)
+
+
+async def enrich_snippets_with_full_pages(
+    snippets: Sequence[Mapping[str, Any]],
+    *,
+    max_pages: int = _MAX_PAGES_TO_FETCH,
+    timeout_seconds: float = _PAGE_FETCH_TIMEOUT_SECONDS,
+    max_chars: int = _MAX_PAGE_BODY_CHARS,
+) -> list[dict[str, str]]:
+    """Concurrently fetch top search URLs when full page content is missing, extracting JSON-LD + body text."""
+    enriched: list[dict[str, str]] = [dict(s) for s in snippets]  # type: ignore[arg-type]
+    to_fetch: list[tuple[int, str]] = []
+    for idx, item in enumerate(enriched):
+        raw_md = str(item.get("raw_content") or "").strip()
+        short_snip = str(item.get("snippet") or item.get("content") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if raw_md or len(short_snip) >= 600:
+            continue
+        if url.startswith(("http://", "https://")):
+            to_fetch.append((idx, url))
+        if len(to_fetch) >= max_pages:
+            break
+
+    if not to_fetch:
+        return enriched
+
+    async def _fetch_one(client: httpx.AsyncClient, idx: int, url: str) -> tuple[int, Optional[str]]:
+        try:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                return idx, None
+            ctype = str(resp.headers.get("content-type") or "").casefold()
+            text = resp.text or ""
+            if ctype and "html" not in ctype and "<html" not in text[:500].casefold():
+                return idx, None
+            return idx, text
+        except Exception:
+            return idx, None
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds,
+            follow_redirects=True,
+            headers={"User-Agent": _BROWSER_USER_AGENT},
+        ) as client:
+            fetched_pages = await asyncio.gather(
+                *(_fetch_one(client, idx, url) for idx, url in to_fetch)
+            )
+    except Exception:
+        return enriched
+
+    for idx, page_html in fetched_pages:
+        if not page_html:
+            continue
+        ld_products = extract_json_ld_products(page_html)
+        ld_summary = _format_json_ld_summary(ld_products)
+        body_text = extract_clean_html_body(page_html, max_chars=max_chars)
+        existing_snip = str(enriched[idx].get("snippet") or "").strip()
+        combined_parts = [p for p in (ld_summary, body_text or existing_snip) if p]
+        if combined_parts:
+            full_text = "\n".join(combined_parts)[:max_chars]
+            enriched[idx]["raw_content"] = full_text
+            enriched[idx]["snippet"] = full_text
+    return enriched
+
+
 def sanitize_web_snippets(
     snippets: Sequence[Mapping[str, Any]],
     *,
@@ -111,7 +341,13 @@ def sanitize_web_snippets(
         if not url or url in seen_urls:
             continue
         title = sanitize_snippet_text(str(item.get("title") or ""), max_chars=max_title_chars)
-        body = sanitize_snippet_text(str(item.get("snippet") or item.get("content") or ""), max_chars=max_body_chars)
+        raw_body_source = (
+            item.get("raw_content")
+            or item.get("snippet")
+            or item.get("content")
+            or ""
+        )
+        body = sanitize_snippet_text(str(raw_body_source), max_chars=max_body_chars)
         if is_prompt_injection_snippet(title) or is_prompt_injection_snippet(body):
             dropped += 1
             continue
@@ -155,14 +391,13 @@ class WebProductExtraction(BaseModel):
     cosmetic_compliance: Optional[dict[str, Any]] = None
     extraction_notes: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "low", "none"] = "none"
 
     @field_validator(
         "product_name",
         "brand",
         "sub_category",
-        "net_quantity",
-        "mrp",
         "manufacturer_name",
         "ingredients_raw",
         "serving_size",
@@ -177,7 +412,17 @@ class WebProductExtraction(BaseModel):
     )
     @classmethod
     def _clean_text(cls, value: Any) -> Optional[str]:
-        return _clean_scalar(value)
+        return clean_nullable_scalar(_clean_scalar(value))
+
+    @field_validator("mrp", mode="before")
+    @classmethod
+    def _clean_mrp(cls, value: Any) -> Optional[str]:
+        return format_mrp_rupees(_clean_scalar(value))
+
+    @field_validator("net_quantity", mode="before")
+    @classmethod
+    def _clean_qty(cls, value: Any) -> Optional[str]:
+        return format_net_quantity(_clean_scalar(value))
 
     @field_validator("category", "product_type", mode="before")
     @classmethod
@@ -190,6 +435,10 @@ class WebProductExtraction(BaseModel):
 
     @model_validator(mode="after")
     def _resolve_product_type(self) -> "WebProductExtraction":
+        clean_name, clean_brand = clean_product_title_and_brand(self.product_name, self.brand)
+        self.product_name = clean_name
+        self.brand = clean_brand
+        self.sources = build_clean_sources(self.sources, self.source_urls)
         detected = detect_product_type(
             {
                 "product_name": self.product_name,
@@ -227,15 +476,7 @@ class WebProductExtraction(BaseModel):
     @field_validator("ingredients", mode="before")
     @classmethod
     def _clean_ingredients(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            raw_list = [part.strip() for part in value.split(",")]
-        elif isinstance(value, list):
-            raw_list = [re.sub(r"\s+", " ", str(item)).strip() for item in value]
-        else:
-            return []
-        return filter_ingredient_tokens(raw_list)
+        return sanitize_ingredients_list(value)
 
     @field_validator("nutrition_per_100g", mode="before")
     @classmethod
@@ -292,7 +533,7 @@ async def _search_tavily(
         "search_depth": "basic",
         "country": "india",
         "include_answer": False,
-        "include_raw_content": False,
+        "include_raw_content": "markdown",
     }
     try:
         async with httpx.AsyncClient(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
@@ -316,8 +557,12 @@ async def _search_tavily(
         url = str(item.get("url") or "").strip()
         title = str(item.get("title") or "").strip()
         content = str(item.get("content") or "").strip()
-        if url and (title or content):
-            snippets.append({"title": title, "url": url, "snippet": content})
+        raw_md = str(item.get("raw_content") or "").strip()[:_MAX_PAGE_BODY_CHARS]
+        if url and (title or content or raw_md):
+            entry: dict[str, str] = {"title": title, "url": url, "snippet": content or raw_md[:_MAX_SNIPPET_BODY_CHARS]}
+            if raw_md:
+                entry["raw_content"] = raw_md
+            snippets.append(entry)
     return snippets
 
 
@@ -437,6 +682,7 @@ def build_web_search_queries(
     product_name: Optional[str] = None,
     domain: Optional[str] = None,
     is_indian: bool = False,
+    include_site_scope: bool = False,
 ) -> list[str]:
     queries: list[str] = []
     clean_code = barcode.strip() if barcode and barcode.strip() else ""
@@ -449,7 +695,31 @@ def build_web_search_queries(
         else ""
     )
     norm_domain = normalize_product_type(domain)
-    india_suffix = " India" if (is_indian or (clean_code and clean_code.startswith("890"))) else ""
+    india_flag = is_indian or (clean_code.startswith("890") if clean_code else False)
+    india_suffix = " India" if india_flag else ""
+    base_terms = " ".join(
+        part
+        for part in (
+            f'"{clean_code}"' if clean_code else "",
+            clean_brand,
+            clean_name,
+        )
+        if part
+    ).strip()
+
+    if include_site_scope and base_terms:
+        if norm_domain == "cosmetics":
+            queries.append(
+                f"{base_terms} ingredients INCI mrp net quantity "
+                "site:nykaa.com OR site:purplle.com OR site:tirabeauty.com OR site:amazon.in OR site:1mg.com"
+            )
+            queries.append(f"{base_terms} India ingredients mrp")
+        else:
+            queries.append(
+                f"{base_terms} ingredients nutrition facts fssai mrp "
+                "site:bigbasket.com OR site:blinkit.com OR site:zeptonow.com OR site:amazon.in OR site:jiomart.com"
+            )
+            queries.append(f"{base_terms} India ingredients nutrition fssai mrp")
 
     if norm_domain == "cosmetics":
         if clean_code and (clean_brand or clean_name):
@@ -666,7 +936,11 @@ async def extract_web_product_with_llm(
     if not targets:
         return None
 
-    safe_snippets = sanitize_web_snippets(snippets, max_snippets=5)
+    safe_snippets = sanitize_web_snippets(
+        snippets,
+        max_snippets=5,
+        max_body_chars=_MAX_PAGE_BODY_CHARS,
+    )
     if not safe_snippets:
         return None
 
@@ -747,7 +1021,14 @@ async def extract_web_product_with_llm(
     if parsed.match_confidence == "none":
         return None
     if not parsed.source_urls:
-        parsed = parsed.model_copy(update={"source_urls": snippet_urls[:5]})
+        parsed = parsed.model_copy(
+            update={
+                "source_urls": snippet_urls[:5],
+                "sources": build_clean_sources(parsed.sources, snippet_urls[:5]),
+            }
+        )
+    elif not parsed.sources:
+        parsed = parsed.model_copy(update={"sources": build_clean_sources(parsed.source_urls)})
     if not (
         parsed.product_name
         or parsed.ingredients
@@ -869,6 +1150,7 @@ def web_extraction_to_off_payload(
         ),
         "_safescan_source": "web_search",
         "_safescan_source_urls": extraction.source_urls,
+        "sources": build_clean_sources(extraction.sources, extraction.source_urls),
         "_safescan_match_confidence": extraction.match_confidence,
         "_safescan_inferred_category": extraction.sub_category or extraction.category,
         "_safescan_web_fields": web_fields,
@@ -922,6 +1204,7 @@ async def lookup_product_on_web_async(
         product_name=product_name,
         domain=pre_domain,
         is_indian=indian_market,
+        include_site_scope=bool(pre_domain in {"food", "cosmetics"} or indian_market),
     )
     if not queries:
         return None
@@ -933,12 +1216,18 @@ async def lookup_product_on_web_async(
     )
     if not snippets:
         return None
+    enriched_snippets = await enrich_snippets_with_full_pages(
+        snippets,
+        max_pages=_MAX_PAGES_TO_FETCH,
+        timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
+        max_chars=_MAX_PAGE_BODY_CHARS,
+    )
     return await extract_web_product_with_llm(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
         category_hint=category_hint or pre_domain,
-        snippets=snippets,
+        snippets=enriched_snippets,
         groq_api_key=effective_groq_key,
         groq_model=effective_groq_model,
         groq_base_url=effective_groq_base,
@@ -986,23 +1275,20 @@ def _coerce_extracted_field(
 
     val: Any = None
     if expected_kind == "str":
-        val = _clean_scalar(raw_val)
+        val = clean_nullable_scalar(_clean_scalar(raw_val))
     elif expected_kind == "category":
-        c = _clean_scalar(raw_val)
+        c = clean_nullable_scalar(_clean_scalar(raw_val))
         if c:
             val = to_internal_category(normalize_product_type(c))
     elif expected_kind == "list":
-        if isinstance(raw_val, list):
-            val = filter_ingredient_tokens([str(x) for x in raw_val if _clean_scalar(x)])
-        elif isinstance(raw_val, str):
-            val = filter_ingredient_tokens([part.strip() for part in raw_val.split(",") if part.strip()])
+        val = sanitize_ingredients_list(raw_val)
         if not val:
             val = None
     elif expected_kind == "str_list":
         if isinstance(raw_val, list):
-            val = [cleaned for x in raw_val if (cleaned := _clean_scalar(x))]
+            val = [cleaned for x in raw_val if (cleaned := clean_nullable_scalar(_clean_scalar(x)))]
         elif isinstance(raw_val, str):
-            val = [part.strip() for part in raw_val.split(",") if part.strip()]
+            val = [cleaned for part in raw_val.split(",") if (cleaned := clean_nullable_scalar(part))]
         if not val:
             val = None
     elif expected_kind == "dict":
@@ -1169,13 +1455,25 @@ def _validate_name_search_payload(
     raw_notes_ef = _coerce_extracted_field(ext_dict.get("extraction_notes"), expected_kind="str_list", default_source=default_src)
     notes_list = list(raw_notes_ef.value or [])
 
+    raw_name_ef = _coerce_extracted_field(ext_dict.get("product_name"), expected_kind="str", default_source=default_src)
+    raw_brand_ef = _coerce_extracted_field(ext_dict.get("brand"), expected_kind="str", default_source=default_src)
+    clean_p_name, clean_p_brand = clean_product_title_and_brand(raw_name_ef.value, raw_brand_ef.value)
+    if clean_p_name != raw_name_ef.value:
+        raw_name_ef = raw_name_ef.model_copy(update={"value": clean_p_name})
+    if clean_p_brand != raw_brand_ef.value:
+        raw_brand_ef = raw_brand_ef.model_copy(update={"value": clean_p_brand})
+
+    raw_qty_ef = _coerce_extracted_field(raw_qty, expected_kind="str", default_source=default_src)
+    if raw_qty_ef.value:
+        raw_qty_ef = raw_qty_ef.model_copy(update={"value": format_net_quantity(raw_qty_ef.value)})
+
     extraction = ProductExtractionResult(
-        product_name=_coerce_extracted_field(ext_dict.get("product_name"), expected_kind="str", default_source=default_src),
-        brand=_coerce_extracted_field(ext_dict.get("brand"), expected_kind="str", default_source=default_src),
+        product_name=raw_name_ef,
+        brand=raw_brand_ef,
         category=cat_ef,
         sub_category=_coerce_extracted_field(sub_cat_val, expected_kind="str", default_source=default_src),
         variant=_coerce_extracted_field(ext_dict.get("variant"), expected_kind="str", default_source=default_src),
-        net_quantity=_coerce_extracted_field(raw_qty, expected_kind="str", default_source=default_src),
+        net_quantity=raw_qty_ef,
         barcode=_coerce_extracted_field(ext_dict.get("barcode"), expected_kind="str", default_source=default_src),
         serving_size=_coerce_extracted_field(raw_serving, expected_kind="str", default_source=default_src),
         servings_per_pack=_coerce_extracted_field(raw_servings_pack, expected_kind="float", default_source=default_src),
@@ -1316,13 +1614,13 @@ def _validate_name_search_payload(
     else:
         data_source = "web_search"
 
-    listed_price = _clean_scalar(raw_obj.get("listed_price"))
+    listed_price = format_mrp_rupees(_clean_scalar(raw_obj.get("listed_price")))
     return NameSearchResolution(
         resolution_status="resolved",
         match_confidence=match_conf,
         data_source=data_source,
         listed_price=listed_price,
-        sources=all_urls or list(retrieved_urls)[:5],
+        sources=build_clean_sources(all_urls or list(retrieved_urls)[:5]),
         candidates=[],
         extraction=extraction,
         field_sources=field_sources,
@@ -1358,7 +1656,10 @@ async def resolve_product_by_name_with_llm(
 ) -> Optional[NameSearchResolution]:
     """Resolve and structure retrieved catalog/web data into NameSearchResolution via Groq -> Cloudflare."""
     del require_provider_params
-    safe_snippets = sanitize_web_snippets(web_snippets)
+    safe_snippets = sanitize_web_snippets(
+        web_snippets,
+        max_body_chars=_MAX_PAGE_BODY_CHARS,
+    )
     if not catalog_records and not safe_snippets:
         return NameSearchResolution(resolution_status="not_found", match_confidence="low")
 

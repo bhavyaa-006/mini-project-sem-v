@@ -4116,6 +4116,20 @@ class EngineAdapter:
         )
         source_val = _off_text(product.off_data, "_safescan_source")
         source_urls_val = _off_list(product.off_data, "_safescan_source_urls")
+        catalog_src_label = {
+            "off": "openfoodfacts",
+            "obf": "openbeautyfacts",
+            "opf": "openproductsfacts",
+        }.get(source_val or "")
+        if not catalog_src_label and off_data_map.get("_safescan_has_off_base"):
+            catalog_src_label = "openbeautyfacts" if resolved_category == "cosmetic" else "openfoodfacts"
+        combined_sources = list(
+            dict.fromkeys(
+                s
+                for s in [catalog_src_label, *_off_list(product.off_data, "sources"), *source_urls_val]
+                if s
+            )
+        )
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
             extraction_path="barcode_analysis",
@@ -4162,7 +4176,7 @@ class EngineAdapter:
             source=source_val,
             data_source=source_val,
             source_urls=source_urls_val,
-            sources=source_urls_val,
+            sources=combined_sources,
             field_sources=merged_field_sources,
             field_confidences=merged_field_confidences,
             listed_price=listed_price_val,

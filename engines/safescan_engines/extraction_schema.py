@@ -11,6 +11,13 @@ from safescan_engines.classifier import (
     normalize_product_type,
     to_internal_category,
 )
+from safescan_engines.cleaners import (
+    clean_nullable_scalar,
+    clean_product_title_and_brand,
+    format_mrp_rupees,
+    format_net_quantity,
+    sanitize_ingredients_list,
+)
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.schemas import (
     ConfidenceLevel,
@@ -26,12 +33,7 @@ SchemaT = TypeVar("SchemaT", "FoodExtractionSchema", "CosmeticExtractionSchema")
 
 
 def _clean_text(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = re.sub(r"\s+", " ", str(value)).strip()
-    if text.casefold() in _EMPTY_SENTINELS:
-        return None
-    return text
+    return clean_nullable_scalar(value)
 
 
 def _clean_float(value: Any) -> Optional[float]:
@@ -197,9 +199,7 @@ class FoodComplianceBlock(BaseModel):
 
     @field_validator(
         "fssai_license",
-        "mrp",
         "unit_sale_price",
-        "net_quantity",
         "manufacture_date",
         "expiry_date",
         "shelf_life",
@@ -214,6 +214,16 @@ class FoodComplianceBlock(BaseModel):
     @classmethod
     def _clean_fields(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
+
+    @field_validator("mrp", mode="before")
+    @classmethod
+    def _format_mrp(cls, value: Any) -> Optional[str]:
+        return format_mrp_rupees(value)
+
+    @field_validator("net_quantity", mode="before")
+    @classmethod
+    def _format_net_qty(cls, value: Any) -> Optional[str]:
+        return format_net_quantity(value)
 
     @field_validator("fssai_license", mode="after")
     @classmethod
@@ -310,17 +320,22 @@ class FoodExtractionSchema(BaseModel):
     @field_validator("ingredients", mode="before")
     @classmethod
     def _parse_ingredients(cls, value: Any) -> list[str]:
-        return filter_ingredient_tokens(_clean_str_list(value))
+        return sanitize_ingredients_list(value)
 
     @field_validator("ingredients", mode="after")
     @classmethod
     def _filter_ingredients_after(cls, value: list[str]) -> list[str]:
-        return filter_ingredient_tokens(value)
+        return sanitize_ingredients_list(value)
 
     @field_validator("allergens", "extraction_notes", mode="before")
     @classmethod
     def _parse_lists(cls, value: Any) -> list[str]:
         return _clean_str_list(value)
+
+    @model_validator(mode="after")
+    def _clean_food_identity(self) -> "FoodExtractionSchema":
+        self.product_name, self.brand = clean_product_title_and_brand(self.product_name, self.brand)
+        return self
 
     @field_validator("source_urls", mode="before")
     @classmethod
@@ -359,9 +374,7 @@ class CosmeticComplianceBlock(BaseModel):
 
     @field_validator(
         "cdsco_license",
-        "mrp",
         "unit_sale_price",
-        "net_quantity",
         "manufacture_date",
         "expiry_date",
         "pao_months",
@@ -378,6 +391,16 @@ class CosmeticComplianceBlock(BaseModel):
     @classmethod
     def _clean_fields(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
+
+    @field_validator("mrp", mode="before")
+    @classmethod
+    def _format_mrp(cls, value: Any) -> Optional[str]:
+        return format_mrp_rupees(value)
+
+    @field_validator("net_quantity", mode="before")
+    @classmethod
+    def _format_net_qty(cls, value: Any) -> Optional[str]:
+        return format_net_quantity(value)
 
     @field_validator("warnings_and_precautions", mode="before")
     @classmethod
@@ -471,12 +494,12 @@ class CosmeticExtractionSchema(BaseModel):
     @field_validator("ingredients", mode="before")
     @classmethod
     def _parse_ingredients(cls, value: Any) -> list[str]:
-        return filter_ingredient_tokens(_clean_str_list(value))
+        return sanitize_ingredients_list(value)
 
     @field_validator("ingredients", mode="after")
     @classmethod
     def _filter_ingredients_after(cls, value: list[str]) -> list[str]:
-        return filter_ingredient_tokens(value)
+        return sanitize_ingredients_list(value)
 
     @field_validator(
         "active_ingredients",
@@ -487,6 +510,11 @@ class CosmeticExtractionSchema(BaseModel):
     @classmethod
     def _parse_lists(cls, value: Any) -> list[str]:
         return _clean_str_list(value)
+
+    @model_validator(mode="after")
+    def _clean_cosmetic_identity(self) -> "CosmeticExtractionSchema":
+        self.product_name, self.brand = clean_product_title_and_brand(self.product_name, self.brand)
+        return self
 
     @field_validator("source_urls", mode="before")
     @classmethod

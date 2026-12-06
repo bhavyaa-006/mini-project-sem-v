@@ -247,8 +247,9 @@ def test_tavily_enforces_single_basic_credit_search(monkeypatch):
     assert len(tavily_payloads) == 1
     payload = tavily_payloads[0]
     assert payload["search_depth"] == "basic"
+    assert payload["country"] == "india"
     assert payload["include_answer"] is False
-    assert payload["include_raw_content"] is False
+    assert payload["include_raw_content"] == "markdown"
 
 
 def test_get_or_fetch_product_triggers_web_lookup_and_exposes_provenance(client, db_session, monkeypatch):

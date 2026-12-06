@@ -24,12 +24,16 @@ from app.services.engine_adapter import EngineAdapter
 from app.services.off_client import normalize_category_value, search_products_by_name
 from app.services.product_service import get_or_fetch_product
 from safescan_engines.classifier import classify_product_type, to_internal_category
+from safescan_engines.data_sources.normalizer import is_indian_market_product
+from safescan_engines.extraction_schema import detect_domain_from_inputs
 from safescan_engines.legal_metrology import prompts as prompts_module
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
 from safescan_engines.schemas import ProductExtractionResult, SearchCandidate
 from safescan_engines.web_lookup import (
     NameSearchResolution,
+    build_web_search_queries,
+    enrich_snippets_with_full_pages,
     name_resolution_to_off_payload,
     resolve_product_by_name_with_llm,
     sanitize_snippet_text,
@@ -605,9 +609,23 @@ async def resolve_and_analyze_by_name(
     )
     catalog_records = [*local_records, *[_compact_catalog_record(r) for r in off_raw_records]]
 
-    web_queries = [f"{effective_query} ingredients nutrition"]
+    pre_domain = detect_domain_from_inputs(
+        category_hint=norm_cat,
+        query=effective_query,
+        catalog_records=catalog_records,
+    )
+    indian_query = is_indian_market_product(
+        brand=effective_query,
+        record={"product_name": effective_query},
+    ) or norm_cat in {"auto", "food", "cosmetic"}
+    web_queries = build_web_search_queries(
+        product_name=effective_query,
+        domain=pre_domain,
+        is_indian=indian_query,
+        include_site_scope=bool(pre_domain in {"food", "cosmetics"}),
+    )
     max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
-    if max_tavily >= 2:
+    if max_tavily >= 2 and effective_query not in web_queries:
         web_queries.append(effective_query)
 
     web_snippets = await search_web_snippets(
@@ -617,6 +635,8 @@ async def resolve_and_analyze_by_name(
         max_results=6,
         max_tavily_queries=max_tavily,
     )
+    if web_snippets:
+        web_snippets = await enrich_snippets_with_full_pages(web_snippets)
 
     extra_notes: list[str] = []
     if not web_snippets and catalog_records:
