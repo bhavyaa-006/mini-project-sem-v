@@ -3095,6 +3095,7 @@ class EngineAdapter:
             and structured_extraction is not None
             and structured_extraction.ingredients.confidence == "low"
         )
+        personal_alerts: list[str] = []
         if db is not None and effective_category in {"food", "cosmetic"}:
             target_domain = ProductDomain(effective_category)
             hazard_records = (
@@ -3115,6 +3116,13 @@ class EngineAdapter:
                     target_domain,
                 )
                 flagged = _map_hazard_hits(hits, records_by_name)
+                personal_alerts = _personal_alerts(
+                    ingredients_list,
+                    hits,
+                    [*catalog, *exact_only_catalog],
+                    user_allergies,
+                    user_ingredient_preferences,
+                )
                 if (
                     target_domain == ProductDomain.COSMETIC
                     and not low_conf_cosmetic_ingredients
@@ -3258,6 +3266,7 @@ class EngineAdapter:
             negative_points.append(score_reason)
         if legal.product_expired and legal.expiry_warning:
             negative_points.append(legal.expiry_warning)
+        negative_points.extend(personal_alerts)
 
         positive_points: list[str] = []
         if effective_score is not None and effective_score >= 75:

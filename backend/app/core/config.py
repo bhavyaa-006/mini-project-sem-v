@@ -1,5 +1,31 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
+
+_DEFAULT_SECRET_KEY = "dev_secret_key_change_in_production"
+_DEFAULT_ADMIN_PASSWORD = "admin123"
+_DEV_APP_ENVS = {"development", "dev", "local", "test", "testing"}
+
+
+def validate_security_settings(settings_obj: "Settings") -> None:
+    """Fail fast outside development if unsafe default JWT or admin credentials are configured."""
+    app_env = (settings_obj.APP_ENV or "").strip().lower()
+    if app_env in _DEV_APP_ENVS:
+        return
+
+    secret = (settings_obj.SECRET_KEY or "").strip()
+    if not secret or secret == _DEFAULT_SECRET_KEY or len(secret) < 16:
+        raise ValueError(
+            "Unsafe SECRET_KEY configured for non-development APP_ENV. "
+            "Set a strong random SECRET_KEY (>= 16 chars)."
+        )
+
+    admin_pw = (settings_obj.ADMIN_PASSWORD or "").strip()
+    if not admin_pw or admin_pw == _DEFAULT_ADMIN_PASSWORD or len(admin_pw) < 8:
+        raise ValueError(
+            "Unsafe ADMIN_PASSWORD configured for non-development APP_ENV. "
+            "Set a strong ADMIN_PASSWORD (>= 8 chars) before booting."
+        )
 
 
 class Settings(BaseSettings):
@@ -58,6 +84,11 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> List[str]:
         raw = self.ALLOWED_ORIGINS if self.ALLOWED_ORIGINS is not None else self.CORS_ORIGINS
         return [o.strip() for o in raw.split(",") if o.strip()]
+
+    @model_validator(mode="after")
+    def _validate_non_dev_security(self) -> "Settings":
+        validate_security_settings(self)
+        return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

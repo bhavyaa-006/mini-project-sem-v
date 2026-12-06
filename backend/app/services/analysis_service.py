@@ -146,57 +146,6 @@ def _populate_result_snapshot(result: Result, response: ProductAnalysisResponse)
     result.report_json = response.model_dump_json()
 
 
-def refresh_latest_product_analysis(
-    db: Session,
-    user: User,
-    product: Product,
-    *,
-    timings: Optional[dict[str, float]] = None,
-) -> Optional[ProductAnalysisResponse]:
-    """Rebuild enriched metadata into the user's existing latest report."""
-    started = time.perf_counter()
-    scan = _latest_product_scan(db, user, product)
-    if scan is None:
-        return None
-    try:
-        previous = get_persisted_analysis(db, scan)
-        response = EngineAdapter().analyze_product(
-            db,
-            product,
-            scan_id=str(scan.id),
-            ocr_text=previous.legal_metrology.raw_ocr_text if previous else None,
-            user_allergies=user.allergies,
-            user_dietary_preferences=user.dietary_preferences,
-            user_ingredient_preferences=user.ingredient_preferences,
-            user_skin_type=user.skin_type,
-            timings=timings,
-        )
-        if previous is not None:
-            response = response.model_copy(
-                update={
-                    "legal_metrology": _merge_legal_metrology(
-                        previous.legal_metrology,
-                        response.legal_metrology,
-                    )
-                }
-            )
-        result = scan.result
-        if result is None:
-            return None
-        scan.product_snapshot_json = _build_product_snapshot(
-            response, product, barcode=scan.barcode or product.barcode
-        )
-        _populate_result_snapshot(result, response)
-        db.commit()
-        if timings is not None:
-            total_ms = (time.perf_counter() - started) * 1000
-            timings["db_ms"] = round(max(0.0, total_ms - timings.get("ai_ms", 0.0)), 1)
-        return response
-    except Exception:
-        db.rollback()
-        raise
-
-
 def persist_analysis(
     db: Session,
     user: User,

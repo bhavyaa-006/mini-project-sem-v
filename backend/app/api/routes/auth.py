@@ -55,10 +55,10 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     normalized_email = payload.email.strip().lower()
-    if normalized_email == settings.ADMIN_EMAIL.strip().lower():
-        ensure_admin_user(db)
-
     user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
+    if user is None and normalized_email == settings.ADMIN_EMAIL.strip().lower():
+        # Seed initial admin only if absent; never reset an existing admin's password.
+        user = ensure_admin_user(db)
     if not user or not verify_password(payload.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.is_active:

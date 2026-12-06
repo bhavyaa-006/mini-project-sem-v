@@ -142,7 +142,7 @@ flutter build apk --release
 
 ## API Contract Summary
 
-All `/api/v1/*` routes mount under `API_PREFIX = "/api/v1"` in `backend/app/main.py`; PDF reports mount at `/report/{scan_id}/pdf`.
+All `/api/v1/*` routes mount under `API_PREFIX = "/api/v1"` in `backend/app/main.py`; PDF reports mount at `/report/{scan_id}/pdf`. For Render + Neon deployment steps and environment variables, see [`DEPLOY.md`](DEPLOY.md).
 
 | Method | Endpoint | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -150,17 +150,24 @@ All `/api/v1/*` routes mount under `API_PREFIX = "/api/v1"` in `backend/app/main
 | `POST` | `/api/v1/auth/register` | Public | Create standard account (`role="user"`, `is_admin=false`) and issue JWT. |
 | `POST` | `/api/v1/auth/login` | Public | Authenticate credentials and return JWT + user profile (`role`, `is_admin`). |
 | `GET` | `/api/v1/auth/me` | Bearer | Validate active JWT and return current user profile. |
-| `GET` | `/api/v1/products/{barcode}` | Public | Lookup cached or external product by EAN/UPC (`?category=auto|food|cosmetic|cosmetics`). |
-| `POST` | `/api/v1/analyze/` | Bearer | Analyze product by `barcode` or `product_name` (+ optional `ocr_text`). |
-| `POST` | `/api/v1/scan/upload` | Bearer | Upload 1–4 packaging panel images (`multipart/form-data`) for OCR + compliance scoring. |
-| `PATCH` | `/api/v1/scan/{scan_id}/legal-metrology` | Bearer | Confirm or update a Legal Metrology Rule 6 field on an existing scan. |
-| `GET` | `/api/v1/results/{scan_id}` | Bearer | Retrieve persisted `ProductAnalysisResponse` by scan UUID. |
-| `GET` | `/api/v1/history/` | Bearer | List authenticated user's scan history. |
-| `DELETE` | `/api/v1/history/{scan_id}` | Bearer | Delete one scan (`DELETE /api/v1/history/` clears all). |
-| `GET` | `/api/v1/alternatives/{product_id}` | Public | Return up to 3 cleaner/healthier product alternatives. |
+| `GET` | `/api/v1/products/{barcode}` | Public | Lookup cached or external product by EAN/UPC (`?category=auto\|food\|cosmetic\|cosmetics`). |
+| `POST` | `/api/v1/analyze/` | Bearer | Analyze product by `barcode` or `product_name` (+ optional `ocr_text`); creates immutable scan snapshots when label/catalog data changes. |
+| `POST` | `/api/v1/scan/upload` | Bearer | Upload 1–4 packaging panel images (`multipart/form-data`). Validates image magic bytes/bounds (`422`); unreadable photos return `422` `retake_photo` without creating history rows. |
+| `PATCH` | `/api/v1/scan/{scan_id}/legal-metrology` | Bearer | Confirm or update a Legal Metrology Rule 6 field on an owned scan (`404` otherwise). |
+| `GET` | `/api/v1/results/{scan_id}` | Bearer | Retrieve persisted `ProductAnalysisResponse` snapshot by scan UUID (`404` if not owned). |
+| `GET` | `/api/v1/history/` | Bearer | Paginated user history (`?page=1&limit=20`, max `100`) returning a raw JSON array newest-first with `X-Total-Count` header (CORS-exposed). Includes pending scans without a `Result` row. |
+| `GET` | `/api/v1/history/{scan_id}` | Bearer | Fetch one owned `ScanHistoryItem` summary (`404` if not owned). |
+| `DELETE` | `/api/v1/history/{scan_id}` | Bearer | Delete one owned scan plus its uploaded panel images and generated PDF (`DELETE /api/v1/history/` clears all owned scans and files). |
+| `GET` | `/api/v1/alternatives/{product_id}` | Bearer | Rate-limited (`30/min`) cleaner alternatives (`?limit=3`, `?detailed=true` returns `{alternatives, total, status, reason}`, default returns raw JSON array). |
 | `GET` / `PUT` | `/api/v1/user/profile` | Bearer | Read or update skin type, dietary rules, allergies, and ingredient preferences. |
-| `GET` | `/report/{scan_id}/pdf` | Bearer | Generate and stream statutory PDF audit report (`application/pdf`). |
+| `GET` | `/report/{scan_id}/pdf` | Bearer | Generate and stream statutory PDF audit report (`application/pdf`, `404` if not owned). |
 | `GET` / `DELETE` | `/api/v1/admin/hazards` | Admin | List or delete (`/{hazard_id}`) master hazard rules (`403` for non-admin tokens). |
+
+### Key Response Contract Semantics
+
+- **Nullable Scoring:** `score` and `safety_score` are `null` (`rating_label: null`, `score_status: "insufficient_data"`) whenever required inputs are missing/low-confidence — never defaulted to `50.0`. `score_confidence`, `score_reason`, `missing_score_fields`, `score_factors`, and `score_assumptions` explain every score and derived `fvl_percent` rule.
+- **Tri-State Legal Metrology:** `legal_metrology.overall_status` (`"compliant" \| "non_compliant" \| "insufficient_data"`) is authoritative; legacy `compliant` boolean is derived strictly as `overall_status == "compliant"`. Expired dates surface via `product_expired` and `expiry_warning` as safety warnings rather than Legal Metrology failures.
+- **Retake Photo (`422`):** Unreadable/blurry uploads return HTTP `422` with `{"code": "retake_photo", "status": "retake_photo", "reason": ..., "guidance": ..., "detail": ...}` and create no `Scan` or history row.
 
 ---
 
