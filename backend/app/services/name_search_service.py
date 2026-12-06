@@ -410,6 +410,8 @@ def _upsert_deduplicated_web_product(
 
         existing.brand = brand or existing.brand
         existing.category = cat
+        if cat == "cosmetic":
+            existing.nutri_score = None
         if payload.get("ingredients_text"):
             existing.ingredients_text = str(payload["ingredients_text"])
         existing.off_data = json.dumps(payload)

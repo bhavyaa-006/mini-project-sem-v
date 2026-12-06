@@ -25,7 +25,10 @@ from safescan_engines.extraction_schema import (
     select_domain_prompt_and_schema,
 )
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
-from safescan_engines.data_sources.normalizer import normalize_nutrition_units
+from safescan_engines.data_sources.normalizer import (
+    is_indian_market_product,
+    normalize_nutrition_units,
+)
 from safescan_engines.legal_metrology.ai_parser import _clean_scalar
 from safescan_engines.llm_client import (
     DEFAULT_CLOUDFLARE_MODEL,
@@ -152,7 +155,7 @@ class WebProductExtraction(BaseModel):
     cosmetic_compliance: Optional[dict[str, Any]] = None
     extraction_notes: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
-    match_confidence: Literal["high", "medium", "none"] = "none"
+    match_confidence: Literal["high", "medium", "low", "none"] = "none"
 
     @field_validator(
         "product_name",
@@ -271,7 +274,7 @@ class WebProductExtraction(BaseModel):
     @classmethod
     def _normalize_confidence(cls, value: Any) -> str:
         low = str(value or "none").strip().casefold()
-        if low in {"high", "medium", "none"}:
+        if low in {"high", "medium", "low", "none"}:
             return low
         return "none"
 
@@ -287,6 +290,7 @@ async def _search_tavily(
         "query": query,
         "max_results": max_results,
         "search_depth": "basic",
+        "country": "india",
         "include_answer": False,
         "include_raw_content": False,
     }
@@ -431,6 +435,8 @@ def build_web_search_queries(
     barcode: Optional[str] = None,
     brand: Optional[str] = None,
     product_name: Optional[str] = None,
+    domain: Optional[str] = None,
+    is_indian: bool = False,
 ) -> list[str]:
     queries: list[str] = []
     clean_code = barcode.strip() if barcode and barcode.strip() else ""
@@ -442,22 +448,39 @@ def build_web_search_queries(
         and product_name.strip().casefold() not in {"unknown", "unknown product"}
         else ""
     )
+    norm_domain = normalize_product_type(domain)
+    india_suffix = " India" if (is_indian or (clean_code and clean_code.startswith("890"))) else ""
+
+    if norm_domain == "cosmetics":
+        if clean_code and (clean_brand or clean_name):
+            identity = " ".join(part for part in (clean_brand, clean_name) if part)
+            queries.append(f'"{clean_code}" {identity} ingredients INCI mrp{india_suffix}')
+        elif clean_code:
+            queries.append(f'"{clean_code}" ingredients INCI mrp{india_suffix}')
+        if clean_code:
+            queries.append(f'"{clean_code}"')
+        if clean_name:
+            base = f'"{clean_brand}" "{clean_name}"' if clean_brand else f'"{clean_name}"'
+            queries.append(f"{base} ingredients INCI mrp cdsco{india_suffix}")
+        return list(dict.fromkeys(queries))
 
     if clean_code and (clean_brand or clean_name):
         # Single high-recall primary query combining barcode + discovered identity for 1-credit Tavily searches.
         identity = " ".join(part for part in (clean_brand, clean_name) if part)
         queries.append(f'"{clean_code}" {identity} ingredients nutrition mrp')
     elif clean_code:
-        queries.append(f'"{clean_code}" ingredients nutrition mrp')
+        queries.append(f'"{clean_code}" ingredients nutrition mrp{india_suffix}')
 
     if clean_code:
         queries.append(f'"{clean_code}"')
     if clean_name:
-        if clean_brand:
-            queries.append(f'"{clean_brand}" "{clean_name}" ingredients nutrition')
-        else:
-            queries.append(f'"{clean_name}" ingredients nutrition')
-    return queries
+        base = f'"{clean_brand}" "{clean_name}"' if clean_brand else f'"{clean_name}"'
+        queries.append(f"{base} ingredients nutrition")
+        if india_suffix:
+            queries.append(f"{base} ingredients nutrition fssai mrp India")
+    elif clean_code and india_suffix:
+        queries.append(f'"{clean_code}" ingredients nutrition fssai mrp India')
+    return list(dict.fromkeys(queries))
 
 
 def _domain_schema_to_web_extraction(
@@ -468,8 +491,8 @@ def _domain_schema_to_web_extraction(
     """Convert FoodExtractionSchema or CosmeticExtractionSchema into WebProductExtraction."""
     urls = list(schema_obj.source_urls or []) or list(fallback_urls)[:5]
     raw_conf = schema_obj.match_confidence
-    conf: Literal["high", "medium", "none"] = (
-        raw_conf if raw_conf in {"high", "medium"} else ("medium" if raw_conf == "low" else "none")
+    conf: Literal["high", "medium", "low", "none"] = (
+        raw_conf if raw_conf in {"high", "medium", "low"} else "none"
     )
     if isinstance(schema_obj, FoodExtractionSchema):
         nutr_dict = schema_obj.nutrition_per_100g.to_nutriments_dict() if schema_obj.nutrition_per_100g else {}
@@ -839,6 +862,11 @@ def web_extraction_to_off_payload(
         "_safescan_warnings_and_precautions": extraction.warnings_and_precautions if is_cosmetic else [],
         "_safescan_cosmetic_compliance": extraction.cosmetic_compliance if is_cosmetic else None,
         "_safescan_extraction_notes": extraction.extraction_notes,
+        "_safescan_is_indian_product": is_indian_market_product(
+            barcode=barcode,
+            brand=extraction.brand,
+            record={"product_name": extraction.product_name, "brands": extraction.brand},
+        ),
         "_safescan_source": "web_search",
         "_safescan_source_urls": extraction.source_urls,
         "_safescan_match_confidence": extraction.match_confidence,
@@ -882,10 +910,18 @@ async def lookup_product_on_web_async(
     )
     if not targets:
         return None
+    pre_domain = detect_domain_from_inputs(
+        category_hint=category_hint,
+        brand=brand,
+        product_name=product_name,
+    )
+    indian_market = is_indian_market_product(barcode=barcode, brand=brand, record={"product_name": product_name})
     queries = build_web_search_queries(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
+        domain=pre_domain,
+        is_indian=indian_market,
     )
     if not queries:
         return None
@@ -901,7 +937,7 @@ async def lookup_product_on_web_async(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
-        category_hint=category_hint,
+        category_hint=category_hint or pre_domain,
         snippets=snippets,
         groq_api_key=effective_groq_key,
         groq_model=effective_groq_model,

@@ -20,6 +20,7 @@ from safescan_engines.classifier import (
     to_internal_category,
 )
 from safescan_engines.data_sources.normalizer import (
+    is_indian_market_product,
     merge_product_records,
 )
 
@@ -110,11 +111,22 @@ def _combine_waterfall_candidates(
         probe["requested_category"] = requested_category
 
     resolved_type = classify_product_type(probe)
+
+    def _candidate_rank(item: dict) -> tuple[int, int, int]:
+        is_indian = int(is_indian_market_product(record=item))
+        src = str(item.get(SOURCE_KEY) or "")
+        domain_match = int(
+            (resolved_type == "cosmetics" and src == "obf")
+            or (resolved_type == "food" and src == "off")
+        )
+        has_ings = int(bool(str(item.get("ingredients_text") or item.get("ingredients_text_en") or "").strip()))
+        return (is_indian, domain_match, has_ings)
+
     if resolved_type == "cosmetics" and obf_raw is not None:
-        ordered = [item for item in (obf_raw, off_raw, opf_raw) if item is not None]
+        ordered = sorted(candidates, key=lambda item: (int(item.get(SOURCE_KEY) == "obf"), *_candidate_rank(item)), reverse=True)
         primary_source = "obf"
     else:
-        ordered = [item for item in (off_raw, obf_raw, opf_raw) if item is not None]
+        ordered = sorted(candidates, key=_candidate_rank, reverse=True)
         primary_source = str(ordered[0].get(SOURCE_KEY) or "off")
 
     merged = dict(ordered[0])
@@ -125,6 +137,8 @@ def _combine_waterfall_candidates(
     merged["product_type"] = resolved_type
     merged[INFERRED_CATEGORY_KEY] = to_internal_category(resolved_type) or "food"
     merged["_safescan_has_off_base"] = True
+    if is_indian_market_product(barcode=merged.get("code"), record=merged):
+        merged["_safescan_is_indian_product"] = True
     return merged
 
 
@@ -204,6 +218,17 @@ def product_data_needs_refresh(
     now: Optional[datetime] = None,
 ) -> bool:
     """Refresh sparse cached records at most once per day."""
+    resolved_category = infer_product_category(
+        raw,
+        source_db=str(raw.get(SOURCE_KEY) or "off"),
+        requested_category=category,
+    )
+    cached_ptype = normalize_product_type(raw.get("product_type") or raw.get(INFERRED_CATEGORY_KEY))
+    if cached_ptype and to_internal_category(cached_ptype) != resolved_category:
+        return True
+    if not str(raw.get("ingredients_text") or raw.get("ingredients_text_en") or "").strip():
+        return True
+
     checked_at = raw.get(OFF_CHECKED_AT)
     if isinstance(checked_at, str):
         try:
@@ -216,16 +241,6 @@ def product_data_needs_refresh(
         except ValueError:
             pass
 
-    resolved_category = infer_product_category(
-        raw,
-        source_db=str(raw.get(SOURCE_KEY) or "off"),
-        requested_category=category,
-    )
-    cached_ptype = normalize_product_type(raw.get("product_type") or raw.get(INFERRED_CATEGORY_KEY))
-    if cached_ptype and to_internal_category(cached_ptype) != resolved_category:
-        return True
-    if not str(raw.get("ingredients_text") or raw.get("ingredients_text_en") or "").strip():
-        return True
     fields = [
         raw.get("ingredients_text") or raw.get("ingredients_text_en"),
         raw.get("manufacturing_places"),
@@ -251,7 +266,7 @@ def merge_product_data(
 
 
 _SEARCH_FIELDS = (
-    "code,product_name,brands,categories_tags,ingredients_text,nutriments,"
+    "code,product_name,brands,categories_tags,countries_tags,ingredients_text,nutriments,"
     "quantity,nutriscore_grade,image_url,image_front_url,labels_tags,"
     "allergens_tags,origins,manufacturing_places,packaging_text"
 )
@@ -384,39 +399,52 @@ async def search_products_by_name(
 
     results: list[dict] = []
     seen_codes: set[str] = set()
+
+    async def _query_target(client: httpx.AsyncClient, url: str, src: str, prod_base: str) -> list[dict]:
+        try:
+            resp = await client.get(
+                url,
+                params={
+                    "search_terms": cleaned,
+                    "page_size": capped_limit,
+                    "fields": _SEARCH_FIELDS,
+                },
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            products = data.get("products") if isinstance(data, dict) else None
+            if not isinstance(products, list):
+                return []
+            out: list[dict] = []
+            for item in products:
+                if not isinstance(item, dict):
+                    continue
+                enriched = dict(item)
+                enriched.setdefault(SOURCE_KEY, src)
+                code = str(enriched.get("code") or "").strip()
+                if code and not enriched.get("url"):
+                    enriched["url"] = f"{prod_base}/{code}"
+                out.append(enriched)
+            return out
+        except Exception:
+            return []
+
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds, headers=HEADERS) as client:
-            for url, src, prod_base in targets:
-                try:
-                    resp = await client.get(
-                        url,
-                        params={
-                            "search_terms": cleaned,
-                            "page_size": capped_limit,
-                            "fields": _SEARCH_FIELDS,
-                        },
-                    )
-                    if resp.status_code != 200:
-                        continue
-                    data = resp.json()
-                    products = data.get("products") if isinstance(data, dict) else None
-                    if not isinstance(products, list):
-                        continue
-                    for item in products:
-                        if not isinstance(item, dict):
-                            continue
-                        code = str(item.get("code") or "").strip()
-                        if code and code in seen_codes:
-                            continue
-                        if code:
-                            seen_codes.add(code)
-                        enriched = dict(item)
-                        enriched.setdefault(SOURCE_KEY, src)
-                        if code and not enriched.get("url"):
-                            enriched["url"] = f"{prod_base}/{code}"
-                        results.append(enriched)
-                except Exception:
+            batches = await asyncio.gather(
+                *(_query_target(client, url, src, prod_base) for url, src, prod_base in targets)
+            )
+        for batch in batches:
+            for item in batch:
+                code = str(item.get("code") or "").strip()
+                if code and code in seen_codes:
                     continue
+                if code:
+                    seen_codes.add(code)
+                results.append(item)
     except Exception:
         return []
+    # Prefer Indian-market products (en:india / 890 / Indian brand) while preserving relevance order.
+    results.sort(key=lambda item: int(is_indian_market_product(record=item)), reverse=True)
     return results[:capped_limit]

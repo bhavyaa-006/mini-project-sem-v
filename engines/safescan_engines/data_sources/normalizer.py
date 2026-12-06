@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 import math
+import re
 from typing import Any, Literal, Sequence
 
 from safescan_engines.classifier import (
@@ -43,6 +44,67 @@ COSMETIC_TAG_KEYWORDS = (
     "hygiene",
     "beauty",
 )
+
+_INDIAN_BRAND_RE = re.compile(
+    r"\b(?:"
+    r"amul|britannia|parle|haldiram|dabur|patanjali|himalaya|"
+    r"mamaearth|wow\s*skin|plum|biotique|lakme|minimalist|pilgrim|"
+    r"forest\s*essentials|kama\s*ayurveda|lotus\s*herbals|"
+    r"indulekha|kesh\s*king|sunfeast|aashirvaad|mtr|tata|"
+    r"marico|parachute|godrej|emami|boroplus|nykaa|"
+    r"sugar\s*cosmetics|paper\s*boat|epigamia|slurrp\s*farm|"
+    r"yogabar|pintola|fortune|mother\s*dairy|nandini|balaji|bikano|"
+    r"clinic\s*plus|dettol"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_indian_market_product(
+    *,
+    barcode: object = None,
+    brand: object = None,
+    countries_tags: Sequence[object] = (),
+    record: Mapping[str, object] | None = None,
+) -> bool:
+    """Detect whether a barcode, brand, or catalog record represents an Indian market product."""
+    raw_code = str(
+        barcode
+        or (record.get("code") or record.get("barcode") if record else "")
+        or ""
+    ).strip()
+    digits = re.sub(r"\D", "", raw_code)
+    if digits.startswith("890") and len(digits) >= 8:
+        return True
+
+    tag_blobs: list[str] = [str(t).strip().casefold() for t in countries_tags if t]
+    if record:
+        for key in ("countries_tags", "countries_hierarchy", "origins_tags", "countries", "country_of_origin", "origins"):
+            val = record.get(key)
+            if isinstance(val, str) and val.strip():
+                tag_blobs.append(val.strip().casefold())
+            elif isinstance(val, (list, tuple, set)):
+                tag_blobs.extend(str(item).strip().casefold() for item in val if item)
+    joined_tags = " ".join(tag_blobs)
+    if "en:india" in joined_tags or re.search(r"\bindia\b", joined_tags):
+        return True
+
+    brand_blob = " ".join(
+        str(val).strip()
+        for val in (
+            brand,
+            record.get("brands") if record else None,
+            record.get("brand") if record else None,
+            record.get("product_name") if record else None,
+            record.get("name") if record else None,
+        )
+        if val
+    )
+    if brand_blob and _INDIAN_BRAND_RE.search(brand_blob):
+        return True
+
+    return False
+
 
 def is_cosmetic_product(
     *,

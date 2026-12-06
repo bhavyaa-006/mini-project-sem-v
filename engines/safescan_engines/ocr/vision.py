@@ -4,6 +4,8 @@ from safescan_engines.extraction_schema import (
     COSMETIC_EXTRACTION_PROMPT,
     DOMAIN_CLASSIFICATION_PROMPT,
     FOOD_EXTRACTION_PROMPT,
+    INDIAN_COSMETIC_LOOKUP_PROMPT,
+    INDIAN_FOOD_LOOKUP_PROMPT,
     CosmeticExtractionSchema,
     FoodExtractionSchema,
     detect_domain_from_inputs,
@@ -43,10 +45,14 @@ from safescan_engines.llm_client import (
 )
 
 __all__ = [
+    "COSMETIC_EXTRACTION_PROMPT",
     "DEFAULT_CLOUDFLARE_MODEL",
     "DEFAULT_GROQ_BASE_URL",
     "DEFAULT_GROQ_MODEL",
+    "FOOD_EXTRACTION_PROMPT",
     "GROQ_MAX_IMAGES_PER_REQUEST",
+    "INDIAN_COSMETIC_LOOKUP_PROMPT",
+    "INDIAN_FOOD_LOOKUP_PROMPT",
     "ParsedLegalMetrologyFields",
     "ScanCallBudget",
     "VisionExtractionCache",

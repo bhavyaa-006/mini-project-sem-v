@@ -184,7 +184,7 @@ async def get_or_fetch_product(
                 web_payload = await _enrich_with_web_search(
                     barcode,
                     candidate,
-                    category_hint=(category if category != "auto" else None),
+                    category_hint=(category if category != "auto" else candidate_type),
                 )
                 if web_payload:
                     fetched = merge_product_data(fetched or {}, web_payload)
@@ -237,7 +237,7 @@ async def get_or_fetch_product(
         web_payload = await _enrich_with_web_search(
             barcode,
             raw,
-            category_hint=(category if category != "auto" else None),
+            category_hint=(category if category != "auto" else probed_type),
         )
         if web_payload:
             raw = merge_product_data(raw, web_payload) if raw else web_payload
