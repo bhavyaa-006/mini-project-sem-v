@@ -1,3 +1,4 @@
+
 <p align="center">
   <img src="assets/readme/hero.svg" alt="SafeScan / PackCheck AI — Automated FSSAI, CDSCO, and Legal Metrology Compliance Verification" width="100%" />
 </p>
@@ -22,7 +23,7 @@
 | Surface | Target | Capabilities |
 |---|---|---|
 | **Search Web App** | [**mini-project-sem-v.vercel.app**](https://mini-project-sem-v.vercel.app/) | Camera-free instant search by product, brand, EAN/UPC barcode, or additive/INS code (`INS 102`, `Methylparaben`), allergen/dietary profile alerts, PDF audit downloads, and RBAC Admin Panel (`/admin`). |
-| **Android Mobile App** | [**Download `SafeScan-v1.1.0.apk` (Latest Release)**](https://github.com/bhavyaa-006/mini-project-sem-v/releases/latest) | Flutter client (`safescan_app`) with continuous `mobile_scanner` barcode detection, 1–4 multi-panel label capture (*Upload All Sides With Data to Verify*), domain-tailored Food vs. Cosmetics views, and inline Legal Metrology verification. |
+| **Android Mobile App** | [**Download `app-release.apk` (v1.0)**](https://github.com/bhavyaa-006/mini-project-sem-v/releases/download/v1.0/app-release.apk) | Flutter client (`safescan_app`) with live `mobile_scanner` barcode detection, 1–4 panel label capture, inline Legal Metrology confirmation, side-by-side alternatives, and native PDF sharing (`share_plus`). |
 
 ---
 
@@ -34,20 +35,19 @@
 
 ### How the Pipeline Works
 
+
 1. **Client Layer (`frontend/` & `app/`)**
-   - **React 19 + Vite Web App (Vercel):** Search-first interface using Axios (`45s` cold-start timeout), JWT auth (`/api/v1/auth/*`), and `<AdminRoute>` RBAC guards.
-   - **Flutter Android App (`safescan_app`):** Built with `flutter_riverpod`, `go_router`, `dio` (`20s` connect / `60s` send / `90s` receive), `mobile_scanner` (auto-resetting camera lifecycle for back-to-back scans), `image_picker`, and `flutter_secure_storage`.
-2. **Full-Coverage Lookup Waterfall (`backend/` → Render)**
-   - **Parallel Catalog Query:** Queries **Neon PostgreSQL cache** and fires concurrent requests to **Open Food Facts**, **Open Beauty Facts**, and **Open Products Facts** without short-circuiting on incomplete stubs.
-   - **Open-Web Enrichment (`web_lookup`):** Whenever a barcode misses structured catalogs or returns incomplete `ingredients`, `nutrition`, `net_quantity`, or `mrp`, automatically searches the open web via **Tavily** (`search_depth="basic"`, 1 credit/query), **Serper**, or zero-key **DuckDuckGo (`ddgs`)**, structuring verified product matches via OpenRouter before returning.
-   - **Non-Destructive Coalescing:** Merges catalog, web-search, and 1–4 multi-panel Vision OCR extractions field-by-field (`sodium` → `salt` and `kJ` → `kcal` normalized), deduplicates ingredient/preference alerts, and re-runs scoring and summary synthesis after every merge.
-3. **Multi-Stage Label OCR & Parsing (`engines/safescan_engines/`)**
-   - Extracts text from 1–4 packaging panels via **OpenRouter Vision-Direct** (`OPENROUTER_MODEL`) with automatic fallback to **Tesseract OCR** (`pytesseract` + OpenCV/Pillow preprocessing), OpenRouter text structuring, and deterministic regex guards (strictly preventing `MRP`, currency values, batch codes, and `Mfg`/`Exp` dates from polluting ingredient lists).
-4. **Deterministic Compliance & Scoring Engines (`safescan_engines`)**
-   - **Unified Domain Classifier (`classify_product_type`):** Shares one single source of truth across barcode, web-search, and image scans—overriding misfiled `OFF` cosmetic stubs via INCI/product markers (`shampoo`, `conditioner`, `aqua`, `parfum`, `niacinamide`, etc.) so Food and Cosmetics always route to their respective views.
-   - **Health & Hazard Scoring (`0–100`):** Applies 2017 Nutri-Score (`A`–`E`) + FSSAI/INS additive deductions for foods, and INCI toxicological screening (CDSCO / BIS / CIR / EU SCCS / EWG) for cosmetics without food-only Nutri-Score prompts.
-   - **Legal Metrology PCR 2011 Validator:** Audits Rule 6 declarations (`MRP`, `Net Quantity`, `Manufacture Date`, `Expiry / Best Before`, `Batch Number`, `Manufacturer Name & Address`, `Consumer Care`, `Country of Origin`, and 14-digit `FSSAI License`).
-   - **Recommendations & Audit PDF:** Ranks cleaner alternatives on the backend, flags personal dietary/allergen conflicts, and generates downloadable **ReportLab** PDF audit reports.
+- **React 19 + Vite Web App (Vercel):** Search-first interface using Axios (`45s` cold-start timeout), JWT auth (`/api/v1/auth/*`), and `<AdminRoute>` RBAC guards.
+  - **Flutter Android App (APK v1.0):** Built with `flutter_riverpod`, `go_router`, `dio` (`20s` connect / `60s` send / `90s` receive), `mobile_scanner`, `image_picker`, and `flutter_secure_storage`.
+1. **API & Lookup Waterfall (`backend/` → Render)**
+- Resolves product metadata in order: **Neon PostgreSQL cache** → **Open Food Facts / Open Beauty Facts / Open Products Facts** → web search fallback (**Tavily**, **Serper**, or zero-key **DuckDuckGo / `ddgs`**).
+1. **Multi-Stage Label OCR & Parsing (`engines/safescan_engines/`)**
+- Extracts text from 1–4 packaging panels via **OpenRouter Vision-Direct** (`OPENROUTER_MODEL`) with automatic fallback to **Tesseract OCR** (`pytesseract` + OpenCV/Pillow preprocessing), OpenRouter text structuring, and deterministic regex extractors.
+1. **Deterministic Compliance & Scoring Engines (`safescan_engines`)**
+- **Domain Classifier:** Routes items between `food` and `cosmetic` rulesets using barcode metadata, category tags, and INCI/additive markers.
+  - **Health & Hazard Scoring (`0–100`):** Applies 2017 Nutri-Score (`A`–`E`) + FSSAI/INS additive deductions for foods, and INCI toxicological screening (CDSCO / BIS / CIR / EU SCCS / EWG) for cosmetics.
+  - **Legal Metrology PCR 2011 Validator:** Audits Rule 6 declarations (`MRP`, `Net Quantity`, `Manufacture Date`, `Expiry / Best Before`, `Batch Number`, `Manufacturer Name & Address`, `Consumer Care`, `Country of Origin`, and 14-digit `FSSAI License`).
+  - **Recommendations & Audit PDF:** Ranks cleaner alternatives, flags personal dietary/allergen conflicts, and generates downloadable **ReportLab** PDF audit reports.
 
 ---
 
@@ -64,5 +64,192 @@
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt          # Installs ../engines in editable mode and ddgs
+pip install -r requirements.txt          # Installs ../engines in editable mode
 cp .env.example .env
+
+```
+
+Configure `backend/.env` (never commit secrets):
+
+```env
+DATABASE_URL=postgresql://<user>:<password>@<host>/<database>?sslmode=require
+SECRET_KEY=<your-long-random-secret-at-least-32-chars>
+ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=60
+APP_ENV=development
+CORS_ORIGINS=http://localhost:5173,http://localhost:3000
+
+# Optional AI & web lookup providers
+OPENROUTER_API_KEY=<your-openrouter-api-key>
+OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free
+OPENROUTER_FALLBACK_MODEL=openrouter/free
+OPENROUTER_BASE_URL=[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)
+TAVILY_API_KEY=
+SERPER_API_KEY=
+GEMINI_API_KEY=
+
+```
+
+Run migrations, seed hazard rules, and start FastAPI:
+
+```bash
+alembic upgrade head
+python -m scripts.seed_hazard_ingredients
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+```
+
+Run verification suites:
+
+```bash
+pip install -r requirements-dev.txt && pytest tests/ -v
+cd ../engines && pip install -e ".[dev]" && pytest -v
+
+```
+
+### 2. React Web Frontend (`frontend/`)
+
+```bash
+cd frontend
+npm install
+cp .env.example .env.local   # Set VITE_API_BASE_URL to http://localhost:8000 or Render URL
+npm run dev
+
+```
+
+Verify production build and linting:
+
+```bash
+npm run build && npm run lint
+
+```
+
+### 3. Flutter Android App (`app/`)
+
+```bash
+cd app
+flutter pub get
+flutter analyze && flutter test
+
+# Run on Android device/emulator (override API_BASE_URL for local backend)
+flutter run --dart-define=API_BASE_URL=[http://10.0.2.2:8000](http://10.0.2.2:8000)
+
+# Build release APK -> app/build/app/outputs/flutter-apk/app-release.apk
+flutter build apk --release
+
+```
+
+---
+
+## API Contract Summary
+
+All `/api/v1/*` routes mount under `API_PREFIX = "/api/v1"` in `backend/app/main.py`; PDF reports mount at `/report/{scan_id}/pdf`. For Render + Neon deployment steps and environment variables, see [`DEPLOY.md`](DEPLOY.md).
+
+| Method | Endpoint | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health/` | Public | Service and Neon PostgreSQL readiness check (`SELECT 1`). |
+| `POST` | `/api/v1/auth/register` | Public | Create standard account (`role="user"`, `is_admin=false`) and issue JWT. |
+| `POST` | `/api/v1/auth/login` | Public | Authenticate credentials and return JWT + user profile (`role`, `is_admin`). |
+| `GET` | `/api/v1/auth/me` | Bearer | Validate active JWT and return current user profile. |
+| `GET` | `/api/v1/products/{barcode}` | Public | Lookup cached or external product by EAN/UPC (`?category=auto\|food\|cosmetic\|cosmetics`). |
+| `POST` | `/api/v1/analyze/` | Bearer | Analyze product by `barcode` or `product_name` (+ optional `ocr_text`); creates immutable scan snapshots when label/catalog data changes. |
+| `POST` | `/api/v1/scan/upload` | Bearer | Upload 1–4 packaging panel images (`multipart/form-data`). Validates image magic bytes/bounds (`422`); unreadable photos return `422` `retake_photo` without creating history rows. |
+| `PATCH` | `/api/v1/scan/{scan_id}/legal-metrology` | Bearer | Confirm or update a Legal Metrology Rule 6 field on an owned scan (`404` otherwise). |
+| `GET` | `/api/v1/results/{scan_id}` | Bearer | Retrieve persisted `ProductAnalysisResponse` snapshot by scan UUID (`404` if not owned). |
+| `GET` | `/api/v1/history/` | Bearer | Paginated user history (`?page=1&limit=20`, max `100`) returning a raw JSON array newest-first with `X-Total-Count` header (CORS-exposed). Includes pending scans without a `Result` row. |
+| `GET` | `/api/v1/history/{scan_id}` | Bearer | Fetch one owned `ScanHistoryItem` summary (`404` if not owned). |
+| `DELETE` | `/api/v1/history/{scan_id}` | Bearer | Delete one owned scan plus its uploaded panel images and generated PDF (`DELETE /api/v1/history/` clears all owned scans and files). |
+| `GET` | `/api/v1/alternatives/{product_id}` | Bearer | Rate-limited (`30/min`) cleaner alternatives (`?limit=3`, `?detailed=true` returns `{alternatives, total, status, reason}`, default returns raw JSON array). |
+| `GET` / `PUT` | `/api/v1/user/profile` | Bearer | Read or update skin type, dietary rules, allergies, and ingredient preferences. |
+| `GET` | `/report/{scan_id}/pdf` | Bearer | Generate and stream statutory PDF audit report (`application/pdf`, `404` if not owned). |
+| `GET` / `DELETE` | `/api/v1/admin/hazards` | Admin | List or delete (`/{hazard_id}`) master hazard rules (`403` for non-admin tokens). |
+
+### Key Response Contract Semantics
+
+
+- **Nullable Scoring:** `score` and `safety_score` are `null` (`rating_label: null`, `score_status: "insufficient_data"`) whenever required inputs are missing/low-confidence — never defaulted to `50.0`. `score_confidence`, `score_reason`, `missing_score_fields`, `score_factors`, and `score_assumptions` explain every score and derived `fvl_percent` rule.
+- **Tri-State Legal Metrology:** `legal_metrology.overall_status` (`"compliant" \| "non_compliant" \| "insufficient_data"`) is authoritative; legacy `compliant` boolean is derived strictly as `overall_status == "compliant"`. Expired dates surface via `product_expired` and `expiry_warning` as safety warnings rather than Legal Metrology failures.
+- **Retake Photo (`422`):** Unreadable/blurry uploads return HTTP `422` with `{"code": "retake_photo", "status": "retake_photo", "reason": ..., "guidance": ..., "detail": ...}` and create no `Scan` or history row.
+
+---
+
+## Repository Layout
+
+```text
+mini-project-sem-v/
+├── Dockerfile                  # Multi-stage backend container (engines + backend + tesseract-ocr)
+├── assets/
+│   └── readme/
+│       ├── hero.svg            # Project-native SafeScan / PackCheck AI hero banner
+│       └── architecture.svg    # Three-tier client, FastAPI, and compliance engine diagram
+├── backend/                    # FastAPI REST API, Alembic migrations, SQLAlchemy models & pytest suite
+│   ├── alembic/
+│   ├── app/                    # api/, core/, db/, models/, schemas/, services/
+│   ├── data/                   # hazard_ingredients_seed.csv
+│   ├── scripts/                # seed_hazard_ingredients.py, fetch_off_products.py, measure_ocr_accuracy.py
+│   └── tests/
+├── engines/                    # Installable `safescan-engines` compliance & OCR package
+│   ├── safescan_engines/       # alternatives/, data_sources/, hazard_db/, health/, legal_metrology/, ocr/, pdf/, summary/
+│   └── tests/
+├── frontend/                   # React 19 + TypeScript + Vite + Tailwind CSS v4 web client (Vercel)
+│   └── src/                    # api/, components/, context/, types/, utils/, views/
+└── app/                        # Flutter Android client (`safescan_app`)
+    ├── android/
+    ├── config/
+    ├── lib/                    # core/, features/, shared/
+    └── test/
+
+```
+
+---
+
+## Engineering Process & Team Ownership
+
+### Methodology: Waterfall SDLC with Continuous Integration & Delivery
+
+Development followed a gated **Waterfall SDLC** across three 4-week milestones, paired with branch-isolated CI/CD (`flutter`, `react`, `backend`, `full-integration`):
+
+
+- **Contract-First Boundaries:** Frozen OpenAPI / Pydantic v2 schemas kept FastAPI, React TypeScript interfaces, and Flutter Dart models aligned during parallel development.
+- **Automated Cloud Delivery:** Push-triggered builds on **Vercel** (`tsc -b && vite build`), containerized multi-stage Docker deployments on **Render**, and reproducible Android release builds (`flutter build apk --release`) published to **GitHub Releases**.
+- **Defense-in-Depth RBAC & Verification:** Enforced via server-side `require_admin` dependencies (`403 Forbidden`), `<AdminRoute>` client guards, `pytest` backend/engine suites, ESLint, and `flutter analyze` / `flutter test`.
+
+### 12-Week Execution Roadmap
+
+| Phase | Window | Key Deliverables | Ownership |
+| --- | --- | --- | --- |
+| **1. Requirements & Architecture** | **Weeks 1–4** | Functional/non-functional specs, deterministic Nutri-Score & INCI scoring rules, Legal Metrology Rule 6 checklist, Neon PostgreSQL ER schema, and API contracts. | **All Team Members** |
+| **2. Parallel Module Implementation** | **Weeks 5–8** | Independent builds against frozen OpenAPI contracts:<br>
+
+<br>• **Flutter Android App (`safescan_app`):** Barcode scanner, 1–4 panel capture, history & PDF sharing.<br>
+
+<br>• **React Web Client (`frontend/`):** Instant search, category filters, breakdown cards & routing.<br>
+
+<br>• **FastAPI Core (`backend/`):** Auth/RBAC, Neon PostgreSQL + Alembic persistence & lookup connectors.<br>
+
+<br>• **Compliance Engines (`engines/`):** FSSAI/CDSCO hazard matching, Legal Metrology validator & OCR/LLM pipeline. | **Kartik** (Flutter)<br>
+
+<br>**Amey** (React)<br>
+
+<br>**Vishnu** (Backend)<br>
+
+<br>**Bhavya** (Engines) |
+| **3. Integration, QA & Release** | **Weeks 9–12** | • **Full-Stack Integration & CloudOps:** End-to-end wiring across clients, API, and engines; Vercel, Render & GitHub Release deployments.<br>
+
+<br>• **Documentation & Verification:** Architecture/API docs, project report, edge-case label QA, timeout/RBAC testing & defect sign-off. | **Bhavya** (Integration & Deployments)<br>
+
+<br>**Kartik, Amey & Vishnu** (Docs & QA) |
+
+```
+
+---
+
+## Operational Notes: Vision Cache, Rate Limiting & Privacy
+
+
+- **In-Process Cache & Rate Limiter (Single-Worker):** Both `VisionExtractionCache` (LRU TTL keyed by `SHA-256(image_bytes) + model + PROMPT_VERSION`) and `SlidingWindowUserLimiter` live in-memory inside the FastAPI worker process. They work out of the box for single-worker local runs or single-container deployments (`uvicorn app.main:app --workers 1`).
+- **Multi-Worker Deployment:** When running multiple Gunicorn/Uvicorn workers or horizontal replicas, replace the in-memory stores with:
+  - A shared Redis (or PostgreSQL) cache keyed by `image_sha256:model:prompt_version` so extracted label JSON is shared across workers without storing raw image bytes.
+  - A shared Redis sliding-window or token-bucket rate limiter keyed by hashed `user_id` so per-user upload quotas apply globally across workers.
+- **Privacy & Free-Tier Vision Endpoints:** OpenRouter receives only the preprocessed packaging image(s) and label-extraction prompts (no user IDs, emails, filenames, or account metadata). Local cache/rate-limit keys store only SHA-256 image digests and user UUIDs, never image bytes or PII. Avoid uploading sensitive or non-packaging photos when using free-tier endpoints whose upstream providers may retain prompts/images per provider policy.
+```
