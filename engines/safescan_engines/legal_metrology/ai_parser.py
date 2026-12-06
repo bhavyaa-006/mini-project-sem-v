@@ -1,11 +1,16 @@
-"""OpenRouter LLM parser that structures noisy Tesseract OCR text into Legal Metrology fields."""
+"""OpenRouter Vision two-pass extraction, JSON repair, caching, and OCR text structuring."""
 
+import asyncio
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 from io import BytesIO
 import json
 import logging
 import re
+import threading
+import time
 from typing import Any, Literal, Mapping, Optional, Sequence
 
 import httpx
@@ -16,31 +21,32 @@ from safescan_engines.classifier import (
     normalize_product_type,
     to_internal_category,
 )
+from safescan_engines.legal_metrology.prompts import (
+    JSON_REPAIR_SYSTEM_PROMPT,
+    OCR_TEXT_STRUCTURING_SYSTEM_PROMPT,
+    PASS1_TRANSCRIPTION_SYSTEM_PROMPT,
+    PASS1_TRANSCRIPTION_USER_PROMPT,
+    PASS2_STRUCTURING_SYSTEM_PROMPT,
+    build_json_repair_user_prompt,
+    build_ocr_structuring_user_payload,
+    build_pass2_user_prompt,
+)
+from safescan_engines.legal_metrology.validators import validate_extraction
+from safescan_engines.schemas import (
+    CertificationMark,
+    ConfidenceLevel,
+    ExtractedField,
+    ExtractionConflict,
+    LabelRegionTranscription,
+    ProductExtractionResult,
+    RetakeReason,
+)
 
 logger = logging.getLogger(__name__)
 
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "na", "not found", "unknown", "-"}
 _FSSAI_TRANSLATION = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1"})
-
-_SYSTEM_PROMPT = """You are an Indian Legal Metrology (Packaged Commodities) label parser.
-Given noisy multi-pass Tesseract OCR text from an Indian product package (handling split lines, missing colons, and dot-matrix character noise) plus any already-populated fields for context, extract ONLY declarations genuinely present in the OCR text into a single JSON object.
-
-Return strictly a JSON object with these exact 10 keys:
-- "mrp": Clean retail price (e.g. "₹95.00"), ignoring unit prices like "/g", "/ml", or "/kg".
-- "net_quantity": Net weight/volume/count (e.g. "200 g", "500 ml").
-- "manufacture_date": PKD / MFD / Mfg / Packed date as printed (e.g. "12.04.26", "09/2026").
-- "expiry_date": EXP / Use By / Best Before date or relative shelf-life rule (e.g. "12.10.27", "9 MONTHS FROM MFD").
-- "batch_number": Batch / Lot No. (e.g. "AB12-3"), never literal words like "NO" or "DATE".
-- "manufacturer_name": Name of the manufacturer, packer, or marketer.
-- "manufacturer_address": Full address including 6-digit Indian PIN code if present in text.
-- "consumer_care_details": Toll-free/phone number and/or customer care email address.
-- "country_of_origin": Country of origin if stated in text.
-- "fssai_license_number": 14-digit FSSAI license number (fix obvious OCR slips like O->0 or I/l->1 inside the 14 digits).
-
-Rules:
-- Only extract values genuinely present in ocr_text.
-- Return null for any field not found in ocr_text. Never invent or hallucinate values."""
-
+_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
 
 _SCALAR_LEGAL_FIELDS = (
     "mrp",
@@ -55,34 +61,19 @@ _SCALAR_LEGAL_FIELDS = (
     "fssai_license_number",
 )
 
-_VISION_SYSTEM_PROMPT = """You are SafeScan's expert Indian packaged food & cosmetic label inspector.
-Inspect the product label image and extract ONLY values visibly printed on the package into strict JSON.
+_RETAKE_GUIDANCE: dict[RetakeReason, str] = {
+    "blurry": "Hold the phone steady, tap to focus on the label text, and retake the photo.",
+    "glare": "Tilt the package slightly or move away from direct overhead glare and retake.",
+    "cut_off": "Step back slightly so the entire label panel fits inside the frame without cropping.",
+    "label_not_visible": "Point the camera directly at the printed ingredients or back-of-pack label.",
+    "too_dark": "Move to a brighter area or turn on your flashlight and retake the photo.",
+    "unreadable": "Move closer in good lighting so the small printed text is sharp and legible.",
+}
 
-Return a single JSON object with these keys:
-- "product_name": Product name if clearly shown, else null.
-- "brand": Brand name if clearly shown, else null.
-- "product_type": "food", "cosmetics", or null (use "cosmetics" for skin/hair/personal-care items or INCI ingredient lists; use "food" for edible packaged food/drinks).
-- "category": "food", "cosmetics", or null.
-- "mrp": Clean printed MRP (preserve "inclusive of all taxes" / "Incl. of all taxes" if visible on pack, else e.g. "MRP: ₹330.00"), ignoring unit prices like "/g" or "/ml".
-- "mrp_value": Numeric MRP float if printed (e.g. 330.0), else null.
-- "mrp_raw": Exact verbatim MRP string printed on the pack including tax wording if present (e.g. "MRP ₹330.00 (Incl. of all taxes)"), else null.
-- "net_quantity": Net weight/volume/count (e.g. "200 g", "500 ml").
-- "manufacture_date": PKD / MFD / Mfg / Packed date as printed.
-- "expiry_date": EXP / Use By / Best Before date or shelf-life statement.
-- "batch_number": Batch / Lot No. (never literal "NO" or "DATE").
-- "manufacturer_name": Name of manufacturer, packer, marketer, or importer.
-- "manufacturer_address": Full address including 6-digit Indian PIN code if visible.
-- "consumer_care_details": Customer care phone / toll-free number and/or email.
-- "country_of_origin": Country of origin if printed.
-- "fssai_license_number": 14-digit FSSAI license number if visible.
-- "cdsco_license_number": CDSCO / cosmetic manufacturing license number if visible.
-- "ingredients": ONLY extract when an explicit "Ingredients:" / "Composition:" / "Contains:" list is printed on this panel; otherwise return []. NEVER classify MRP, prices (₹, Rs, /g, /kg), dates (Mfg, Exp, Best Before, PKD), batch numbers, Net Wt, FSSAI numbers, or manufacturer names as ingredients.
-- "allergens": Array of allergen strings if stated (empty array if none).
-- "nutrition_facts": Extract the Nutrition Facts / Nutritional Information table (per 100g/100ml or per serving if shown) mapping keys ("energy_kcal", "protein_g", "carbohydrates_g", "sugars_g", "total_fat_g", "saturated_fat_g", "sodium_mg", "salt_g", "fiber_g") to numeric values, else {}.
-- "raw_ocr_text": Full plain-text transcription of all visible label text (preserving lines, including "inclusive of all taxes" if printed).
-
-Rules:
-- Never guess or invent unreadable values; use null / [] / {} when missing."""
+_OPENROUTER_TIMEOUT_SECONDS = 10.0
+_DEFAULT_PRIMARY_MODEL = "google/gemma-4-26b-a4b-it:free"
+_DEFAULT_FALLBACK_MODEL = "google/gemma-4-31b-it:free"
+_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 
 
 def _clean_scalar(value: Any) -> Optional[str]:
@@ -204,6 +195,7 @@ class VisionLabelExtraction(ParsedLegalMetrologyFields):
         from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 
         return filter_ingredient_tokens(value)
+
     @field_validator("nutrition_facts", mode="before")
     @classmethod
     def _clean_nutrition_facts(cls, value: Any) -> dict[str, float]:
@@ -237,6 +229,74 @@ class VisionExtractionOutcome:
     model_used: Optional[str]
     retried_fallback_model: bool = False
     error: Optional[str] = None
+    structured_extraction: Optional[ProductExtractionResult] = None
+    retake_photo: Optional[dict[str, Any]] = None
+    cache_hit: bool = False
+
+
+class VisionExtractionCache:
+    """Bounded in-memory LRU+TTL cache keyed strictly by SHA-256 image hash + models."""
+
+    def __init__(self, max_size: int = 256, ttl_seconds: int = 3600) -> None:
+        self._max_size = max(1, max_size)
+        self._ttl_seconds = max(1, ttl_seconds)
+        self._store: OrderedDict[str, tuple[float, VisionExtractionOutcome]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, cache_key: str) -> Optional[VisionExtractionOutcome]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(cache_key)
+            if entry is None:
+                return None
+            expires_at, outcome = entry
+            if now >= expires_at:
+                del self._store[cache_key]
+                return None
+            self._store.move_to_end(cache_key)
+            return VisionExtractionOutcome(
+                extraction=outcome.extraction,
+                structured_extraction=outcome.structured_extraction,
+                model_used=outcome.model_used,
+                retried_fallback_model=outcome.retried_fallback_model,
+                error=outcome.error,
+                retake_photo=dict(outcome.retake_photo) if outcome.retake_photo else None,
+                cache_hit=True,
+            )
+
+    def set(
+        self,
+        cache_key: str,
+        outcome: VisionExtractionOutcome,
+        *,
+        ttl_seconds: Optional[int] = None,
+        max_size: Optional[int] = None,
+    ) -> None:
+        ttl = ttl_seconds if ttl_seconds is not None else self._ttl_seconds
+        limit = max_size if max_size is not None else self._max_size
+        if ttl <= 0 or limit <= 0:
+            return
+        expires_at = time.monotonic() + ttl
+        with self._lock:
+            self._store[cache_key] = (expires_at, outcome)
+            self._store.move_to_end(cache_key)
+            while len(self._store) > limit:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+_VISION_CACHE = VisionExtractionCache()
+
+
+def get_vision_cache() -> VisionExtractionCache:
+    return _VISION_CACHE
+
+
+def compute_image_hash(image_bytes: bytes) -> str:
+    return hashlib.sha256(image_bytes).hexdigest()
 
 
 def _strip_markdown_fences(content: str) -> str:
@@ -273,15 +333,12 @@ def _extract_message_text(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-_OPENROUTER_TIMEOUT_SECONDS = 10.0
-
-
 def _build_openrouter_request(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     api_key: Optional[str] = None,
-    model: str = "google/gemma-4-26b-a4b-it:free",
-    base_url: str = "https://openrouter.ai/api/v1",
+    model: str = _DEFAULT_PRIMARY_MODEL,
+    base_url: str = _DEFAULT_BASE_URL,
 ) -> Optional[tuple[str, dict[str, str], dict[str, Any]]]:
     if not ocr_text or not ocr_text.strip():
         return None
@@ -295,20 +352,14 @@ def _build_openrouter_request(
         "HTTP-Referer": "https://safescan.app",
         "X-Title": "SafeScan Legal Metrology Parser",
     }
-    user_payload = json.dumps(
-        {
-            "existing_fields": dict(existing_fields or {}),
-            "ocr_text": ocr_text,
-        },
-        ensure_ascii=False,
-    )
+    user_payload = build_ocr_structuring_user_payload(ocr_text, existing_fields)
     body = {
-        "model": model or "google/gemma-4-26b-a4b-it:free",
+        "model": model or _DEFAULT_PRIMARY_MODEL,
         "temperature": 0.0,
         "response_format": {"type": "json_object"},
         "plugins": [{"id": "response-healing"}],
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": OCR_TEXT_STRUCTURING_SYSTEM_PROMPT},
             {"role": "user", "content": user_payload},
         ],
     }
@@ -333,8 +384,8 @@ def parse_ocr_text_with_openrouter(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     api_key: Optional[str] = None,
-    model: str = "google/gemma-4-26b-a4b-it:free",
-    base_url: str = "https://openrouter.ai/api/v1",
+    model: str = _DEFAULT_PRIMARY_MODEL,
+    base_url: str = _DEFAULT_BASE_URL,
 ) -> Optional[ParsedLegalMetrologyFields]:
     """Structure noisy Tesseract OCR text into Legal Metrology fields via OpenRouter."""
     req = _build_openrouter_request(
@@ -364,8 +415,8 @@ async def parse_ocr_text_with_openrouter_async(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     api_key: Optional[str] = None,
-    model: str = "google/gemma-4-26b-a4b-it:free",
-    base_url: str = "https://openrouter.ai/api/v1",
+    model: str = _DEFAULT_PRIMARY_MODEL,
+    base_url: str = _DEFAULT_BASE_URL,
 ) -> Optional[ParsedLegalMetrologyFields]:
     """Async variant of parse_ocr_text_with_openrouter using httpx.AsyncClient."""
     req = _build_openrouter_request(
@@ -392,18 +443,80 @@ async def parse_ocr_text_with_openrouter_async(
 
 
 def encode_image_for_vision(image_bytes: bytes) -> str:
-    """EXIF-orient, convert to RGB, cap longest side to 1024px, and encode JPEG base64."""
-    from safescan_engines.ocr.preprocess import load_pil_image
+    """EXIF-orient, convert to RGB, resize cleanly, and encode JPEG base64."""
+    from safescan_engines.ocr.preprocess import prepare_vision_images
 
-    pil_rgb = load_pil_image(image_bytes, max_side=1024, resize_threshold=1024)
-    buffer = BytesIO()
-    pil_rgb.save(buffer, format="JPEG", quality=85, optimize=True)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+    urls = prepare_vision_images(image_bytes, tile_threshold=10**9)
+    return urls[0]
 
 
-def build_vision_ocr_text(extraction: VisionLabelExtraction) -> str:
+def _transcription_to_ocr_text(transcription: Optional[LabelRegionTranscription]) -> str:
+    if transcription is None:
+        return ""
+    parts: list[str] = []
+    for region_name in (
+        "front_panel",
+        "ingredients",
+        "nutrition_facts",
+        "legal_block",
+        "barcode_area",
+        "other",
+    ):
+        val = getattr(transcription, region_name, None)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    return "\n".join(parts).strip()
+
+
+def product_extraction_to_vision_extraction(
+    extraction: ProductExtractionResult,
+) -> VisionLabelExtraction:
+    """Bridge ProductExtractionResult to legacy VisionLabelExtraction for downstream callers."""
+    category_val = extraction.category.value
+    product_type: Optional[Literal["food", "cosmetics"]] = None
+    if category_val == "cosmetic":
+        product_type = "cosmetics"
+    elif category_val == "food":
+        product_type = "food"
+
+    nutrition: dict[str, float] = {}
+    if extraction.nutrition_per_100g.value:
+        nutrition = dict(extraction.nutrition_per_100g.value)
+    elif extraction.nutrition_per_serving.value:
+        nutrition = dict(extraction.nutrition_per_serving.value)
+
+    return VisionLabelExtraction(
+        product_name=extraction.product_name.value,
+        brand=extraction.brand.value,
+        category=category_val,
+        product_type=product_type,
+        mrp=extraction.mrp.value,
+        mrp_value=extraction.mrp_value.value,
+        mrp_raw=extraction.mrp.value,
+        net_quantity=extraction.net_quantity.value,
+        manufacture_date=extraction.manufacture_date.value,
+        expiry_date=extraction.expiry_date.value,
+        batch_number=extraction.batch_number.value,
+        manufacturer_name=extraction.manufacturer_name.value,
+        manufacturer_address=extraction.manufacturer_address.value,
+        consumer_care_details=extraction.consumer_care_details.value,
+        country_of_origin=extraction.country_of_origin.value,
+        fssai_license_number=extraction.fssai_license_number.value,
+        cdsco_license_number=extraction.cdsco_license_number.value,
+        ingredients=list(extraction.ingredients.value or []),
+        allergens=list(extraction.allergens.value or []),
+        nutrition_facts=nutrition,
+        raw_ocr_text=extraction.raw_ocr_text,
+    )
+
+
+def build_vision_ocr_text(
+    extraction: VisionLabelExtraction | ProductExtractionResult,
+) -> str:
     """Synthesize a unified OCR text transcript from a Vision extraction result."""
+    if isinstance(extraction, ProductExtractionResult):
+        extraction = product_extraction_to_vision_extraction(extraction)
+
     base_text = (extraction.raw_ocr_text or "").strip()
     if base_text:
         normalized_base = re.sub(r"\s+", " ", base_text).casefold()
@@ -520,146 +633,797 @@ def merge_vision_extractions(
     )
 
 
-async def _call_vision_model_async(
+def _normalize_conflict_value(field_name: str, val: Any) -> str:
+    text = re.sub(r"\s+", " ", str(val)).strip().casefold()
+    if field_name == "mrp":
+        m = re.search(r"(\d+(?:\.\d{1,2})?)", text)
+        return m.group(1) if m else text
+    return text
+
+
+def _field_clarity_score(field_name: str, field: ExtractedField[Any]) -> tuple[int, int, int, int]:
+    conf = _CONFIDENCE_RANK.get(field.confidence or "", 0)
+    no_note = 1 if not field.validation_note else 0
+    bonus = 0
+    val_str = str(field.value or "")
+    if field_name == "manufacturer_address" and re.search(r"\b\d{6}\b", val_str):
+        bonus += 10
+    if field_name == "mrp" and "tax" in val_str.casefold():
+        bonus += 5
+    if field_name == "fssai_license_number" and re.fullmatch(r"[12]\d{13}", val_str.strip()):
+        bonus += 10
+    return (conf, no_note, bonus, len(val_str))
+
+
+def merge_product_extractions(
+    extractions: Sequence[ProductExtractionResult],
+) -> Optional[ProductExtractionResult]:
+    """Merge multi-panel ProductExtractionResult objects, preferring clearest reading and flagging conflicts."""
+    items = [item for item in extractions if item is not None]
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0]
+
+    scalar_fields = (
+        "product_name",
+        "brand",
+        "category",
+        "sub_category",
+        "variant",
+        "serving_size",
+        "net_quantity",
+        "mrp",
+        "mrp_value",
+        "batch_number",
+        "manufacture_date",
+        "expiry_date",
+        "manufacturer_name",
+        "manufacturer_address",
+        "country_of_origin",
+        "fssai_license_number",
+        "isi_bis_number",
+        "cdsco_license_number",
+        "barcode",
+        "consumer_care_details",
+        "veg_non_veg_mark",
+    )
+
+    updates: dict[str, Any] = {}
+    conflicts: list[ExtractionConflict] = [
+        conflict for item in items for conflict in item.conflicts
+    ]
+    field_sources: dict[str, str] = {}
+
+    for field_name in scalar_fields:
+        candidates: list[ExtractedField[Any]] = [
+            getattr(item, field_name)
+            for item in items
+            if getattr(item, field_name).value is not None
+        ]
+        if not candidates:
+            updates[field_name] = ExtractedField()
+            continue
+
+        best = max(candidates, key=lambda c: _field_clarity_score(field_name, c))
+        updates[field_name] = best
+        if best.source:
+            field_sources[field_name] = best.source
+
+        # Flag genuine conflicts between panels.
+        unique_norm: dict[str, tuple[str, str]] = {}
+        for cand in candidates:
+            norm = _normalize_conflict_value(field_name, cand.value)
+            if norm and norm not in unique_norm:
+                unique_norm[norm] = (str(cand.value), cand.source or "unknown_panel")
+        if len(unique_norm) > 1:
+            conflicts.append(
+                ExtractionConflict(
+                    field=field_name,
+                    values=[v for v, _ in unique_norm.values()],
+                    sources=[s for _, s in unique_norm.values()],
+                    chosen_value=str(best.value),
+                    chosen_source=best.source,
+                    reason="Multiple panels reported differing values; selected clearest reading.",
+                )
+            )
+
+    # Merge list fields cleanly.
+    for list_field in ("ingredients", "allergens", "claims", "warnings"):
+        cand_fields: list[ExtractedField[list[str]]] = [
+            getattr(item, list_field)
+            for item in items
+            if getattr(item, list_field).value
+        ]
+        if not cand_fields:
+            updates[list_field] = ExtractedField()
+            continue
+        merged_vals: list[str] = []
+        seen: set[str] = set()
+        best_meta = max(
+            cand_fields,
+            key=lambda c: (_CONFIDENCE_RANK.get(c.confidence or "", 0), len(c.value or [])),
+        )
+        for cf in cand_fields:
+            for val in cf.value or []:
+                norm = val.strip().casefold()
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    merged_vals.append(val.strip())
+        if list_field == "ingredients":
+            from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
+
+            merged_vals = filter_ingredient_tokens(merged_vals)
+        updates[list_field] = ExtractedField(
+            value=merged_vals or None,
+            confidence=best_meta.confidence if merged_vals else None,
+            source=", ".join(dict.fromkeys(cf.source for cf in cand_fields if cf.source)) or None,
+            image_index=best_meta.image_index,
+            region=best_meta.region,
+        )
+        if updates[list_field].source:
+            field_sources[list_field] = updates[list_field].source
+
+    # Merge nutrition dicts.
+    for nutr_field in ("nutrition_per_100g", "nutrition_per_serving"):
+        cand_fields_n: list[ExtractedField[dict[str, float]]] = [
+            getattr(item, nutr_field)
+            for item in items
+            if getattr(item, nutr_field).value
+        ]
+        if not cand_fields_n:
+            updates[nutr_field] = ExtractedField()
+            continue
+        merged_dict: dict[str, float] = {}
+        ordered = sorted(
+            cand_fields_n,
+            key=lambda c: (_CONFIDENCE_RANK.get(c.confidence or "", 0), len(c.value or {})),
+            reverse=True,
+        )
+        for cf in ordered:
+            for k, v in (cf.value or {}).items():
+                merged_dict.setdefault(k, v)
+        best_n = ordered[0]
+        updates[nutr_field] = ExtractedField(
+            value=merged_dict or None,
+            confidence=best_n.confidence if merged_dict else None,
+            source=", ".join(dict.fromkeys(cf.source for cf in cand_fields_n if cf.source)) or None,
+            image_index=best_n.image_index,
+            region=best_n.region,
+        )
+        if updates[nutr_field].source:
+            field_sources[nutr_field] = updates[nutr_field].source
+
+    # Merge certification marks.
+    certs: list[CertificationMark] = []
+    seen_certs: set[tuple[str, Optional[str]]] = set()
+    for item in items:
+        for mark in item.other_certifications:
+            key = (mark.scheme.upper(), mark.number)
+            if key not in seen_certs:
+                seen_certs.add(key)
+                certs.append(mark)
+    updates["other_certifications"] = certs
+
+    merged_raw_parts = list(
+        dict.fromkeys(item.raw_ocr_text.strip() for item in items if item.raw_ocr_text and item.raw_ocr_text.strip())
+    )
+    updates["raw_ocr_text"] = "\n".join(merged_raw_parts) or None
+    updates["conflicts"] = conflicts
+    updates["field_sources"] = field_sources
+    updates["image_hashes"] = list(dict.fromkeys(h for item in items for h in item.image_hashes))
+    updates["model_used"] = "+".join(dict.fromkeys(item.model_used for item in items if item.model_used)) or None
+    updates["raw_transcription"] = next(
+        (item.raw_transcription for item in items if item.raw_transcription is not None),
+        None,
+    )
+    return validate_extraction(ProductExtractionResult(**updates))
+
+
+def _coerce_extracted_field(
+    raw_val: Any,
+    *,
+    expected_kind: Literal["str", "float", "list", "dict"],
+    panel_index: int,
+    default_region: Optional[str] = None,
+) -> ExtractedField[Any]:
+    """Normalize LLM field output (either {value, confidence, region} or bare scalar) safely."""
+    if raw_val is None:
+        return ExtractedField()
+
+    confidence: Optional[ConfidenceLevel] = None
+    region: Optional[str] = default_region
+    val = raw_val
+
+    if isinstance(raw_val, Mapping) and (
+        "value" in raw_val or "confidence" in raw_val or "region" in raw_val
+    ) and expected_kind != "dict":
+        val = raw_val.get("value")
+        raw_conf = str(raw_val.get("confidence") or "").strip().casefold()
+        if raw_conf in {"high", "medium", "low"}:
+            confidence = raw_conf  # type: ignore[assignment]
+        raw_reg = _clean_scalar(raw_val.get("region"))
+        if raw_reg:
+            region = raw_reg
+    elif isinstance(raw_val, Mapping) and expected_kind == "dict" and (
+        "value" in raw_val and (raw_val.get("value") is None or isinstance(raw_val.get("value"), Mapping))
+    ):
+        val = raw_val.get("value")
+        raw_conf = str(raw_val.get("confidence") or "").strip().casefold()
+        if raw_conf in {"high", "medium", "low"}:
+            confidence = raw_conf  # type: ignore[assignment]
+        raw_reg = _clean_scalar(raw_val.get("region"))
+        if raw_reg:
+            region = raw_reg
+
+    if val is None:
+        return ExtractedField()
+
+    parsed_val: Any = None
+    if expected_kind == "str":
+        parsed_val = _clean_scalar(val)
+    elif expected_kind == "float":
+        if not isinstance(val, bool):
+            try:
+                num = float(re.sub(r"[^\d.\-]", "", str(val))) if isinstance(val, str) else float(val)
+                if num > 0:
+                    parsed_val = num
+            except (TypeError, ValueError):
+                parsed_val = None
+    elif expected_kind == "list":
+        if isinstance(val, str):
+            items = [p.strip() for p in val.split(",")]
+        elif isinstance(val, list):
+            items = [re.sub(r"\s+", " ", str(i)).strip() for i in val]
+        else:
+            items = []
+        cleaned_list = [i for i in items if i and i.casefold() not in _EMPTY_SENTINELS]
+        parsed_val = cleaned_list or None
+    elif expected_kind == "dict":
+        if isinstance(val, Mapping):
+            parsed_dict: dict[str, float] = {}
+            for k, v in val.items():
+                if isinstance(v, bool) or v is None:
+                    continue
+                try:
+                    num = float(re.sub(r"[^\d.\-]", "", str(v))) if isinstance(v, str) else float(v)
+                except (TypeError, ValueError):
+                    continue
+                if num >= 0:
+                    parsed_dict[str(k).strip()] = num
+            parsed_val = parsed_dict or None
+
+    if parsed_val is None:
+        return ExtractedField()
+
+    source = f"panel_{panel_index}:{region}" if region else f"panel_{panel_index}"
+    return ExtractedField(
+        value=parsed_val,
+        confidence=confidence or "medium",
+        source=source,
+        image_index=panel_index,
+        region=region,
+    )
+
+
+def _parse_pass2_dict(
+    raw_dict: Mapping[str, Any],
+    *,
+    panel_index: int,
+    transcription: LabelRegionTranscription,
+    image_hash: str,
+    model_used: str,
+) -> ProductExtractionResult:
+    str_fields = {
+        "product_name": "front_panel",
+        "brand": "front_panel",
+        "sub_category": "front_panel",
+        "variant": "front_panel",
+        "serving_size": "nutrition_facts",
+        "net_quantity": "legal_block",
+        "mrp": "legal_block",
+        "batch_number": "legal_block",
+        "manufacture_date": "legal_block",
+        "expiry_date": "legal_block",
+        "manufacturer_name": "legal_block",
+        "manufacturer_address": "legal_block",
+        "country_of_origin": "legal_block",
+        "fssai_license_number": "legal_block",
+        "isi_bis_number": "legal_block",
+        "cdsco_license_number": "legal_block",
+        "barcode": "barcode_area",
+        "consumer_care_details": "legal_block",
+    }
+
+    kwargs: dict[str, Any] = {}
+    for fname, default_reg in str_fields.items():
+        kwargs[fname] = _coerce_extracted_field(
+            raw_dict.get(fname),
+            expected_kind="str",
+            panel_index=panel_index,
+            default_region=default_reg,
+        )
+
+    kwargs["mrp_value"] = _coerce_extracted_field(
+        raw_dict.get("mrp_value"),
+        expected_kind="float",
+        panel_index=panel_index,
+        default_region="legal_block",
+    )
+    for lfield, default_reg in (
+        ("ingredients", "ingredients"),
+        ("allergens", "ingredients"),
+        ("claims", "front_panel"),
+        ("warnings", "ingredients"),
+    ):
+        kwargs[lfield] = _coerce_extracted_field(
+            raw_dict.get(lfield),
+            expected_kind="list",
+            panel_index=panel_index,
+            default_region=default_reg,
+        )
+
+    kwargs["nutrition_per_100g"] = _coerce_extracted_field(
+        raw_dict.get("nutrition_per_100g"),
+        expected_kind="dict",
+        panel_index=panel_index,
+        default_region="nutrition_facts",
+    )
+    kwargs["nutrition_per_serving"] = _coerce_extracted_field(
+        raw_dict.get("nutrition_per_serving"),
+        expected_kind="dict",
+        panel_index=panel_index,
+        default_region="nutrition_facts",
+    )
+
+    # Category normalization
+    cat_field = _coerce_extracted_field(
+        raw_dict.get("category"),
+        expected_kind="str",
+        panel_index=panel_index,
+        default_region="front_panel",
+    )
+    if cat_field.value is not None:
+        norm_cat = to_internal_category(normalize_product_type(cat_field.value))
+        if norm_cat:
+            cat_field = cat_field.model_copy(update={"value": norm_cat})
+        else:
+            cat_field = ExtractedField()
+    kwargs["category"] = cat_field
+
+    # Veg / non-veg mark normalization
+    veg_field = _coerce_extracted_field(
+        raw_dict.get("veg_non_veg_mark"),
+        expected_kind="str",
+        panel_index=panel_index,
+        default_region="front_panel",
+    )
+    if veg_field.value is not None:
+        vlow = veg_field.value.strip().casefold().replace("-", "_").replace(" ", "_")
+        if vlow in {"veg", "vegetarian", "green_dot"}:
+            veg_field = veg_field.model_copy(update={"value": "veg"})
+        elif vlow in {"non_veg", "nonveg", "non_vegetarian"}:
+            veg_field = veg_field.model_copy(update={"value": "non_veg"})
+        elif vlow in {"egg", "contains_egg"}:
+            veg_field = veg_field.model_copy(update={"value": "egg"})
+        elif vlow == "vegan":
+            veg_field = veg_field.model_copy(update={"value": "vegan"})
+        else:
+            veg_field = ExtractedField()
+    kwargs["veg_non_veg_mark"] = veg_field
+
+    # Other certifications
+    certs: list[CertificationMark] = []
+    raw_certs = raw_dict.get("other_certifications")
+    if isinstance(raw_certs, list):
+        for item in raw_certs:
+            if not isinstance(item, Mapping):
+                continue
+            scheme = _clean_scalar(item.get("scheme"))
+            if not scheme:
+                continue
+            conf_raw = str(item.get("confidence") or "medium").strip().casefold()
+            conf: ConfidenceLevel = conf_raw if conf_raw in {"high", "medium", "low"} else "medium"  # type: ignore[assignment]
+            certs.append(
+                CertificationMark(
+                    scheme=scheme,
+                    number=_clean_scalar(item.get("number")),
+                    confidence=conf,
+                    source=_clean_scalar(item.get("source")) or f"panel_{panel_index}:legal_block",
+                )
+            )
+    kwargs["other_certifications"] = certs
+
+    kwargs["raw_transcription"] = transcription
+    kwargs["raw_ocr_text"] = _transcription_to_ocr_text(transcription) or None
+    kwargs["image_hashes"] = [image_hash]
+    kwargs["model_used"] = model_used
+
+    field_sources: dict[str, str] = {}
+    for k, v in kwargs.items():
+        if isinstance(v, ExtractedField) and v.value is not None and v.source:
+            field_sources[k] = v.source
+    kwargs["field_sources"] = field_sources
+
+    return validate_extraction(ProductExtractionResult(**kwargs))
+
+
+def _build_retake_payload(transcription: LabelRegionTranscription) -> dict[str, Any]:
+    reasons = list(transcription.unusable_reasons or ["unreadable"])
+    primary: RetakeReason = reasons[0]
+    guidance = " ".join(
+        dict.fromkeys(_RETAKE_GUIDANCE.get(r, _RETAKE_GUIDANCE["unreadable"]) for r in reasons)
+    )
+    detail = transcription.quality_notes or _RETAKE_GUIDANCE.get(primary, _RETAKE_GUIDANCE["unreadable"])
+    return {
+        "reason": primary,
+        "reasons": reasons,
+        "guidance": guidance,
+        "detail": detail,
+    }
+
+
+def _is_low_confidence_extraction(extraction: ProductExtractionResult) -> bool:
+    """Return True when extraction found nothing or only low-confidence critical fields."""
+    key_fields = (
+        extraction.product_name,
+        extraction.brand,
+        extraction.ingredients,
+        extraction.mrp,
+        extraction.net_quantity,
+        extraction.manufacturer_name,
+        extraction.fssai_license_number,
+        extraction.expiry_date,
+        extraction.manufacture_date,
+    )
+    populated = [f for f in key_fields if f.value is not None]
+    if not populated:
+        return True
+    return all(f.confidence == "low" for f in populated)
+
+
+async def _post_openrouter_json_with_retry_async(
     *,
     endpoint: str,
     api_key: str,
     model: str,
-    data_url: str,
+    messages: list[dict[str, Any]],
     timeout_seconds: float,
-) -> tuple[Optional[VisionLabelExtraction], bool, Optional[str]]:
-    """Invoke a single OpenRouter vision model. Returns (result, retryable_error, error_reason)."""
+    max_retries: int,
+    backoff_base_seconds: float,
+    require_provider_params: bool,
+    repair_validator=None,
+) -> tuple[Optional[Any], bool, Optional[str]]:
+    """Call OpenRouter chat completions with exponential backoff on 429/5xx and 1 JSON repair retry."""
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
         "Content-Type": "application/json",
         "HTTP-Referer": "https://safescan.app",
         "X-Title": "SafeScan",
     }
-    body = {
-        "model": model,
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _VISION_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "Extract all visible Legal Metrology declarations, "
-                            "ingredients, allergens, nutrition info, product identity, "
-                            "and raw transcribed label text into strict JSON."
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": data_url},
-                    },
-                ],
-            },
-        ],
-    }
 
-    try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        retryable = status == 429 or status >= 500
-        return None, retryable, f"http_{status}"
-    except ValueError as exc:
-        return None, True, f"invalid_json:{exc}"
-    except httpx.HTTPError as exc:
-        return None, False, f"http_error:{type(exc).__name__}"
+    def _build_body(msgs: list[dict[str, Any]]) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": msgs,
+        }
+        if require_provider_params:
+            body["provider"] = {"require_parameters": True}
+        return body
 
-    raw_content = _extract_message_text(data) if isinstance(data, Mapping) else None
+    async def _send_once(msgs: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+        attempts = max(0, max_retries) + 1
+        last_error: Optional[str] = None
+        last_retryable = False
+        for attempt in range(attempts):
+            try:
+                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                    response = await client.post(endpoint, headers=headers, json=_build_body(msgs))
+                    response.raise_for_status()
+                    data = response.json()
+                if isinstance(data, Mapping) and "error" in data and not data.get("choices"):
+                    err_obj = data.get("error")
+                    code = err_obj.get("code") if isinstance(err_obj, Mapping) else None
+                    last_error = f"provider_error:{code or 'unknown'}"
+                    last_retryable = True
+                else:
+                    return dict(data), False, None
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                last_error = f"http_{status}"
+                last_retryable = status == 429 or status >= 500
+                if not last_retryable:
+                    return None, False, last_error
+            except httpx.TimeoutException as exc:
+                # Timeouts MUST be retryable so they can back off / fall through to fallback model.
+                last_error = f"timeout:{type(exc).__name__}"
+                last_retryable = True
+            except ValueError as exc:
+                return None, True, f"invalid_json:{exc}"
+            except httpx.HTTPError as exc:
+                last_error = f"http_error:{type(exc).__name__}"
+                last_retryable = True
+
+            if attempt < attempts - 1 and last_retryable and backoff_base_seconds > 0:
+                delay = backoff_base_seconds * (2 ** attempt)
+                await asyncio.sleep(delay)
+
+        return None, last_retryable, last_error
+
+    data, retryable, err = await _send_once(messages)
+    if data is None:
+        return None, retryable, err
+
+    raw_content = _extract_message_text(data)
     if not raw_content:
         return None, True, "empty_message_content"
 
     cleaned_json = _strip_markdown_fences(raw_content)
     try:
-        parsed = VisionLabelExtraction.model_validate_json(cleaned_json)
-    except Exception as exc:
-        return None, True, f"schema_validation:{exc}"
+        parsed_obj = json.loads(cleaned_json)
+        if repair_validator is not None:
+            return repair_validator(parsed_obj), False, None
+        return parsed_obj, False, None
+    except Exception as first_exc:
+        # Attempt 1 JSON repair call on the same model before failing over.
+        repair_msgs = [
+            {"role": "system", "content": JSON_REPAIR_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": build_json_repair_user_prompt(raw_content, str(first_exc)),
+            },
+        ]
+        repair_data, rep_retryable, rep_err = await _send_once(repair_msgs)
+        if repair_data is None:
+            return None, True, rep_err or f"schema_validation:{first_exc}"
+        repair_content = _extract_message_text(repair_data)
+        if not repair_content:
+            return None, True, f"repair_empty:{first_exc}"
+        try:
+            repaired_obj = json.loads(_strip_markdown_fences(repair_content))
+            if repair_validator is not None:
+                return repair_validator(repaired_obj), False, None
+            return repaired_obj, False, None
+        except Exception as repair_exc:
+            return None, True, f"schema_validation:{repair_exc}"
 
-    has_signal = bool(
-        build_vision_ocr_text(parsed)
-        or parsed.product_name
-        or parsed.brand
-        or parsed.ingredients
+
+async def _run_two_pass_vision_model_async(
+    *,
+    endpoint: str,
+    api_key: str,
+    model: str,
+    image_urls: list[str],
+    image_hash: str,
+    panel_index: int,
+    timeout_seconds: float,
+    max_retries: int,
+    backoff_base_seconds: float,
+    require_provider_params: bool,
+) -> tuple[Optional[ProductExtractionResult], bool, Optional[str], Optional[dict[str, Any]]]:
+    """Run Pass 1 (verbatim transcription) then Pass 2 (transcription-only structuring) on one model."""
+    pass1_content: list[dict[str, Any]] = [
+        {"type": "text", "text": PASS1_TRANSCRIPTION_USER_PROMPT}
+    ]
+    for url in image_urls:
+        pass1_content.append({"type": "image_url", "image_url": {"url": url}})
+
+    pass1_messages = [
+        {"role": "system", "content": PASS1_TRANSCRIPTION_SYSTEM_PROMPT},
+        {"role": "user", "content": pass1_content},
+    ]
+
+    transcription, retryable, err = await _post_openrouter_json_with_retry_async(
+        endpoint=endpoint,
+        api_key=api_key,
+        model=model,
+        messages=pass1_messages,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        require_provider_params=require_provider_params,
+        repair_validator=lambda obj: LabelRegionTranscription.model_validate(obj),
     )
-    if not has_signal:
-        return None, True, "empty_extraction"
-    return parsed, False, None
+    if transcription is None:
+        return None, retryable, err, None
+
+    if not transcription.image_quality_ok:
+        return None, False, "retake_photo", _build_retake_payload(transcription)
+
+    transcribed_text = _transcription_to_ocr_text(transcription)
+    if not transcribed_text:
+        if transcription.unusable_reasons:
+            return None, False, "retake_photo", _build_retake_payload(transcription)
+        return None, True, "empty_extraction", None
+
+    # Pass 2: Convert ONLY Pass 1 transcription into structured JSON (no image, no external knowledge).
+    transcription_json = transcription.model_dump_json(exclude_none=False)
+    pass2_messages = [
+        {"role": "system", "content": PASS2_STRUCTURING_SYSTEM_PROMPT},
+        {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
+    ]
+
+    structured, p2_retryable, p2_err = await _post_openrouter_json_with_retry_async(
+        endpoint=endpoint,
+        api_key=api_key,
+        model=model,
+        messages=pass2_messages,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        require_provider_params=require_provider_params,
+        repair_validator=lambda obj: _parse_pass2_dict(
+            obj,
+            panel_index=panel_index,
+            transcription=transcription,
+            image_hash=image_hash,
+            model_used=model,
+        ),
+    )
+    if structured is None:
+        return None, p2_retryable, p2_err, None
+
+    return structured, False, None, None
 
 
 async def extract_label_with_openrouter_vision_async(
     image_bytes: bytes,
     *,
     api_key: Optional[str] = None,
-    model: str = "google/gemma-4-26b-a4b-it:free",
-    fallback_model: str = "openrouter/free",
-    base_url: str = "https://openrouter.ai/api/v1",
-    primary_timeout: float = 14.0,
-    fallback_timeout: float = 12.0,
+    model: str = _DEFAULT_PRIMARY_MODEL,
+    fallback_model: Optional[str] = _DEFAULT_FALLBACK_MODEL,
+    base_url: str = _DEFAULT_BASE_URL,
+    primary_timeout: float = 18.0,
+    fallback_timeout: float = 15.0,
+    max_retries: int = 2,
+    backoff_base_seconds: float = 0.75,
+    require_provider_params: bool = True,
+    panel_index: int = 0,
+    use_cache: bool = True,
+    cache_ttl_seconds: int = 3600,
+    cache_max_size: int = 256,
 ) -> VisionExtractionOutcome:
-    """Extract label fields directly via OpenRouter Vision with retry on openrouter/free."""
+    """Two-pass OpenRouter Vision extraction with caching, backoff, repair retry, and fallback."""
     if not image_bytes:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
     if not api_key or not api_key.strip():
         return VisionExtractionOutcome(extraction=None, model_used=None, error="missing_api_key")
 
-    import asyncio
+    primary_model = (model or _DEFAULT_PRIMARY_MODEL).strip()
+    alt_model = (fallback_model or "").strip()
+    image_hash = compute_image_hash(image_bytes)
+    cache_key = f"{image_hash}:{primary_model}:{alt_model}"
+
+    if use_cache:
+        cached = _VISION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    from safescan_engines.ocr.preprocess import prepare_vision_images
 
     try:
-        data_url = await asyncio.to_thread(encode_image_for_vision, image_bytes)
+        image_urls = await asyncio.to_thread(prepare_vision_images, image_bytes)
     except Exception as exc:
         return VisionExtractionOutcome(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
         )
 
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
-    primary_model = (model or "google/gemma-4-26b-a4b-it:free").strip()
 
-    parsed, retryable, error_reason = await _call_vision_model_async(
+    structured, retryable, error_reason, retake_payload = await _run_two_pass_vision_model_async(
         endpoint=endpoint,
         api_key=api_key,
         model=primary_model,
-        data_url=data_url,
+        image_urls=image_urls,
+        image_hash=image_hash,
+        panel_index=panel_index,
         timeout_seconds=primary_timeout,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        require_provider_params=require_provider_params,
     )
-    if parsed is not None:
+
+    if retake_payload is not None:
         return VisionExtractionOutcome(
-            extraction=parsed,
+            extraction=None,
+            structured_extraction=None,
+            model_used=primary_model,
+            retried_fallback_model=False,
+            error="retake_photo",
+            retake_photo=retake_payload,
+        )
+
+    low_confidence = structured is not None and _is_low_confidence_extraction(structured)
+    if structured is not None and not low_confidence:
+        outcome = VisionExtractionOutcome(
+            extraction=product_extraction_to_vision_extraction(structured),
+            structured_extraction=structured,
             model_used=primary_model,
             retried_fallback_model=False,
         )
+        if use_cache:
+            _VISION_CACHE.set(
+                cache_key,
+                outcome,
+                ttl_seconds=cache_ttl_seconds,
+                max_size=cache_max_size,
+            )
+        return outcome
 
-    logger.warning(
-        "OpenRouter Vision primary model=%s failed (%s, retryable=%s)",
-        primary_model,
-        error_reason,
-        retryable,
+    should_try_fallback = bool(alt_model and alt_model != primary_model) and (
+        retryable or low_confidence or error_reason == "empty_extraction"
     )
+    if structured is None:
+        logger.warning(
+            "OpenRouter Vision primary model=%s failed (%s, retryable=%s)",
+            primary_model,
+            error_reason,
+            retryable,
+        )
+    elif low_confidence:
+        logger.info(
+            "OpenRouter Vision primary model=%s returned low-confidence extraction; trying fallback=%s",
+            primary_model,
+            alt_model,
+        )
 
-    alt_model = (fallback_model or "openrouter/free").strip()
-    if retryable and alt_model and alt_model != primary_model:
-        parsed_alt, _, alt_error = await _call_vision_model_async(
+    if should_try_fallback:
+        alt_structured, _, alt_error, alt_retake = await _run_two_pass_vision_model_async(
             endpoint=endpoint,
             api_key=api_key,
             model=alt_model,
-            data_url=data_url,
+            image_urls=image_urls,
+            image_hash=image_hash,
+            panel_index=panel_index,
             timeout_seconds=fallback_timeout,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            require_provider_params=require_provider_params,
         )
-        if parsed_alt is not None:
+        if alt_retake is not None:
             return VisionExtractionOutcome(
-                extraction=parsed_alt,
+                extraction=None,
+                structured_extraction=None,
+                model_used=alt_model,
+                retried_fallback_model=True,
+                error="retake_photo",
+                retake_photo=alt_retake,
+            )
+        if alt_structured is not None and not _is_low_confidence_extraction(alt_structured):
+            outcome = VisionExtractionOutcome(
+                extraction=product_extraction_to_vision_extraction(alt_structured),
+                structured_extraction=alt_structured,
                 model_used=alt_model,
                 retried_fallback_model=True,
             )
+            if use_cache:
+                _VISION_CACHE.set(
+                    cache_key,
+                    outcome,
+                    ttl_seconds=cache_ttl_seconds,
+                    max_size=cache_max_size,
+                )
+            return outcome
+
+        # If primary yielded a low-confidence result and fallback failed/was also empty, keep primary.
+        if structured is not None:
+            outcome = VisionExtractionOutcome(
+                extraction=product_extraction_to_vision_extraction(structured),
+                structured_extraction=structured,
+                model_used=primary_model,
+                retried_fallback_model=True,
+            )
+            if use_cache:
+                _VISION_CACHE.set(
+                    cache_key,
+                    outcome,
+                    ttl_seconds=cache_ttl_seconds,
+                    max_size=cache_max_size,
+                )
+            return outcome
+
         logger.warning(
             "OpenRouter Vision fallback model=%s failed (%s)",
             alt_model,
@@ -671,6 +1435,22 @@ async def extract_label_with_openrouter_vision_async(
             retried_fallback_model=True,
             error=alt_error or error_reason,
         )
+
+    if structured is not None:
+        outcome = VisionExtractionOutcome(
+            extraction=product_extraction_to_vision_extraction(structured),
+            structured_extraction=structured,
+            model_used=primary_model,
+            retried_fallback_model=False,
+        )
+        if use_cache:
+            _VISION_CACHE.set(
+                cache_key,
+                outcome,
+                ttl_seconds=cache_ttl_seconds,
+                max_size=cache_max_size,
+            )
+        return outcome
 
     return VisionExtractionOutcome(
         extraction=None,

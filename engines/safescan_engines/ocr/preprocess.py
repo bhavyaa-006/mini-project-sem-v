@@ -1,5 +1,7 @@
+import base64
 from io import BytesIO
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -11,6 +13,127 @@ except ImportError as exc:
     raise ImportError(
         "OpenCV is required for OCR preprocessing. Install with pip install -e '.[ocr]'"
     ) from exc
+
+
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def has_supported_image_magic(raw_bytes: bytes) -> bool:
+    """Verify JPEG, PNG, or WebP magic bytes before decoding or writing to disk."""
+    if not raw_bytes or len(raw_bytes) < 12:
+        return False
+    if raw_bytes.startswith(_JPEG_MAGIC) or raw_bytes.startswith(_PNG_MAGIC):
+        return True
+    if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def validate_image_upload(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+) -> tuple[bool, Optional[str], Optional[tuple[int, int]]]:
+    """Validate upload emptiness, byte size, magic header, and PIL image integrity."""
+    from PIL import Image, ImageOps
+
+    if not raw_bytes:
+        return False, "Uploaded image is empty", None
+    if len(raw_bytes) > max_bytes:
+        max_mb = max(1, round(max_bytes / (1024 * 1024)))
+        return False, f"Uploaded image exceeds {max_mb} MB limit", None
+    if not has_supported_image_magic(raw_bytes):
+        return (
+            False,
+            "Unsupported or invalid image format (allowed: JPEG, PNG, WebP)",
+            None,
+        )
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            img.verify()
+        with Image.open(BytesIO(raw_bytes)) as img:
+            oriented = ImageOps.exif_transpose(img)
+            width, height = oriented.size
+            oriented.load()
+        if width < 16 or height < 16:
+            return False, "Uploaded image dimensions are too small", None
+        return True, None, (width, height)
+    except Exception:
+        return False, "Corrupted or unreadable image file", None
+
+
+def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 90) -> str:
+    buffer = BytesIO()
+    pil_rgb.save(buffer, format="JPEG", quality=quality, optimize=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def prepare_vision_images(
+    image_bytes: bytes,
+    *,
+    full_max_side: int = 1600,
+    tile_min_side: int = 1024,
+    tile_threshold: int = 900,
+    jpeg_quality: int = 90,
+) -> list[str]:
+    """EXIF-orient, resize full panel cleanly, and emit upscaled overlapping tiles for dense labels."""
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(image_bytes)) as image:
+        oriented = ImageOps.exif_transpose(image).convert("RGB")
+
+    width, height = oriented.size
+    longest = max(width, height)
+
+    full_img = oriented
+    if longest > full_max_side:
+        scale = full_max_side / float(longest)
+        full_img = oriented.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    elif longest < 640:
+        scale = min(1.5, 640 / float(max(1, longest)))
+        if scale > 1.05:
+            full_img = oriented.resize(
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+    urls = [_pil_to_jpeg_data_url(full_img, quality=jpeg_quality)]
+
+    if longest >= tile_threshold:
+        # Split along the longer axis into 2 overlapping halves (60% each) to preserve dense text lines.
+        if height >= width:
+            split_hi = int(round(height * 0.60))
+            split_lo = int(round(height * 0.40))
+            boxes = [(0, 0, width, split_hi), (0, split_lo, width, height)]
+        else:
+            split_hi = int(round(width * 0.60))
+            split_lo = int(round(width * 0.40))
+            boxes = [(0, 0, split_hi, height), (split_lo, 0, width, height)]
+
+        for box in boxes:
+            crop = oriented.crop(box)
+            cw, ch = crop.size
+            c_long = max(cw, ch)
+            if c_long < tile_min_side:
+                up_scale = min(1.5, tile_min_side / float(max(1, c_long)))
+                crop = crop.resize(
+                    (max(1, round(cw * up_scale)), max(1, round(ch * up_scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            elif c_long > full_max_side:
+                down_scale = full_max_side / float(c_long)
+                crop = crop.resize(
+                    (max(1, round(cw * down_scale)), max(1, round(ch * down_scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            urls.append(_pil_to_jpeg_data_url(crop, quality=jpeg_quality))
+
+    return urls
 
 
 def load_pil_image(

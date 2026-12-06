@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from safescan_engines.classifier import classify_product_type, to_internal_category
+from safescan_engines.legal_metrology.validators import validate_barcode_query_format
 from app.api.deps import get_db, get_current_user
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
@@ -31,7 +32,10 @@ async def analyze(
     """Full product analysis: health scoring + legal metrology."""
     requested_category = normalize_category_value(payload.category) or "auto"
     if payload.barcode:
-        product = await get_or_fetch_product(db, payload.barcode, requested_category)
+        cleaned_barcode, ok, err = validate_barcode_query_format(payload.barcode)
+        if not ok or not cleaned_barcode:
+            raise HTTPException(status_code=422, detail=err or "Invalid barcode format")
+        product = await get_or_fetch_product(db, cleaned_barcode, requested_category)
         if not product:
             fallback_cat = to_internal_category(
                 classify_product_type(
@@ -43,7 +47,7 @@ async def analyze(
                 )
             ) or "food"
             product = Product(
-                barcode=payload.barcode,
+                barcode=cleaned_barcode,
                 name=payload.product_name or "Unknown Product",
                 category=fallback_cat,
                 ingredients_text=payload.ocr_text,

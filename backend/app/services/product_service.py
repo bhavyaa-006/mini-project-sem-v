@@ -131,8 +131,14 @@ async def _enrich_with_web_search(
     return web_extraction_to_off_payload(extraction, barcode=barcode)
 
 
-async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto") -> Optional[Product]:
-    """Return cached product, correcting stale classification and running full Tier 1+2 waterfall."""
+async def get_or_fetch_product(
+    db: Session,
+    barcode: str,
+    category: str = "auto",
+    *,
+    enable_web_lookup: bool = True,
+) -> Optional[Product]:
+    """Return cached product, correcting stale classification and running Tier 1 (+ optional Tier 2) waterfall."""
     # 1. Try DB cache first — re-classify and enrich if stale, misclassified, or missing fields.
     product = db.query(Product).filter(Product.barcode == barcode).first()
     if product:
@@ -151,7 +157,8 @@ async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto"
         missing_ingredients = not bool((product.ingredients_text or "").strip())
         cache_needs_refresh = product_data_needs_refresh(cached_data, category=category)
         needs_web_cache_bypass = (
-            not cached_data.get(WEB_ENRICHED_KEY)
+            enable_web_lookup
+            and not cached_data.get(WEB_ENRICHED_KEY)
             and bool(settings.OPENROUTER_API_KEY)
             and needs_web_enrichment(cached_record, reclassified_type)
         )
@@ -165,7 +172,7 @@ async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto"
             candidate = merge_product_data(cached_record, fetched) if fetched else dict(cached_record)
             candidate_type = classify_product_type(candidate)
             web_ran = False
-            if needs_web_enrichment(candidate, candidate_type):
+            if enable_web_lookup and needs_web_enrichment(candidate, candidate_type):
                 web_ran = bool(settings.OPENROUTER_API_KEY)
                 web_payload = await _enrich_with_web_search(barcode, candidate)
                 if web_payload:
@@ -214,7 +221,7 @@ async def get_or_fetch_product(db: Session, barcode: str, category: str = "auto"
     # 3. Tier 2 Open-Web Product Search whenever DB result is missing or incomplete
     probed_type = classify_product_type(raw) if raw else None
     web_ran = False
-    if needs_web_enrichment(raw, probed_type):
+    if enable_web_lookup and needs_web_enrichment(raw, probed_type):
         web_ran = bool(settings.OPENROUTER_API_KEY)
         web_payload = await _enrich_with_web_search(barcode, raw)
         if web_payload:

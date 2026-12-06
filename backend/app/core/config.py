@@ -26,8 +26,19 @@ class Settings(BaseSettings):
     # Optional OpenRouter API (for Vision-Direct & Legal Metrology OCR structuring)
     OPENROUTER_API_KEY: Optional[str] = None
     OPENROUTER_MODEL: str = "google/gemma-4-26b-a4b-it:free"
-    OPENROUTER_FALLBACK_MODEL: str = "openrouter/free"
+    OPENROUTER_FALLBACK_MODEL: Optional[str] = "google/gemma-4-31b-it:free"
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_PRIMARY_TIMEOUT_SECONDS: float = 18.0
+    OPENROUTER_FALLBACK_TIMEOUT_SECONDS: float = 15.0
+    OPENROUTER_MAX_RETRIES: int = 2
+    OPENROUTER_BACKOFF_BASE_SECONDS: float = 0.75
+    OPENROUTER_REQUIRE_PROVIDER_PARAMS: bool = True
+
+    # Vision cache & scan upload guardrails
+    VISION_CACHE_TTL_SECONDS: int = 3600
+    VISION_CACHE_MAX_SIZE: int = 256
+    SCAN_USER_RATE_LIMIT_PER_MINUTE: int = 12
+    SCAN_MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
 
     # Optional Web Search Providers (Tier 2 fallback before zero-key ddgs)
     TAVILY_API_KEY: Optional[str] = None

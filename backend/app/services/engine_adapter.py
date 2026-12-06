@@ -33,9 +33,11 @@ from safescan_engines.legal_metrology.ai_parser import (
     VisionLabelExtraction,
     build_vision_ocr_text,
     extract_label_with_openrouter_vision_async,
+    merge_product_extractions,
     merge_vision_extractions,
     parse_ocr_text_with_openrouter,
     parse_ocr_text_with_openrouter_async,
+    product_extraction_to_vision_extraction,
 )
 from safescan_engines.legal_metrology.compliance import (
     evaluate_legal_metrology,
@@ -61,6 +63,7 @@ from safescan_engines.schemas import (
     NutriGrade,
     NutrientProfile,
     ProductDomain,
+    ProductExtractionResult,
     SeverityTier,
 )
 from safescan_engines.summary.rule_based_summary import generate_rule_based_highlights
@@ -1996,6 +1999,51 @@ def extract_existing_legal_fields(
     return legal_values
 
 
+def _apply_structured_extraction_fields(
+    response: ProductAnalysisResponse,
+    structured: Optional[ProductExtractionResult],
+    product: Optional[Product] = None,
+) -> ProductAnalysisResponse:
+    """Attach structured Vision extraction, conflicts, and per-field provenance to response."""
+    if structured is None:
+        return response
+
+    field_sources = dict(structured.field_sources)
+    if product is not None:
+        off_source = _off_text(product.off_data, "_safescan_source") or (
+            "open_beauty_facts" if response.category == "cosmetic" else "open_food_facts"
+        )
+        if not field_sources.get("product_name") and response.name:
+            field_sources["product_name"] = off_source
+        if not field_sources.get("brand") and response.brand:
+            field_sources["brand"] = off_source
+        if not field_sources.get("ingredients") and response.ingredients_list:
+            field_sources["ingredients"] = off_source
+        if not field_sources.get("nutrition_per_100g") and response.nutrition_facts:
+            field_sources["nutrition_per_100g"] = off_source
+        for check in response.legal_metrology.checks:
+            if check.field and check.extracted_value and check.field not in field_sources:
+                if check.source:
+                    field_sources[check.field] = check.source
+
+    return response.model_copy(
+        update={
+            "barcode": response.barcode or structured.barcode.value,
+            "sub_category": structured.sub_category.value,
+            "variant": structured.variant.value,
+            "allergens": list(structured.allergens.value or []),
+            "claims": list(structured.claims.value or []),
+            "warnings": list(structured.warnings.value or []),
+            "nutrition_per_serving": dict(structured.nutrition_per_serving.value or {}),
+            "serving_size": structured.serving_size.value,
+            "veg_non_veg_mark": structured.veg_non_veg_mark.value,
+            "extraction": structured,
+            "extraction_conflicts": list(structured.conflicts),
+            "field_sources": field_sources,
+        }
+    )
+
+
 class EngineAdapter:
     def analyze_unidentified_label(
         self,
@@ -2005,6 +2053,7 @@ class EngineAdapter:
         product: Optional[Product] = None,
         timings: Optional[dict[str, float]] = None,
         precomputed_ai_fields: Any = AI_UNSET,
+        structured_extraction: Optional[ProductExtractionResult] = None,
         db: Optional[Session] = None,
         category_hint: Optional[str] = None,
     ) -> ProductAnalysisResponse:
@@ -2204,10 +2253,10 @@ class EngineAdapter:
             ingredients_count=len(ingredients_list),
         )
         tier = _rating_tier(effective_score) if effective_score is not None else None
-        return ProductAnalysisResponse(
+        resp = ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
-            barcode=None,
+            barcode=structured_extraction.barcode.value if structured_extraction else None,
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
             category=effective_category,
@@ -2241,6 +2290,7 @@ class EngineAdapter:
             pack_verified=False,
             nutrition_facts=merged_nutrition,
         )
+        return _apply_structured_extraction_fields(resp, structured_extraction, product)
 
     def analyze_product(
         self,
@@ -2254,6 +2304,7 @@ class EngineAdapter:
         user_skin_type: Optional[str] = None,
         timings: Optional[dict[str, float]] = None,
         precomputed_ai_fields: Any = AI_UNSET,
+        structured_extraction: Optional[ProductExtractionResult] = None,
     ) -> ProductAnalysisResponse:
         ingredients_text = _ingredients_for_analysis(product, ocr_text)
         ingredient_list = split_ingredients(ingredients_text)
@@ -2265,6 +2316,7 @@ class EngineAdapter:
                 product=product,
                 timings=timings,
                 precomputed_ai_fields=precomputed_ai_fields,
+                structured_extraction=structured_extraction,
             ).model_copy(update={
                 "id": str(product.id),
                 "name": _product_name(product),
@@ -2485,7 +2537,7 @@ class EngineAdapter:
             )
         tier = _rating_tier(effective_score)
         resolved_category = _product_category(product)
-        return ProductAnalysisResponse(
+        resp = ProductAnalysisResponse(
             scan_id=scan_id,
             id=str(product.id),
             barcode=product.barcode,
@@ -2517,6 +2569,7 @@ class EngineAdapter:
             source=_off_text(product.off_data, "_safescan_source"),
             source_urls=_off_list(product.off_data, "_safescan_source_urls"),
         )
+        return _apply_structured_extraction_fields(resp, structured_extraction, product)
 
 
 def _rating_tier(score: float) -> str:

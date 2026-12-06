@@ -1,9 +1,18 @@
 import uuid
 import asyncio
+from io import BytesIO
 import json
+
+from PIL import Image
 
 from app.models.product import Product
 from app.services.product_service import get_or_fetch_product
+
+
+def _tiny_png() -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (32, 32), "white").save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _register_and_login(client):
@@ -38,7 +47,7 @@ def test_barcode_analysis_persists_and_reuses_scan(client, monkeypatch, tmp_path
     monkeypatch.setattr("app.services.report_service.REPORTS_DIR", str(tmp_path))
     headers = _register_and_login(client)
 
-    request = {"barcode": "phase3-12345", "category": "food"}
+    request = {"barcode": "8900000031234", "category": "food"}
     first = client.post("/api/v1/analyze/", json=request, headers=headers)
     assert first.status_code == 200
     first_body = first.json()
@@ -49,9 +58,9 @@ def test_barcode_analysis_persists_and_reuses_scan(client, monkeypatch, tmp_path
     second = client.post("/api/v1/analyze/", json=request, headers=headers)
     assert second.status_code == 200
     assert second.json()["scan_id"] == scan_id
-    assert calls == [("phase3-12345", "food")]
+    assert calls == [("8900000031234", "food")]
 
-    lookup = client.get("/api/v1/products/phase3-12345", headers=headers)
+    lookup = client.get("/api/v1/products/8900000031234", headers=headers)
     assert lookup.status_code == 200
     assert lookup.json()["barcode"] == request["barcode"]
     assert len(calls) == 1
@@ -86,7 +95,7 @@ def test_scan_upload_persists_scan_and_result(client, monkeypatch, tmp_path):
     response = client.post(
         "/api/v1/scan/upload",
         headers=headers,
-        files={"file": ("label.png", b"test-image", "image/png")},
+        files={"file": ("label.png", _tiny_png(), "image/png")},
     )
     assert response.status_code == 200
     scan_id = response.json()["scan_id"]
@@ -113,7 +122,7 @@ def test_data_side_upload_updates_existing_scan(client, monkeypatch, tmp_path):
     headers = _register_and_login(client)
     analyzed = client.post(
         "/api/v1/analyze/",
-        json={"barcode": "merge-12345", "category": "food"},
+        json={"barcode": "8900000041234", "category": "food"},
         headers=headers,
     )
     assert analyzed.status_code == 200
@@ -128,8 +137,8 @@ def test_data_side_upload_updates_existing_scan(client, monkeypatch, tmp_path):
     merged = client.post(
         "/api/v1/scan/upload",
         headers=headers,
-        data={"scan_id": original["scan_id"], "barcode": "merge-12345"},
-        files={"file": ("back.png", b"back-label", "image/png")},
+        data={"scan_id": original["scan_id"], "barcode": "8900000041234"},
+        files={"file": ("back.png", _tiny_png(), "image/png")},
     )
     assert merged.status_code == 200
     assert merged.json()["scan_id"] == original["scan_id"]
@@ -201,7 +210,7 @@ def test_manual_legal_confirmation_persists_on_existing_scan(client, monkeypatch
     headers = _register_and_login(client)
     analyzed = client.post(
         "/api/v1/analyze/",
-        json={"barcode": "confirm-12345", "category": "food"},
+        json={"barcode": "8900000061234", "category": "food"},
         headers=headers,
     )
     assert analyzed.status_code == 200
@@ -297,7 +306,7 @@ def test_multiline_dot_matrix_ocr_priority_merge_and_scan_id_persistence(
         "/api/v1/scan/upload",
         headers=headers,
         data={"scan_id": scan_id, "barcode": "8901234500001"},
-        files={"file": ("back.png", b"inkjet-image", "image/png")},
+        files={"file": ("back.png", _tiny_png(), "image/png")},
     )
     assert uploaded.status_code == 200
     merged_legal = uploaded.json()["legal_metrology"]

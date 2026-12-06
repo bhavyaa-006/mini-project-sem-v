@@ -89,10 +89,12 @@ def test_upload_without_identity_returns_unavailable_fields(
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
     email, headers = _register_and_login(client)
 
+    buf = BytesIO()
+    Image.new("RGB", (32, 32), "white").save(buf, format="JPEG")
     response = client.post(
         "/api/v1/scan/upload",
         headers=headers,
-        files={"file": ("label.jpg", b"mock image bytes", "image/jpeg")},
+        files={"file": ("label.jpg", buf.getvalue(), "image/jpeg")},
     )
 
     assert response.status_code == 200, response.text

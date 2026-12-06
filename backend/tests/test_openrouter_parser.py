@@ -1,15 +1,24 @@
 """Unit and integration tests for OpenRouter Legal Metrology OCR text structuring."""
 
+from io import BytesIO
 import json
 import uuid
 
 import httpx
+from PIL import Image
 
 from safescan_engines.legal_metrology.ai_parser import (
     ParsedLegalMetrologyFields,
+    get_vision_cache,
     parse_ocr_text_with_openrouter,
 )
 from app.core.config import settings
+
+
+def _tiny_png() -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (32, 32), "white").save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatch):
@@ -187,7 +196,7 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
         "/api/v1/scan/upload",
         headers=headers,
         data={"scan_id": scan_id, "barcode": "8909999000011"},
-        files={"file": ("label1.png", b"img-bytes", "image/png")},
+        files={"file": ("label1.png", _tiny_png(), "image/png")},
     )
     assert fallback_resp.status_code == 200
     assert called == []
@@ -226,7 +235,7 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
         "/api/v1/scan/upload",
         headers=headers,
         data={"scan_id": scan_id, "barcode": "8909999000011"},
-        files={"file": ("label2.png", b"img-bytes", "image/png")},
+        files={"file": ("label2.png", _tiny_png(), "image/png")},
     )
     assert ai_resp.status_code == 200
     ai_legal = ai_resp.json()["legal_metrology"]
@@ -261,7 +270,7 @@ def test_scan_upload_returns_422_when_ocr_text_is_empty(
     resp = client.post(
         "/api/v1/scan/upload",
         headers=headers,
-        files={"file": ("blank.png", b"blank-bytes", "image/png")},
+        files={"file": ("blank.png", _tiny_png(), "image/png")},
     )
     assert resp.status_code == 422
     assert resp.json()["detail"] == "Could not read text from image — try closer lighting"
@@ -298,7 +307,7 @@ def test_scan_upload_falls_back_to_barcode_when_scan_id_omitted(
         "/api/v1/scan/upload",
         headers=headers,
         data={"barcode": "8901111222233"},
-        files={"file": ("back.png", b"label-bytes", "image/png")},
+        files={"file": ("back.png", _tiny_png(), "image/png")},
     )
     assert uploaded.status_code == 200
     body = uploaded.json()
@@ -332,7 +341,7 @@ def test_scan_upload_falls_back_cleanly_when_openrouter_times_out(
     resp = client.post(
         "/api/v1/scan/upload",
         headers=headers,
-        files={"file": ("timeout.png", b"img-bytes", "image/png")},
+        files={"file": ("timeout.png", _tiny_png(), "image/png")},
     )
     assert resp.status_code == 200, resp.text
     legal = resp.json()["legal_metrology"]
@@ -349,54 +358,27 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
         extract_label_with_openrouter_vision_async,
     )
 
+    get_vision_cache().clear()
     img = Image.new("RGB", (2000, 1000), "white")
     buf = BytesIO()
     img.save(buf, format="PNG")
     raw_bytes = buf.getvalue()
 
-    captured = {}
+    captured_calls = []
 
     class FakeResp:
-        status_code = 200
+        def __init__(self, payload: dict):
+            self._payload = payload
 
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "product_name": "Roasted Masala Oats",
-                                    "brand": "NutriBite",
-                                    "category": "food",
-                                    "mrp": "₹85.00",
-                                    "net_quantity": "200 g",
-                                    "manufacture_date": "10/2026",
-                                    "expiry_date": "09/2027",
-                                    "batch_number": "NB42",
-                                    "manufacturer_name": "NutriBite Foods Pvt Ltd",
-                                    "manufacturer_address": "Whitefield, Bengaluru 560066",
-                                    "consumer_care_details": "1800-222-3333",
-                                    "country_of_origin": "India",
-                                    "fssai_license_number": "10012011000555",
-                                    "cdsco_license_number": None,
-                                    "ingredients": ["Oats", "Edible Salt", "Spices"],
-                                    "allergens": ["Gluten"],
-                                    "nutrition_facts": {"energy_kcal": 380, "protein_g": 11.5},
-                                    "raw_ocr_text": "Roasted Masala Oats\nMRP Rs 85.00\nNet Wt 200 g",
-                                }
-                            )
-                        }
-                    }
-                ]
-            }
+            return {"choices": [{"message": {"content": json.dumps(self._payload)}}]}
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
-            captured["timeout"] = kwargs.get("timeout")
+            self.timeout = kwargs.get("timeout")
 
         async def __aenter__(self):
             return self
@@ -405,10 +387,45 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
             return False
 
         async def post(self, url, headers=None, json=None):
-            captured["url"] = url
-            captured["headers"] = headers
-            captured["body"] = json
-            return FakeResp()
+            captured_calls.append({"url": url, "headers": headers, "body": json, "timeout": self.timeout})
+            if len(captured_calls) == 1:
+                return FakeResp(
+                    {
+                        "front_panel": "NutriBite Roasted Masala Oats",
+                        "ingredients": "Ingredients: Oats, Edible Salt, Spices. Allergens: Gluten",
+                        "nutrition_facts": "Per 100g: Energy 380 kcal, Protein 11.5 g",
+                        "legal_block": (
+                            "MRP Rs 85.00 Net Wt 200 g MFD 10/2026 EXP 09/2027 "
+                            "Batch NB42 Mfd by NutriBite Foods Pvt Ltd Whitefield Bengaluru 560066 "
+                            "Customer Care 1800-222-3333 Country of Origin: India FSSAI 10012011000555"
+                        ),
+                        "barcode_area": None,
+                        "other": None,
+                        "image_quality_ok": True,
+                        "unusable_reasons": [],
+                        "quality_notes": None,
+                    }
+                )
+            return FakeResp(
+                {
+                    "product_name": {"value": "Roasted Masala Oats", "confidence": "high", "region": "front_panel"},
+                    "brand": {"value": "NutriBite", "confidence": "high", "region": "front_panel"},
+                    "category": {"value": "food", "confidence": "high", "region": "front_panel"},
+                    "mrp": {"value": "₹85.00", "confidence": "high", "region": "legal_block"},
+                    "net_quantity": {"value": "200 g", "confidence": "high", "region": "legal_block"},
+                    "manufacture_date": {"value": "10/2026", "confidence": "high", "region": "legal_block"},
+                    "expiry_date": {"value": "09/2027", "confidence": "high", "region": "legal_block"},
+                    "batch_number": {"value": "NB42", "confidence": "high", "region": "legal_block"},
+                    "manufacturer_name": {"value": "NutriBite Foods Pvt Ltd", "confidence": "high", "region": "legal_block"},
+                    "manufacturer_address": {"value": "Whitefield, Bengaluru 560066", "confidence": "high", "region": "legal_block"},
+                    "consumer_care_details": {"value": "1800-222-3333", "confidence": "high", "region": "legal_block"},
+                    "country_of_origin": {"value": "India", "confidence": "high", "region": "legal_block"},
+                    "fssai_license_number": {"value": "10012011000555", "confidence": "high", "region": "legal_block"},
+                    "ingredients": {"value": ["Oats", "Edible Salt", "Spices"], "confidence": "high", "region": "ingredients"},
+                    "allergens": {"value": ["Gluten"], "confidence": "high", "region": "ingredients"},
+                    "nutrition_per_100g": {"value": {"energy_kcal": 380, "protein_g": 11.5}, "confidence": "high", "region": "nutrition_facts"},
+                }
+            )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
@@ -417,17 +434,24 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
             raw_bytes,
             api_key="sk-or-v1-test",
             model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="openrouter/free",
+            fallback_model="google/gemma-4-31b-it:free",
+            primary_timeout=18.0,
+            fallback_timeout=15.0,
+            use_cache=False,
         )
     )
     assert outcome.model_used == "google/gemma-4-26b-a4b-it:free"
     assert outcome.retried_fallback_model is False
     assert isinstance(outcome.extraction, VisionLabelExtraction)
-    assert captured["timeout"] == 14.0
-    assert captured["headers"]["X-Title"] == "SafeScan"
-    user_content = captured["body"]["messages"][1]["content"]
-    image_url = user_content[1]["image_url"]["url"]
-    assert image_url.startswith("data:image/jpeg;base64,")
+    assert len(captured_calls) == 2
+    assert captured_calls[0]["timeout"] == 18.0
+    assert captured_calls[0]["headers"]["X-Title"] == "SafeScan"
+    assert captured_calls[0]["body"]["provider"] == {"require_parameters": True}
+    # 2000x1000 image emits full image + 2 overlapping tiles
+    user_content = captured_calls[0]["body"]["messages"][1]["content"]
+    image_items = [item for item in user_content if item["type"] == "image_url"]
+    assert len(image_items) == 3
+    assert all(item["image_url"]["url"].startswith("data:image/jpeg;base64,") for item in image_items)
     assert outcome.extraction.product_name == "Roasted Masala Oats"
     assert outcome.extraction.ingredients == ["Oats", "Edible Salt", "Spices"]
     assert outcome.extraction.nutrition_facts["energy_kcal"] == 380.0
@@ -441,11 +465,18 @@ def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
         extract_label_with_openrouter_vision_async,
     )
 
+    get_vision_cache().clear()
     img = Image.new("RGB", (600, 400), "white")
     buf = BytesIO()
     img.save(buf, format="JPEG")
 
     calls = []
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -464,20 +495,24 @@ def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
                 resp = httpx.Response(429, request=req)
                 raise httpx.HTTPStatusError("rate limited", request=req, response=resp)
 
+            payload = (
+                {
+                    "legal_block": "MRP Rs 40.00 Net Wt 100 g",
+                    "image_quality_ok": True,
+                }
+                if len(calls) == 4
+                else {
+                    "mrp": {"value": "₹40.00", "confidence": "high", "region": "legal_block"},
+                    "net_quantity": {"value": "100 g", "confidence": "high", "region": "legal_block"},
+                }
+            )
+
             class OkResp:
                 def raise_for_status(self):
                     return None
 
                 def json(self):
-                    return {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": '{"mrp": "₹40.00", "net_quantity": "100 g", "raw_ocr_text": "MRP Rs 40.00"}'
-                                }
-                            }
-                        ]
-                    }
+                    return {"choices": [{"message": {"content": __import__("json").dumps(payload)}}]}
 
             return OkResp()
 
@@ -488,15 +523,24 @@ def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
             buf.getvalue(),
             api_key="sk-or-v1-test",
             model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="openrouter/free",
+            fallback_model="google/gemma-4-31b-it:free",
+            primary_timeout=18.0,
+            fallback_timeout=15.0,
+            max_retries=2,
+            backoff_base_seconds=0.5,
+            use_cache=False,
         )
     )
     assert calls == [
-        ("google/gemma-4-26b-a4b-it:free", 14.0),
-        ("openrouter/free", 12.0),
+        ("google/gemma-4-26b-a4b-it:free", 18.0),
+        ("google/gemma-4-26b-a4b-it:free", 18.0),
+        ("google/gemma-4-26b-a4b-it:free", 18.0),
+        ("google/gemma-4-31b-it:free", 15.0),
+        ("google/gemma-4-31b-it:free", 15.0),
     ]
+    assert sleeps == [0.5, 1.0]
     assert outcome.retried_fallback_model is True
-    assert outcome.model_used == "openrouter/free"
+    assert outcome.model_used == "google/gemma-4-31b-it:free"
     assert outcome.extraction is not None
     assert outcome.extraction.mrp == "₹40.00"
 

@@ -1,24 +1,28 @@
 import asyncio
-import io
 import logging
 import os
 import time
 import uuid
-from typing import Any
+from typing import Any, Optional
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
-from PIL import Image, ImageOps
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from safescan_engines.legal_metrology.validators import is_valid_gs1_checksum
+from safescan_engines.ocr.preprocess import validate_image_upload
+from safescan_engines.schemas import ProductExtractionResult
 from app.api.deps import get_db, get_current_user
 from app.core.config import settings
+from app.core.rate_limit import scan_user_limiter
 from app.schemas.analysis import ProductAnalysisResponse
-from app.schemas.scan import LegalMetrologyFieldConfirmation
+from app.schemas.scan import LegalMetrologyFieldConfirmation, RetakePhotoResponse
 from app.models.scan import Scan
 from app.models.user import User
 from app.services import engine_adapter as engine_adapter_module
 from app.services.analysis_service import (
     confirm_legal_metrology_field,
     get_persisted_analysis,
+    persist_analysis,
     persist_unidentified_analysis,
     update_existing_scan_analysis,
 )
@@ -30,9 +34,11 @@ from app.services.engine_adapter import (
     extract_existing_legal_fields,
     extract_label_with_openrouter_vision_async,
     extract_text_from_image,
+    merge_product_extractions,
     merge_vision_extractions,
     parse_ocr_text_with_openrouter_async,
 )
+from app.services.product_service import get_or_fetch_product
 
 router = APIRouter(prefix="/scan", tags=["scan"])
 logger = logging.getLogger(__name__)
@@ -40,7 +46,7 @@ logger = logging.getLogger(__name__)
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 _AI_WAIT_TIMEOUT_SECONDS = 10.0
-_SCAN_EXTRACT_TIMEOUT_SECONDS = 30.0
+_SCAN_EXTRACT_TIMEOUT_SECONDS = 60.0
 _MAX_UPLOAD_PANELS = 4
 _PANEL_CONCURRENCY_LIMIT = 2
 _DEFAULT_TESSERACT_EXTRACTOR = extract_text_from_image
@@ -50,7 +56,15 @@ def _log_scan_step(step: str, **fields: Any) -> None:
     parts = " ".join(f"{key}={value}" for key, value in fields.items())
     message = f"[SCAN] step={step}" + (f" {parts}" if parts else "")
     logger.info(message)
-    print(message, flush=True)
+
+
+def _cleanup_files(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 @router.patch("/{scan_id}/legal-metrology", response_model=ProductAnalysisResponse)
@@ -85,14 +99,6 @@ def confirm_scan_legal_field(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
-def _image_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            return ImageOps.exif_transpose(img).size
-    except Exception:
-        return None
 
 
 def _save_upload_file(image_path: str, raw_bytes: bytes) -> None:
@@ -158,7 +164,10 @@ def _merge_or_create_scan_analysis(
     image_path: str,
     timings: dict[str, float],
     precomputed_ai_fields: Any = AI_UNSET,
+    structured_extraction: Optional[ProductExtractionResult] = None,
     category_hint: str | None = None,
+    enriched_product: Any = None,
+    detected_barcode: str | None = None,
 ) -> ProductAnalysisResponse:
     scan = _resolve_target_scan(
         db,
@@ -175,6 +184,19 @@ def _merge_or_create_scan_analysis(
             image_path=image_path,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
+        )
+
+    if enriched_product is not None:
+        return persist_analysis(
+            db,
+            current_user,
+            enriched_product,
+            ocr_text=ocr_text,
+            image_path=image_path,
+            timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
         )
 
     return persist_unidentified_analysis(
@@ -184,7 +206,9 @@ def _merge_or_create_scan_analysis(
         image_path=image_path,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
+        structured_extraction=structured_extraction,
         category_hint=category_hint,
+        detected_barcode=detected_barcode,
     )
 
 
@@ -239,9 +263,17 @@ async def _run_ai_with_budget(
 async def _extract_single_panel_raw(
     raw_bytes: bytes,
     *,
+    panel_index: int,
     ocr_monkeypatched: bool,
     has_key: bool,
-) -> tuple[str, VisionLabelExtraction | None, bool, str]:
+) -> tuple[
+    str,
+    VisionLabelExtraction | None,
+    bool,
+    str,
+    ProductExtractionResult | None,
+    dict[str, Any] | None,
+]:
     """Extract a single panel via Vision-Direct OpenRouter or local Tesseract fallback."""
     if has_key and not ocr_monkeypatched:
         outcome = await extract_label_with_openrouter_vision_async(
@@ -250,15 +282,34 @@ async def _extract_single_panel_raw(
             model=settings.OPENROUTER_MODEL,
             fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
             base_url=settings.OPENROUTER_BASE_URL,
-            primary_timeout=14.0,
-            fallback_timeout=12.0,
+            primary_timeout=settings.OPENROUTER_PRIMARY_TIMEOUT_SECONDS,
+            fallback_timeout=settings.OPENROUTER_FALLBACK_TIMEOUT_SECONDS,
+            max_retries=settings.OPENROUTER_MAX_RETRIES,
+            backoff_base_seconds=settings.OPENROUTER_BACKOFF_BASE_SECONDS,
+            require_provider_params=settings.OPENROUTER_REQUIRE_PROVIDER_PARAMS,
+            panel_index=panel_index,
+            cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
+            cache_max_size=settings.VISION_CACHE_MAX_SIZE,
         )
+        if outcome.retake_photo is not None:
+            retake = dict(outcome.retake_photo)
+            retake["panel_index"] = panel_index
+            return (
+                "",
+                None,
+                outcome.retried_fallback_model,
+                outcome.model_used or settings.OPENROUTER_MODEL,
+                None,
+                retake,
+            )
         if outcome.extraction is not None:
             return (
                 build_vision_ocr_text(outcome.extraction),
                 outcome.extraction,
                 outcome.retried_fallback_model,
                 outcome.model_used or settings.OPENROUTER_MODEL,
+                outcome.structured_extraction,
+                None,
             )
         logger.warning(
             "Vision extraction failed (%s); falling back to local Tesseract OCR",
@@ -267,8 +318,8 @@ async def _extract_single_panel_raw(
 
     ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
     if not ocr_text.strip():
-        return "", None, True, "tesseract_empty"
-    return ocr_text, None, True, "tesseract_regex"
+        return "", None, True, "tesseract_empty", None, None
+    return ocr_text, None, True, "tesseract_regex", None, None
 
 
 async def _extract_panels_vision_or_fallback(
@@ -278,7 +329,15 @@ async def _extract_panels_vision_or_fallback(
     current_user: User,
     scan_id: str | None,
     barcode: str | None,
-) -> tuple[str, Any, float, bool, str]:
+) -> tuple[
+    str,
+    Any,
+    float,
+    bool,
+    str,
+    Optional[ProductExtractionResult],
+    Optional[dict[str, Any]],
+]:
     """Run Vision-Direct + Tesseract fallback concurrently across 1-4 panels and merge."""
     t_extract = time.perf_counter()
     ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
@@ -294,26 +353,36 @@ async def _extract_panels_vision_or_fallback(
 
     semaphore = asyncio.Semaphore(_PANEL_CONCURRENCY_LIMIT)
 
-    async def _run_panel(raw_bytes: bytes):
+    async def _run_panel(idx: int, raw_bytes: bytes):
         async with semaphore:
             return await _extract_single_panel_raw(
                 raw_bytes,
+                panel_index=idx,
                 ocr_monkeypatched=ocr_monkeypatched,
                 has_key=has_key,
             )
 
-    panel_results = await asyncio.gather(*(_run_panel(b) for b in panel_bytes_list))
+    panel_results = await asyncio.gather(
+        *(_run_panel(idx, b) for idx, b in enumerate(panel_bytes_list))
+    )
 
-    vision_extractions = [
-        res[1] for res in panel_results if res[1] is not None
-    ]
+    vision_extractions = [res[1] for res in panel_results if res[1] is not None]
+    structured_extractions = [res[4] for res in panel_results if res[4] is not None]
+    retake_candidates = [res[5] for res in panel_results if res[5] is not None]
+
     merged_vision = merge_vision_extractions(vision_extractions)
+    merged_structured = merge_product_extractions(structured_extractions)
     raw_texts = list(
         dict.fromkeys(res[0].strip() for res in panel_results if res[0] and res[0].strip())
     )
+
+    # If no panel yielded readable content and Vision flagged retake_photo, surface retake_photo.
+    if merged_vision is None and not raw_texts and retake_candidates:
+        elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+        return "", None, elapsed_ms, any(res[2] for res in panel_results), "retake_photo", None, retake_candidates[0]
+
     if merged_vision is not None:
         vision_text = build_vision_ocr_text(merged_vision)
-        # Keep any non-Vision fallback panel text alongside the merged Vision text.
         fallback_texts = [
             res[0].strip()
             for res in panel_results
@@ -337,17 +406,17 @@ async def _extract_panels_vision_or_fallback(
             len=len(ocr_text),
             vision_ms=vision_ms,
         )
-        return ocr_text, merged_vision, vision_ms, fallback_used, model_used
+        return ocr_text, merged_vision, vision_ms, fallback_used, model_used, merged_structured, None
 
     ocr_text = "\n".join(raw_texts).strip()
     if not ocr_text:
         elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-        return "", None, elapsed_ms, True, "tesseract_empty"
+        return "", None, elapsed_ms, True, "tesseract_empty", None, None
 
     parser_monkeypatched = (
         engine_adapter_module.parse_ocr_text_with_openrouter is not _DEFAULT_SYNC_PARSER
     )
-    if ocr_monkeypatched or parser_monkeypatched:
+    if ocr_monkeypatched or parser_monkeypatched or has_key:
         existing_fields = await asyncio.to_thread(
             _prepare_ai_context,
             db,
@@ -361,10 +430,10 @@ async def _extract_panels_vision_or_fallback(
             existing_fields,
         )
         elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-        return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status
+        return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status, None, None
 
     elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-    return ocr_text, AI_UNSET, elapsed_ms, True, "tesseract_regex"
+    return ocr_text, AI_UNSET, elapsed_ms, True, "tesseract_regex", None, None
 
 
 @router.post("/upload", response_model=ProductAnalysisResponse)
@@ -381,6 +450,19 @@ async def scan_label(
     t_total = time.perf_counter()
     t_read = time.perf_counter()
 
+    if not scan_user_limiter.allow(
+        str(current_user.id),
+        limit=settings.SCAN_USER_RATE_LIMIT_PER_MINUTE,
+        window_seconds=60.0,
+    ):
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": "Scan upload rate limit exceeded. Please wait before trying again.",
+                "code": "rate_limit_exceeded",
+            },
+        )
+
     incoming_files = [*(files or []), *([file] if file is not None else [])]
     if not incoming_files:
         raise HTTPException(status_code=422, detail="Uploaded image is empty")
@@ -390,19 +472,28 @@ async def scan_label(
             detail=f"Upload at most {_MAX_UPLOAD_PANELS} panel images per scan",
         )
 
-    panel_bytes_list: list[bytes] = []
-    saved_paths: list[str] = []
-    panel_dimensions: list[tuple[int, int] | None] = []
+    # Validate size, magic bytes, and PIL integrity BEFORE writing anything to disk.
+    validated_uploads: list[tuple[bytes, str, tuple[int, int] | None]] = []
     for upload in incoming_files:
         raw_bytes = await upload.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=422, detail="Uploaded image is empty")
+        is_valid, err_msg, dims = await asyncio.to_thread(
+            validate_image_upload,
+            raw_bytes,
+            max_bytes=settings.SCAN_MAX_UPLOAD_BYTES,
+        )
+        if not is_valid:
+            raise HTTPException(status_code=422, detail=err_msg or "Invalid image upload")
         ext = os.path.splitext(os.path.basename(upload.filename or "label.jpg"))[1].lower()
         if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
             ext = ".jpg"
+        validated_uploads.append((raw_bytes, ext, dims))
+
+    panel_bytes_list: list[bytes] = []
+    saved_paths: list[str] = []
+    panel_dimensions: list[tuple[int, int] | None] = []
+    for raw_bytes, ext, dims in validated_uploads:
         image_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
         await asyncio.to_thread(_save_upload_file, image_path, raw_bytes)
-        dims = await asyncio.to_thread(_image_dimensions, raw_bytes)
         panel_bytes_list.append(raw_bytes)
         saved_paths.append(image_path)
         panel_dimensions.append(dims)
@@ -413,7 +504,6 @@ async def scan_label(
     _log_scan_step(
         "read",
         scan_id=scan_id,
-        barcode=barcode,
         panels=len(panel_bytes_list),
         bytes=sum(len(b) for b in panel_bytes_list),
         dimensions=panel_dimensions,
@@ -427,6 +517,8 @@ async def scan_label(
             vision_ms,
             fallback_used,
             model_used,
+            merged_structured,
+            retake_payload,
         ) = await asyncio.wait_for(
             _extract_panels_vision_or_fallback(
                 panel_bytes_list=panel_bytes_list,
@@ -438,6 +530,7 @@ async def scan_label(
             timeout=_SCAN_EXTRACT_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
+        _cleanup_files(saved_paths)
         vision_ms = round(_SCAN_EXTRACT_TIMEOUT_SECONDS * 1000, 1)
         _log_scan_step(
             "extract_timeout",
@@ -452,11 +545,16 @@ async def scan_label(
             detail="Could not read text from image — try closer lighting",
         )
 
+    if retake_payload is not None:
+        _cleanup_files(saved_paths)
+        retake_resp = RetakePhotoResponse(**retake_payload)
+        return JSONResponse(status_code=422, content=retake_resp.model_dump())
+
     if not ocr_text.strip():
+        _cleanup_files(saved_paths)
         logger.warning(
-            "POST /scan/upload extracted empty OCR text for scan_id=%s barcode=%s panels=%d read_ms=%.1f vision_ms=%.1f fallback_used=%s",
+            "POST /scan/upload extracted empty OCR text for scan_id=%s panels=%d read_ms=%.1f vision_ms=%.1f fallback_used=%s",
             scan_id,
-            barcode,
             len(panel_bytes_list),
             read_ms,
             vision_ms,
@@ -466,6 +564,28 @@ async def scan_label(
             status_code=422,
             detail="Could not read text from image — try closer lighting",
         )
+
+    # Secondary barcode enrichment (OFF/OBF/OPF only, web search disabled) when photo reads a valid barcode.
+    enriched_product = None
+    detected_barcode: Optional[str] = None
+    if (
+        scan_id is None
+        and barcode is None
+        and merged_structured is not None
+        and merged_structured.barcode.value
+        and is_valid_gs1_checksum(merged_structured.barcode.value)
+    ):
+        detected_barcode = merged_structured.barcode.value
+        try:
+            enriched_product = await get_or_fetch_product(
+                db,
+                detected_barcode,
+                category or "auto",
+                enable_web_lookup=False,
+            )
+        except Exception as exc:
+            logger.warning("Secondary barcode lookup failed: %s", exc)
+            enriched_product = None
 
     timings: dict[str, float] = {"ai_ms": vision_ms, "db_ms": 0.0}
     response = await asyncio.to_thread(
@@ -478,7 +598,10 @@ async def scan_label(
         image_path=primary_image_path,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
+        structured_extraction=merged_structured,
         category_hint=category,
+        enriched_product=enriched_product,
+        detected_barcode=detected_barcode,
     )
     total_ms = round((time.perf_counter() - t_total) * 1000, 1)
     _log_scan_step(

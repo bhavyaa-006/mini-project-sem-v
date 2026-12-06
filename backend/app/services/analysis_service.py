@@ -17,6 +17,7 @@ from safescan_engines.health.ingredient_matcher import (
 )
 from safescan_engines.legal_metrology.ai_parser import VisionLabelExtraction
 from safescan_engines.ocr.field_extractor import extract_label_fields
+from safescan_engines.schemas import ProductExtractionResult
 from app.models.product import Product
 from app.models.result import Result
 from app.models.scan import Scan
@@ -121,8 +122,16 @@ def persist_analysis(
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
+    precomputed_ai_fields: Any = AI_UNSET,
+    structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> ProductAnalysisResponse:
     started = time.perf_counter()
+    if ocr_text or isinstance(precomputed_ai_fields, VisionLabelExtraction):
+        _coalesce_ocr_into_product(
+            product,
+            ocr_text=ocr_text,
+            precomputed_ai_fields=precomputed_ai_fields,
+        )
     scan = Scan(
         user_id=user.id,
         product_id=product.id,
@@ -141,6 +150,8 @@ def persist_analysis(
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
             timings=timings,
+            precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
         )
         product.health_score = response.score
         product.nutri_score = response.nutri_score
@@ -175,14 +186,16 @@ def persist_unidentified_analysis(
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
+    structured_extraction: Optional[ProductExtractionResult] = None,
     category_hint: Optional[str] = None,
+    detected_barcode: Optional[str] = None,
 ) -> ProductAnalysisResponse:
     """Persist an OCR scan without inventing a linked product."""
     started = time.perf_counter()
     scan = Scan(
         user_id=user.id,
         product_id=None,
-        barcode=None,
+        barcode=detected_barcode,
         image_path=image_path,
     )
     db.add(scan)
@@ -193,6 +206,7 @@ def persist_unidentified_analysis(
             ocr_text=ocr_text,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
             db=db,
             category_hint=category_hint,
         )
@@ -490,6 +504,7 @@ def update_existing_scan_analysis(
     image_path: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
+    structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> ProductAnalysisResponse:
     """Merge a new label photo into an existing user's scan and report."""
     started = time.perf_counter()
@@ -513,6 +528,7 @@ def update_existing_scan_analysis(
                 user_skin_type=user.skin_type,
                 timings=timings,
                 precomputed_ai_fields=precomputed_ai_fields,
+                structured_extraction=structured_extraction,
             )
         else:
             response = adapter.analyze_unidentified_label(
@@ -520,6 +536,7 @@ def update_existing_scan_analysis(
                 ocr_text=ocr_text,
                 timings=timings,
                 precomputed_ai_fields=precomputed_ai_fields,
+                structured_extraction=structured_extraction,
                 db=db,
             )
 
