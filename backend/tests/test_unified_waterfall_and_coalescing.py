@@ -252,7 +252,7 @@ def test_tavily_enforces_single_basic_credit_search(monkeypatch):
 
 
 def test_get_or_fetch_product_triggers_web_lookup_and_exposes_provenance(client, db_session, monkeypatch):
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
 
     async def fake_fetch_miss(barcode, category):
         return None
@@ -324,7 +324,7 @@ def test_nutrition_unit_normalization_and_non_destructive_coalescing():
 
 def test_post_merge_rescoring_after_tier3_ocr_upload(client, monkeypatch, tmp_path):
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
 
     async def fake_sparse_off(barcode, category):
         return {
@@ -496,7 +496,7 @@ def test_shampoo_barcode_stub_from_off_checks_obf_and_web_lookup_and_classifies_
     from datetime import datetime, timezone
     from safescan_engines.classifier import classify_product_type
 
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
 
     # Direct classifier parity check for OFF-sourced shampoo.
@@ -700,7 +700,7 @@ def test_partial_off_hit_triggers_web_enrichment_and_returns_complete_scored_pay
     from safescan_engines.web_lookup import build_web_search_queries
     from app.services.product_service import needs_web_enrichment
 
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-key")
 
     # Verify query builder combines barcode + discovered brand + product_name on Query #1.

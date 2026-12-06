@@ -81,20 +81,18 @@ def test_parse_ocr_text_with_openrouter_structures_noisy_indian_label(monkeypatc
     result = parse_ocr_text_with_openrouter(
         noisy_ocr,
         existing_fields={"net_quantity": "200 g", "mrp": None},
-        api_key="or-test-key",
-        model="google/gemma-4-26b-a4b-it:free",
-        base_url="https://openrouter.ai/api/v1/",
+        api_key="gsk-test-key",
+        model="qwen/qwen3.8-27b",
+        base_url="https://api.groq.com/openai/v1/",
     )
 
     assert isinstance(result, ParsedLegalMetrologyFields)
     assert captured["timeout"] == 10.0
-    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
-    assert captured["headers"]["Authorization"] == "Bearer or-test-key"
-    assert captured["headers"]["HTTP-Referer"] == "https://safescan.app"
-    assert captured["headers"]["X-Title"] == "SafeScan Legal Metrology Parser"
-    assert captured["body"]["model"] == "google/gemma-4-26b-a4b-it:free"
+    assert captured["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer gsk-test-key"
+    assert captured["body"]["model"] == "qwen/qwen3.8-27b"
+    assert captured["body"]["reasoning_effort"] == "none"
     assert captured["body"]["response_format"] == {"type": "json_object"}
-    assert captured["body"]["plugins"] == [{"id": "response-healing"}]
     assert result.mrp == "₹95.00"
     assert result.net_quantity == "200 g"
     assert result.manufacture_date == "12.04.26"
@@ -185,8 +183,8 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
         lambda image_bytes: noisy_ocr,
     )
 
-    # 1) When OPENROUTER_API_KEY is unset, falls back cleanly to local regex output.
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", None)
+    # 1) When GROQ_API_KEY and CLOUDFLARE_* are unset, falls back cleanly to local regex output.
+    monkeypatch.setattr(settings, "GROQ_API_KEY", None)
     called = []
     monkeypatch.setattr(
         "app.services.engine_adapter.parse_ocr_text_with_openrouter",
@@ -206,13 +204,13 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
     assert fallback_legal["manufacture_date"] is None
     assert fallback_legal["expiry_date"] is None
 
-    # 2) When OPENROUTER_API_KEY is set, Stage 3 fills remaining empty/incomplete fields.
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "or-live-key")
-    monkeypatch.setattr(settings, "OPENROUTER_MODEL", "openrouter/free")
+    # 2) When GROQ_API_KEY is set, Stage 3 fills remaining empty/incomplete fields.
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-key")
+    monkeypatch.setattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b")
 
     def fake_openrouter(ocr_text, existing_fields=None, api_key=None, model=None, base_url=None):
-        assert api_key == "or-live-key"
-        assert model == "openrouter/free"
+        assert api_key == "gsk-live-key"
+        assert model == "qwen/qwen3.8-27b"
         assert existing_fields["net_quantity"] == "Net quantity: 150 g"
         return ParsedLegalMetrologyFields(
             mrp="₹45.00",
@@ -335,7 +333,7 @@ def test_scan_upload_falls_back_cleanly_when_openrouter_times_out(
         "app.api.routes.scan.extract_text_from_image",
         lambda _: "Ingredients: Sugar, Salt\nMRP Rs. 50.00\nNet Wt 100 g",
     )
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "or-live-key")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-key")
     headers = _register_and_login(client)
 
     resp = client.post(
@@ -445,8 +443,8 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
     assert isinstance(outcome.extraction, VisionLabelExtraction)
     assert len(captured_calls) == 2
     assert captured_calls[0]["timeout"] == 18.0
-    assert captured_calls[0]["headers"]["X-Title"] == "SafeScan"
-    assert captured_calls[0]["body"]["provider"] == {"require_parameters": True}
+    assert captured_calls[0]["body"]["reasoning_effort"] == "none"
+    assert captured_calls[0]["body"]["response_format"] == {"type": "json_object"}
     # 2000x1000 image emits full image + 2 overlapping tiles
     user_content = captured_calls[0]["body"]["messages"][1]["content"]
     image_items = [item for item in user_content if item["type"] == "image_url"]
@@ -557,7 +555,7 @@ def test_scan_upload_uses_vision_direct_and_falls_back_to_tesseract(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
 
     img = Image.new("RGB", (600, 400), "white")
     buf = BytesIO()
@@ -658,7 +656,7 @@ def test_mrp_compliant_nutrition_table_and_merged_verified_card(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
 
     img = Image.new("RGB", (400, 300), "white")
     buf = BytesIO()
@@ -811,7 +809,7 @@ def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
     assert guarded.ingredients == ["Rolled Oats", "Honey"]
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
 
     def _make_img(color: str) -> bytes:
         img = Image.new("RGB", (300, 200), color)
@@ -928,7 +926,7 @@ def test_merged_summary_clears_stale_text_and_deduplicates_preference_alerts(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-v1-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
 
     async def fake_fetch_product(barcode, category):
         return {

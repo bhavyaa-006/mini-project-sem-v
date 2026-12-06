@@ -11,7 +11,14 @@ import pytest
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-_SENSITIVE_KEYS = ("OPENROUTER_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY")
+_SENSITIVE_KEYS = (
+    "GROQ_API_KEY",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
+    "OPENROUTER_API_KEY",
+    "TAVILY_API_KEY",
+    "SERPER_API_KEY",
+)
 _LOCAL_DB_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
 _TEST_TIMEOUT_SECONDS = 90
 

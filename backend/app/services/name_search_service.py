@@ -31,7 +31,7 @@ from safescan_engines.schemas import ProductExtractionResult, SearchCandidate
 from safescan_engines.web_lookup import (
     NameSearchResolution,
     name_resolution_to_off_payload,
-    resolve_product_by_name_with_openrouter,
+    resolve_product_by_name_with_llm,
     sanitize_snippet_text,
     search_web_snippets,
 )
@@ -168,20 +168,22 @@ async def resolve_scan_photo_enrichment(
     if not catalog_records and not web_snippets:
         resolution = NameSearchResolution(resolution_status="not_found", match_confidence="low")
     else:
-        resolution = await resolve_product_by_name_with_openrouter(
+        resolution = await resolve_product_by_name_with_llm(
             query=query,
             category_hint="auto",
             catalog_records=catalog_records,
             web_snippets=web_snippets,
-            api_key=settings.OPENROUTER_API_KEY,
-            primary_model=settings.OPENROUTER_MODEL,
-            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
-            base_url=settings.OPENROUTER_BASE_URL,
+            groq_api_key=settings.GROQ_API_KEY,
+            groq_model=settings.GROQ_MODEL,
+            groq_base_url=settings.GROQ_BASE_URL,
+            cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+            cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+            cloudflare_model=settings.CLOUDFLARE_MODEL,
+            cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
             primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
-            fallback_timeout_seconds=settings.OPENROUTER_FALLBACK_TIMEOUT_SECONDS,
-            max_retries=settings.OPENROUTER_MAX_RETRIES,
-            backoff_base_seconds=settings.OPENROUTER_BACKOFF_BASE_SECONDS,
-            require_provider_params=settings.OPENROUTER_REQUIRE_PROVIDER_PARAMS,
+            fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
+            backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             budget=budget,
         )
         if resolution is None:
@@ -226,12 +228,18 @@ def _search_cache_key(
     category: str,
     candidate: Optional[SelectedSearchCandidate],
 ) -> tuple[str, ...]:
+    primary_ns = (
+        f"groq:{settings.GROQ_MODEL}"
+        if settings.has_groq_configured
+        else (f"cloudflare:{settings.CLOUDFLARE_MODEL}" if settings.has_cloudflare_configured else "none")
+    )
+    fallback_ns = f"cloudflare:{settings.CLOUDFLARE_MODEL}" if settings.has_cloudflare_configured else ""
     return (
         norm_query,
         category,
         _candidate_cache_key(candidate),
-        settings.OPENROUTER_MODEL,
-        settings.OPENROUTER_FALLBACK_MODEL or "",
+        primary_ns,
+        fallback_ns,
         prompts_module.PROMPT_VERSION,
     )
 
@@ -629,22 +637,24 @@ async def resolve_and_analyze_by_name(
     budget = ScanCallBudget(max_calls=settings.MAX_LLM_CALLS_PER_SCAN)
     cand_dict = candidate.model_dump() if candidate is not None else None
     resolution: Optional[NameSearchResolution] = None
-    if settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip():
-        resolution = await resolve_product_by_name_with_openrouter(
+    if settings.has_llm_configured:
+        resolution = await resolve_product_by_name_with_llm(
             query=effective_query,
             category_hint=norm_cat,
             catalog_records=catalog_records,
             web_snippets=web_snippets,
-            api_key=settings.OPENROUTER_API_KEY,
-            primary_model=settings.OPENROUTER_MODEL,
-            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
-            base_url=settings.OPENROUTER_BASE_URL,
+            groq_api_key=settings.GROQ_API_KEY,
+            groq_model=settings.GROQ_MODEL,
+            groq_base_url=settings.GROQ_BASE_URL,
+            cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+            cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+            cloudflare_model=settings.CLOUDFLARE_MODEL,
+            cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
             selected_candidate=cand_dict,
             primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
-            fallback_timeout_seconds=settings.OPENROUTER_FALLBACK_TIMEOUT_SECONDS,
-            max_retries=settings.OPENROUTER_MAX_RETRIES,
-            backoff_base_seconds=settings.OPENROUTER_BACKOFF_BASE_SECONDS,
-            require_provider_params=settings.OPENROUTER_REQUIRE_PROVIDER_PARAMS,
+            fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
+            backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             budget=budget,
         )
 

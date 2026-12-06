@@ -278,7 +278,7 @@ def test_delete_history_cleans_up_uploaded_panels_and_pdf_and_idor_enforced(
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr("app.services.report_service.REPORTS_DIR", str(reports_dir))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr(
         "app.api.routes.scan.extract_label_with_openrouter_vision_async",
         _mock_vision_chips(),

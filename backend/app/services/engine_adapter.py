@@ -60,8 +60,12 @@ from safescan_engines.legal_metrology.ai_parser import (
     VisionLabelExtraction,
     build_vision_ocr_text,
     extract_label_with_openrouter_vision_async,
+    extract_label_with_vision_async,
+    extract_panels_with_vision_async,
     merge_product_extractions,
     merge_vision_extractions,
+    parse_ocr_text_with_llm,
+    parse_ocr_text_with_llm_async,
     parse_ocr_text_with_openrouter,
     parse_ocr_text_with_openrouter_async,
     product_extraction_to_vision_extraction,
@@ -1487,6 +1491,7 @@ def rebuild_summary_after_merge(
 
 AI_UNSET = object()
 _DEFAULT_SYNC_PARSER = parse_ocr_text_with_openrouter
+_DEFAULT_SYNC_LLM_PARSER = parse_ocr_text_with_llm
 
 
 def _apply_openrouter_enrichment(
@@ -1506,34 +1511,51 @@ def _apply_openrouter_enrichment(
     if precomputed_ai_fields is not AI_UNSET:
         parsed = precomputed_ai_fields
     else:
-        api_key = settings.OPENROUTER_API_KEY
-        if not raw_text.strip() or not api_key or not api_key.strip():
+        if not raw_text.strip() or not settings.has_llm_configured:
             logger.info(
-                "OpenRouter enrichment skipped (has_ocr_text=%s, has_api_key=%s)",
+                "LLM enrichment skipped (has_ocr_text=%s, has_llm_key=%s)",
                 bool(raw_text.strip()),
-                bool(api_key and api_key.strip()),
+                settings.has_llm_configured,
             )
             return False, missing_fields
 
+        active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
         logger.info(
-            "Calling parse_ocr_text_with_openrouter model=%s ocr_len=%d",
-            settings.OPENROUTER_MODEL,
+            "Calling OCR structuring LLM model=%s ocr_len=%d",
+            active_model,
             len(raw_text),
         )
         ai_start = time.perf_counter()
-        parsed = parse_ocr_text_with_openrouter(
-            raw_text,
-            existing_fields=legal_values,
-            api_key=api_key,
-            model=settings.OPENROUTER_MODEL,
-            base_url=settings.OPENROUTER_BASE_URL,
-        )
+        if parse_ocr_text_with_openrouter is not _DEFAULT_SYNC_PARSER:
+            parsed = parse_ocr_text_with_openrouter(
+                raw_text,
+                existing_fields=legal_values,
+                api_key=settings.GROQ_API_KEY,
+                model=settings.GROQ_MODEL,
+                base_url=settings.GROQ_BASE_URL,
+            )
+        else:
+            parsed = parse_ocr_text_with_llm(
+                raw_text,
+                existing_fields=legal_values,
+                groq_api_key=settings.GROQ_API_KEY,
+                groq_model=settings.GROQ_MODEL,
+                groq_base_url=settings.GROQ_BASE_URL,
+                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+                fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
+                backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
+            )
         if timings is not None:
             timings["ai_ms"] = round(
                 timings.get("ai_ms", 0.0) + (time.perf_counter() - ai_start) * 1000, 1
             )
     if parsed is None:
-        logger.warning("OpenRouter returned None; using Stage 2 regex output")
+        logger.warning("LLM OCR structuring returned None; using Stage 2 regex output")
         return False, missing_fields
 
     legal_payload = {
@@ -3301,7 +3323,7 @@ class EngineAdapter:
                             food_health,
                             flagged,
                             source=(
-                                "openrouter_vision"
+                                "vision"
                                 if vision_nutrition
                                 else "open_food_facts"
                             ),

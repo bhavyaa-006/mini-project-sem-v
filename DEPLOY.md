@@ -60,15 +60,16 @@ When `APP_ENV` is anything outside development (`production`, `staging`, etc.), 
 | `ALLOWED_ORIGINS` | `None` | Optional | Overrides `CORS_ORIGINS` when set |
 | `ALGORITHM` | `HS256` | Optional | JWT signing algorithm |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | Optional | JWT expiry window |
-| `OPENROUTER_API_KEY` | `None` | Recommended | Enables Vision-Direct extraction & LLM fallback parsing |
-| `OPENROUTER_MODEL` | `google/gemma-4-26b-a4b-it:free` | Optional | Primary OpenRouter vision model |
-| `OPENROUTER_FALLBACK_MODEL` | `google/gemma-4-31b-it:free` | Optional | Fallback OpenRouter vision model |
-| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Optional | OpenRouter API base URL |
-| `OPENROUTER_PRIMARY_TIMEOUT_SECONDS` | `18.0` | Optional | Primary vision HTTP timeout |
-| `OPENROUTER_FALLBACK_TIMEOUT_SECONDS` | `15.0` | Optional | Fallback vision HTTP timeout |
-| `OPENROUTER_MAX_RETRIES` | `2` | Optional | Retry attempts on 429/timeout |
-| `OPENROUTER_BACKOFF_BASE_SECONDS` | `0.75` | Optional | Exponential backoff base delay |
-| `OPENROUTER_REQUIRE_PROVIDER_PARAMS` | `true` | Optional | Falls back cleanly if provider rejects `require_parameters` |
+| `GROQ_API_KEY` | `None` | Recommended | Primary Groq API key for Vision-Direct extraction & LLM JSON structuring |
+| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Optional | Groq OpenAI-compatible API base URL |
+| `GROQ_MODEL` | `qwen/qwen3.8-27b` | Optional | Primary Groq Vision/LLM model (`reasoning_effort="none"`) |
+| `CLOUDFLARE_ACCOUNT_ID` | `None` | Recommended | Cloudflare account ID (auto-derives `CLOUDFLARE_AI_BASE_URL`) |
+| `CLOUDFLARE_API_TOKEN` | `None` | Recommended | Cloudflare Workers AI token for automatic failover |
+| `CLOUDFLARE_MODEL` | `@cf/qwen/qwen3.8-27b` | Optional | Automatic fallback Cloudflare Workers AI model |
+| `LLM_PRIMARY_TIMEOUT_SECONDS` | `18.0` | Optional | Primary Groq HTTP timeout |
+| `LLM_FALLBACK_TIMEOUT_SECONDS` | `15.0` | Optional | Fallback Cloudflare HTTP timeout |
+| `LLM_MAX_RETRIES` | `2` | Optional | Retry attempts on 429/timeout before failing over |
+| `LLM_BACKOFF_BASE_SECONDS` | `0.75` | Optional | Exponential backoff base delay |
 | `MAX_LLM_CALLS_PER_SCAN` | `12` | Optional | Per-scan LLM call budget cap |
 | `VISION_CACHE_TTL_SECONDS` | `3600` | Optional | In-process vision extraction cache TTL |
 | `VISION_CACHE_MAX_SIZE` | `256` | Optional | In-process vision cache LRU capacity |

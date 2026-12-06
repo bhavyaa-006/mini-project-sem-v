@@ -36,14 +36,18 @@ from app.services.analysis_service import (
 from app.services.name_search_service import resolve_scan_photo_enrichment
 from app.services.engine_adapter import (
     AI_UNSET,
+    _DEFAULT_SYNC_LLM_PARSER,
     _DEFAULT_SYNC_PARSER,
     VisionLabelExtraction,
     build_vision_ocr_text,
     extract_existing_legal_fields,
     extract_label_with_openrouter_vision_async,
+    extract_label_with_vision_async,
+    extract_panels_with_vision_async,
     extract_text_from_image,
     merge_product_extractions,
     merge_vision_extractions,
+    parse_ocr_text_with_llm_async,
     parse_ocr_text_with_openrouter_async,
 )
 from app.services.product_service import get_or_fetch_product
@@ -58,6 +62,10 @@ _SCAN_EXTRACT_TIMEOUT_SECONDS = 60.0
 _MAX_UPLOAD_PANELS = 4
 _PANEL_CONCURRENCY_LIMIT = 2
 _DEFAULT_TESSERACT_EXTRACTOR = extract_text_from_image
+_DEFAULT_VISION_EXTRACTOR = extract_label_with_vision_async
+_DEFAULT_LEGACY_VISION_EXTRACTOR = extract_label_with_openrouter_vision_async
+_DEFAULT_ASYNC_LLM_PARSER = parse_ocr_text_with_llm_async
+_DEFAULT_LEGACY_ASYNC_PARSER = parse_ocr_text_with_openrouter_async
 
 
 def _same_identity(label_value: str | None, web_value: str | None) -> bool:
@@ -317,9 +325,9 @@ async def _run_ai_with_budget(
     *,
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Any, float, str]:
-    api_key = settings.OPENROUTER_API_KEY
-    has_key = bool(api_key and api_key.strip())
-    _log_scan_step("ai_start", model=settings.OPENROUTER_MODEL, has_key=has_key)
+    has_key = settings.has_llm_configured
+    active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
+    _log_scan_step("ai_start", model=active_model, has_key=has_key)
     if not has_key:
         _log_scan_step("ai_done", status="skipped_no_key", elapsed_ms=0.0)
         return None, 0.0, "skipped_no_key"
@@ -330,22 +338,52 @@ async def _run_ai_with_budget(
     t_ai = time.perf_counter()
     try:
         parser = engine_adapter_module.parse_ocr_text_with_openrouter
+        llm_parser = engine_adapter_module.parse_ocr_text_with_llm
         if parser is not _DEFAULT_SYNC_PARSER:
             coro = asyncio.to_thread(
                 parser,
                 ocr_text,
                 existing_fields=existing_fields,
-                api_key=api_key,
-                model=settings.OPENROUTER_MODEL,
-                base_url=settings.OPENROUTER_BASE_URL,
+                api_key=settings.GROQ_API_KEY,
+                model=settings.GROQ_MODEL,
+                base_url=settings.GROQ_BASE_URL,
             )
-        else:
+        elif llm_parser is not _DEFAULT_SYNC_LLM_PARSER:
+            coro = asyncio.to_thread(
+                llm_parser,
+                ocr_text,
+                existing_fields=existing_fields,
+                groq_api_key=settings.GROQ_API_KEY,
+                groq_model=settings.GROQ_MODEL,
+                groq_base_url=settings.GROQ_BASE_URL,
+                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+            )
+        elif parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER:
             coro = parse_ocr_text_with_openrouter_async(
                 ocr_text,
                 existing_fields=existing_fields,
-                api_key=api_key,
-                model=settings.OPENROUTER_MODEL,
-                base_url=settings.OPENROUTER_BASE_URL,
+                api_key=settings.GROQ_API_KEY,
+                model=settings.GROQ_MODEL,
+                base_url=settings.GROQ_BASE_URL,
+            )
+        else:
+            coro = parse_ocr_text_with_llm_async(
+                ocr_text,
+                existing_fields=existing_fields,
+                groq_api_key=settings.GROQ_API_KEY,
+                groq_model=settings.GROQ_MODEL,
+                groq_base_url=settings.GROQ_BASE_URL,
+                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+                fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
+                backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             )
         parsed = await asyncio.wait_for(coro, timeout=_AI_WAIT_TIMEOUT_SECONDS)
         ai_ms = round((time.perf_counter() - t_ai) * 1000, 1)
@@ -354,12 +392,12 @@ async def _run_ai_with_budget(
         return parsed, ai_ms, status
     except asyncio.TimeoutError:
         ai_ms = round((time.perf_counter() - t_ai) * 1000, 1)
-        logger.warning("OpenRouter timed out after %.1fs; falling back to local regex", _AI_WAIT_TIMEOUT_SECONDS)
+        logger.warning("LLM OCR parser timed out after %.1fs; falling back to local regex", _AI_WAIT_TIMEOUT_SECONDS)
         _log_scan_step("ai_done", status="timeout_fallback", elapsed_ms=ai_ms)
         return None, ai_ms, "timeout_fallback"
     except Exception as exc:
         ai_ms = round((time.perf_counter() - t_ai) * 1000, 1)
-        logger.warning("OpenRouter failed (%s); falling back to local regex", exc)
+        logger.warning("LLM OCR parser failed (%s); falling back to local regex", exc)
         _log_scan_step("ai_done", status="error_fallback", elapsed_ms=ai_ms)
         return None, ai_ms, "error_fallback"
 
@@ -379,24 +417,44 @@ async def _extract_single_panel_raw(
     ProductExtractionResult | None,
     dict[str, Any] | None,
 ]:
-    """Extract a single panel via Vision-Direct OpenRouter or local Tesseract fallback."""
+    """Extract a single panel via Vision-Direct (Groq -> Cloudflare) or local Tesseract fallback."""
+    active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
     if has_key and not ocr_monkeypatched:
-        outcome = await extract_label_with_openrouter_vision_async(
-            raw_bytes,
-            api_key=settings.OPENROUTER_API_KEY,
-            model=settings.OPENROUTER_MODEL,
-            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
-            base_url=settings.OPENROUTER_BASE_URL,
-            primary_timeout=settings.OPENROUTER_PRIMARY_TIMEOUT_SECONDS,
-            fallback_timeout=settings.OPENROUTER_FALLBACK_TIMEOUT_SECONDS,
-            max_retries=settings.OPENROUTER_MAX_RETRIES,
-            backoff_base_seconds=settings.OPENROUTER_BACKOFF_BASE_SECONDS,
-            require_provider_params=settings.OPENROUTER_REQUIRE_PROVIDER_PARAMS,
-            panel_index=panel_index,
-            cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
-            cache_max_size=settings.VISION_CACHE_MAX_SIZE,
-            budget=budget,
-        )
+        if extract_label_with_openrouter_vision_async is not _DEFAULT_LEGACY_VISION_EXTRACTOR:
+            outcome = await extract_label_with_openrouter_vision_async(
+                raw_bytes,
+                api_key=settings.GROQ_API_KEY,
+                model=settings.GROQ_MODEL,
+                fallback_model=settings.CLOUDFLARE_MODEL,
+                base_url=settings.GROQ_BASE_URL,
+                primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+                fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
+                backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
+                panel_index=panel_index,
+                cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
+                cache_max_size=settings.VISION_CACHE_MAX_SIZE,
+                budget=budget,
+            )
+        else:
+            outcome = await extract_label_with_vision_async(
+                raw_bytes,
+                groq_api_key=settings.GROQ_API_KEY,
+                groq_model=settings.GROQ_MODEL,
+                groq_base_url=settings.GROQ_BASE_URL,
+                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+                fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
+                backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
+                panel_index=panel_index,
+                cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
+                cache_max_size=settings.VISION_CACHE_MAX_SIZE,
+                budget=budget,
+            )
         if outcome.retake_photo is not None:
             retake = dict(outcome.retake_photo)
             retake["panel_index"] = panel_index
@@ -404,7 +462,7 @@ async def _extract_single_panel_raw(
                 "",
                 None,
                 outcome.retried_fallback_model,
-                outcome.model_used or settings.OPENROUTER_MODEL,
+                outcome.model_used or active_model,
                 None,
                 retake,
             )
@@ -413,7 +471,7 @@ async def _extract_single_panel_raw(
                 build_vision_ocr_text(outcome.extraction),
                 outcome.extraction,
                 outcome.retried_fallback_model,
-                outcome.model_used or settings.OPENROUTER_MODEL,
+                outcome.model_used or active_model,
                 outcome.structured_extraction,
                 None,
             )
@@ -445,34 +503,105 @@ async def _extract_panels_vision_or_fallback(
     Optional[ProductExtractionResult],
     Optional[dict[str, Any]],
 ]:
-    """Run Vision-Direct + Tesseract fallback concurrently across 1-4 panels and merge."""
+    """Run Vision-Direct (Groq -> Cloudflare, <=3 images/call) + Tesseract fallback across 1-4 panels."""
     t_extract = time.perf_counter()
     ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
-    has_key = bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_API_KEY.strip())
+    vision_monkeypatched = (
+        extract_label_with_vision_async is not _DEFAULT_VISION_EXTRACTOR
+        or extract_label_with_openrouter_vision_async is not _DEFAULT_LEGACY_VISION_EXTRACTOR
+    )
+    has_key = settings.has_llm_configured
+    active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
 
     if has_key and not ocr_monkeypatched:
         _log_scan_step(
             "vision_start",
             panels=len(panel_bytes_list),
-            model=settings.OPENROUTER_MODEL,
-            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
+            model=active_model,
+            fallback_model=(settings.CLOUDFLARE_MODEL if settings.has_cloudflare_configured else None),
         )
 
-    semaphore = asyncio.Semaphore(_PANEL_CONCURRENCY_LIMIT)
-
-    async def _run_panel(idx: int, raw_bytes: bytes):
-        async with semaphore:
-            return await _extract_single_panel_raw(
-                raw_bytes,
-                panel_index=idx,
-                ocr_monkeypatched=ocr_monkeypatched,
-                has_key=has_key,
-                budget=budget,
+    if has_key and not ocr_monkeypatched and not vision_monkeypatched and len(panel_bytes_list) > 1:
+        batched_outcome = await extract_panels_with_vision_async(
+            panel_bytes_list,
+            groq_api_key=settings.GROQ_API_KEY,
+            groq_model=settings.GROQ_MODEL,
+            groq_base_url=settings.GROQ_BASE_URL,
+            cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+            cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+            cloudflare_model=settings.CLOUDFLARE_MODEL,
+            cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+            primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+            fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
+            backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
+            cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
+            cache_max_size=settings.VISION_CACHE_MAX_SIZE,
+            budget=budget,
+        )
+        if batched_outcome.retake_photo is not None:
+            elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+            return (
+                "",
+                None,
+                elapsed_ms,
+                batched_outcome.retried_fallback_model,
+                "retake_photo",
+                None,
+                batched_outcome.retake_photo,
             )
+        if batched_outcome.extraction is not None:
+            ocr_text = build_vision_ocr_text(batched_outcome.extraction)
+            vision_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+            model_used = batched_outcome.model_used or active_model
+            _log_scan_step(
+                "vision_done",
+                panels=len(panel_bytes_list),
+                model=model_used,
+                fallback_used=batched_outcome.retried_fallback_model,
+                len=len(ocr_text),
+                vision_ms=vision_ms,
+            )
+            return (
+                ocr_text,
+                batched_outcome.extraction,
+                vision_ms,
+                batched_outcome.retried_fallback_model,
+                model_used,
+                batched_outcome.structured_extraction,
+                None,
+            )
+        logger.warning(
+            "Batched Vision extraction failed (%s); falling back to local Tesseract OCR",
+            batched_outcome.error,
+        )
+        panel_results = [
+            (
+                (await asyncio.to_thread(extract_text_from_image, b)) or "",
+                None,
+                True,
+                "tesseract_regex",
+                None,
+                None,
+            )
+            for b in panel_bytes_list
+        ]
+    else:
+        semaphore = asyncio.Semaphore(_PANEL_CONCURRENCY_LIMIT)
 
-    panel_results = await asyncio.gather(
-        *(_run_panel(idx, b) for idx, b in enumerate(panel_bytes_list))
-    )
+        async def _run_panel(idx: int, raw_bytes: bytes):
+            async with semaphore:
+                return await _extract_single_panel_raw(
+                    raw_bytes,
+                    panel_index=idx,
+                    ocr_monkeypatched=ocr_monkeypatched,
+                    has_key=has_key,
+                    budget=budget,
+                )
+
+        panel_results = await asyncio.gather(
+            *(_run_panel(idx, b) for idx, b in enumerate(panel_bytes_list))
+        )
 
     vision_extractions = [res[1] for res in panel_results if res[1] is not None]
     structured_extractions = [res[4] for res in panel_results if res[4] is not None]
@@ -505,7 +634,7 @@ async def _extract_panels_vision_or_fallback(
                 for res in panel_results
                 if res[1] is not None or (res[0] and res[0].strip())
             )
-        ) or settings.OPENROUTER_MODEL
+        ) or active_model
         _log_scan_step(
             "vision_done",
             panels=len(panel_bytes_list),
@@ -523,6 +652,9 @@ async def _extract_panels_vision_or_fallback(
 
     parser_monkeypatched = (
         engine_adapter_module.parse_ocr_text_with_openrouter is not _DEFAULT_SYNC_PARSER
+        or engine_adapter_module.parse_ocr_text_with_llm is not _DEFAULT_SYNC_LLM_PARSER
+        or parse_ocr_text_with_llm_async is not _DEFAULT_ASYNC_LLM_PARSER
+        or parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER
     )
     if ocr_monkeypatched or parser_monkeypatched or has_key:
         existing_fields = await asyncio.to_thread(
@@ -555,7 +687,7 @@ async def scan_label(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Analyze 1-4 panel images via Vision-Direct OpenRouter (with Tesseract fallback)."""
+    """Analyze 1-4 panel images via Vision-Direct Groq/Cloudflare router (with Tesseract fallback)."""
     t_total = time.perf_counter()
     t_read = time.perf_counter()
 

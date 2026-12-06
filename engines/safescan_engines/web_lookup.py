@@ -18,12 +18,14 @@ from safescan_engines.classifier import (
 )
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.data_sources.normalizer import normalize_nutrition_units
-from safescan_engines.legal_metrology.ai_parser import (
+from safescan_engines.legal_metrology.ai_parser import _clean_scalar
+from safescan_engines.llm_client import (
+    DEFAULT_CLOUDFLARE_MODEL,
+    DEFAULT_GROQ_BASE_URL,
+    DEFAULT_GROQ_MODEL,
     ScanCallBudget,
-    _clean_scalar,
-    _extract_message_text,
-    _post_openrouter_json_with_retry_async,
-    _strip_markdown_fences,
+    build_provider_targets,
+    post_chat_json_async,
 )
 from safescan_engines.legal_metrology.prompts import (
     BARCODE_WEB_EXTRACT_SYSTEM_PROMPT,
@@ -40,7 +42,7 @@ from safescan_engines.schemas import (
 logger = logging.getLogger(__name__)
 
 _SEARCH_TIMEOUT_SECONDS = 8.0
-_OPENROUTER_WEB_TIMEOUT_SECONDS = 12.0
+_LLM_WEB_TIMEOUT_SECONDS = 12.0
 _MAX_SNIPPETS_FOR_LLM = 6
 _MAX_SNIPPET_TITLE_CHARS = 160
 _MAX_SNIPPET_BODY_CHARS = 500
@@ -398,31 +400,49 @@ def build_web_search_queries(
     return queries
 
 
-async def extract_web_product_with_openrouter(
+async def extract_web_product_with_llm(
     *,
     barcode: Optional[str],
     brand: Optional[str],
     product_name: Optional[str],
     snippets: list[dict[str, str]],
-    api_key: Optional[str],
-    model: str = "google/gemma-4-26b-a4b-it:free",
-    base_url: str = "https://openrouter.ai/api/v1",
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
+    primary_timeout_seconds: float = _LLM_WEB_TIMEOUT_SECONDS,
+    fallback_timeout_seconds: float = _LLM_WEB_TIMEOUT_SECONDS,
+    max_retries: int = 1,
+    backoff_base_seconds: float = 0.5,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
-    """Extract and confidence-check product data from top web snippets via OpenRouter."""
-    if not snippets or not api_key or not api_key.strip():
+    """Extract and confidence-check product data from top web snippets via Groq -> Cloudflare router."""
+    if not snippets:
+        return None
+    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
+    targets = build_provider_targets(
+        groq_api_key=effective_groq_key,
+        groq_base_url=groq_base_url or base_url or DEFAULT_GROQ_BASE_URL,
+        groq_model=groq_model or model or DEFAULT_GROQ_MODEL,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        primary_timeout_seconds=primary_timeout_seconds,
+        fallback_timeout_seconds=fallback_timeout_seconds,
+    )
+    if not targets:
         return None
 
     safe_snippets = sanitize_web_snippets(snippets, max_snippets=5)
     if not safe_snippets:
         return None
 
-    endpoint = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key.strip()}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://safescan.app",
-        "X-Title": "SafeScan",
-    }
     user_payload = json.dumps(
         {
             "target_barcode": barcode,
@@ -432,38 +452,23 @@ async def extract_web_product_with_openrouter(
         },
         ensure_ascii=False,
     )
-    body = {
-        "model": model or "google/gemma-4-26b-a4b-it:free",
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": BARCODE_WEB_EXTRACT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
-        ],
-    }
+    messages = [
+        {"role": "system", "content": BARCODE_WEB_EXTRACT_SYSTEM_PROMPT},
+        {"role": "user", "content": user_payload},
+    ]
 
-    try:
-        async with httpx.AsyncClient(timeout=_OPENROUTER_WEB_TIMEOUT_SECONDS) as client:
-            resp = await client.post(endpoint, headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
-    except httpx.HTTPStatusError as exc:
-        logger.warning("OpenRouter web extraction failed with HTTP status %d", exc.response.status_code)
-        return None
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("OpenRouter web extraction failed (%s)", type(exc).__name__)
-        return None
-
-    raw_content = _extract_message_text(data) if isinstance(data, Mapping) else None
-    if not raw_content:
-        return None
-
-    try:
-        parsed = WebProductExtraction.model_validate_json(
-            _strip_markdown_fences(raw_content)
-        )
-    except Exception as exc:
-        logger.warning("Invalid OpenRouter web extraction JSON (%s)", type(exc).__name__)
+    res = await post_chat_json_async(
+        targets=targets,
+        messages=messages,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        repair_validator=WebProductExtraction.model_validate,
+        http_client_cls=httpx.AsyncClient,
+    )
+    parsed: Optional[WebProductExtraction] = res.parsed
+    if parsed is None:
+        if res.error:
+            logger.warning("Web extraction LLM failed (%s)", res.error.split(":", 1)[0])
         return None
 
     if parsed.match_confidence == "none":
@@ -482,6 +487,30 @@ async def extract_web_product_with_openrouter(
     ):
         return None
     return parsed
+
+
+async def extract_web_product_with_openrouter(
+    *,
+    barcode: Optional[str],
+    brand: Optional[str],
+    product_name: Optional[str],
+    snippets: list[dict[str, str]],
+    api_key: Optional[str],
+    model: str = DEFAULT_GROQ_MODEL,
+    base_url: str = DEFAULT_GROQ_BASE_URL,
+    **kwargs: Any,
+) -> Optional[WebProductExtraction]:
+    """Backwards-compatible alias for extract_web_product_with_llm."""
+    return await extract_web_product_with_llm(
+        barcode=barcode,
+        brand=brand,
+        product_name=product_name,
+        snippets=snippets,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        **kwargs,
+    )
 
 
 def web_extraction_to_off_payload(
@@ -557,12 +586,31 @@ async def lookup_product_on_web_async(
     product_name: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
     openrouter_api_key: Optional[str] = None,
-    openrouter_model: str = "google/gemma-4-26b-a4b-it:free",
-    openrouter_base_url: str = "https://openrouter.ai/api/v1",
+    openrouter_model: Optional[str] = None,
+    openrouter_base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
-    if not openrouter_api_key or not openrouter_api_key.strip():
+    effective_groq_key = groq_api_key if groq_api_key is not None else openrouter_api_key
+    effective_groq_model = groq_model or openrouter_model or DEFAULT_GROQ_MODEL
+    effective_groq_base = groq_base_url or openrouter_base_url or DEFAULT_GROQ_BASE_URL
+    targets = build_provider_targets(
+        groq_api_key=effective_groq_key,
+        groq_base_url=effective_groq_base,
+        groq_model=effective_groq_model,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+    )
+    if not targets:
         return None
     queries = build_web_search_queries(
         barcode=barcode,
@@ -579,14 +627,18 @@ async def lookup_product_on_web_async(
     )
     if not snippets:
         return None
-    return await extract_web_product_with_openrouter(
+    return await extract_web_product_with_llm(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
         snippets=snippets,
-        api_key=openrouter_api_key,
-        model=openrouter_model,
-        base_url=openrouter_base_url,
+        groq_api_key=effective_groq_key,
+        groq_model=effective_groq_model,
+        groq_base_url=effective_groq_base,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
     )
 
 
@@ -835,29 +887,52 @@ def _validate_name_search_payload(
     )
 
 
-async def resolve_product_by_name_with_openrouter(
+async def resolve_product_by_name_with_llm(
     *,
     query: str,
     category_hint: Optional[str],
     catalog_records: list[dict[str, Any]],
     web_snippets: Sequence[Mapping[str, Any]],
-    api_key: Optional[str],
-    primary_model: str,
-    fallback_model: Optional[str] = None,
-    base_url: str = "https://openrouter.ai/api/v1",
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
     selected_candidate: Optional[Mapping[str, Any]] = None,
     primary_timeout_seconds: float = 15.0,
     fallback_timeout_seconds: float = 15.0,
     max_retries: int = 1,
     backoff_base_seconds: float = 0.5,
-    require_provider_params: bool = True,
     budget: Optional[ScanCallBudget] = None,
+    api_key: Optional[str] = None,
+    primary_model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    base_url: Optional[str] = None,
+    require_provider_params: bool = False,
 ) -> Optional[NameSearchResolution]:
-    """Resolve and structure retrieved catalog/web data into NameSearchResolution (1 LLM call normal case)."""
+    """Resolve and structure retrieved catalog/web data into NameSearchResolution via Groq -> Cloudflare."""
+    del require_provider_params
     safe_snippets = sanitize_web_snippets(web_snippets)
     if not catalog_records and not safe_snippets:
         return NameSearchResolution(resolution_status="not_found", match_confidence="low")
-    if not api_key or not api_key.strip():
+
+    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
+    effective_groq_model = groq_model or primary_model or DEFAULT_GROQ_MODEL
+    targets = build_provider_targets(
+        groq_api_key=effective_groq_key,
+        groq_base_url=groq_base_url or base_url or DEFAULT_GROQ_BASE_URL,
+        groq_model=effective_groq_model,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        primary_timeout_seconds=primary_timeout_seconds,
+        fallback_timeout_seconds=fallback_timeout_seconds,
+        fallback_model=fallback_model,
+    )
+    if not targets:
         return None
 
     retrieved_urls: list[str] = [
@@ -868,7 +943,6 @@ async def resolve_product_by_name_with_openrouter(
         if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in retrieved_urls:
             retrieved_urls.append(u)
 
-    endpoint = f"{base_url.rstrip('/')}/chat/completions"
     user_prompt = build_name_search_user_prompt(
         query=query,
         category_hint=category_hint,
@@ -887,57 +961,75 @@ async def resolve_product_by_name_with_openrouter(
             retrieved_urls=retrieved_urls,
             has_catalog_records=bool(catalog_records),
             selected_candidate=selected_candidate,
-            model_used=primary_model,
+            model_used=targets[0].model,
         )
 
-    parsed, retryable, err = await _post_openrouter_json_with_retry_async(
-        endpoint=endpoint,
-        api_key=api_key,
-        model=primary_model,
+    res = await post_chat_json_async(
+        targets=targets,
         messages=messages,
-        timeout_seconds=primary_timeout_seconds,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        require_provider_params=require_provider_params,
         repair_validator=_validator,
         budget=budget,
         http_client_cls=httpx.AsyncClient,
     )
-    if parsed is not None:
-        return parsed
-
-    if retryable and fallback_model and fallback_model.strip() and fallback_model.strip() != primary_model.strip():
-        def _fb_validator(obj: Any) -> NameSearchResolution:
-            return _validate_name_search_payload(
-                obj,
-                retrieved_urls=retrieved_urls,
-                has_catalog_records=bool(catalog_records),
-                selected_candidate=selected_candidate,
-                model_used=fallback_model,
+    if res.parsed is not None:
+        resolution: NameSearchResolution = res.parsed
+        if res.model_used and resolution.model_used != res.model_used:
+            ext = (
+                resolution.extraction.model_copy(update={"model_used": res.model_used})
+                if resolution.extraction is not None
+                else None
             )
+            resolution = resolution.model_copy(
+                update={"model_used": res.model_used, "extraction": ext}
+            )
+        return resolution
 
-        parsed_fb, _, _ = await _post_openrouter_json_with_retry_async(
-            endpoint=endpoint,
-            api_key=api_key,
-            model=fallback_model.strip(),
-            messages=messages,
-            timeout_seconds=fallback_timeout_seconds,
-            max_retries=0,
-            backoff_base_seconds=backoff_base_seconds,
-            require_provider_params=require_provider_params,
-            repair_validator=_fb_validator,
-            budget=budget,
-            http_client_cls=httpx.AsyncClient,
-        )
-        if parsed_fb is not None:
-            return parsed_fb
-
-    if err:
-        # Error detail can echo provider response or submitted text; log only a
-        # stable error class/code so product data and credentials stay out of logs.
-        safe_error = err.split(":", 1)[0]
-        logger.warning("[SEARCH] OpenRouter name resolution failed (%s)", safe_error)
+    if res.error:
+        safe_error = res.error.split(":", 1)[0]
+        logger.warning("[SEARCH] Name resolution LLM failed (%s)", safe_error)
     return None
+
+
+async def resolve_product_by_name_with_openrouter(
+    *,
+    query: str,
+    category_hint: Optional[str],
+    catalog_records: list[dict[str, Any]],
+    web_snippets: Sequence[Mapping[str, Any]],
+    api_key: Optional[str],
+    primary_model: str = DEFAULT_GROQ_MODEL,
+    fallback_model: Optional[str] = None,
+    base_url: str = DEFAULT_GROQ_BASE_URL,
+    selected_candidate: Optional[Mapping[str, Any]] = None,
+    primary_timeout_seconds: float = 15.0,
+    fallback_timeout_seconds: float = 15.0,
+    max_retries: int = 1,
+    backoff_base_seconds: float = 0.5,
+    require_provider_params: bool = False,
+    budget: Optional[ScanCallBudget] = None,
+    **kwargs: Any,
+) -> Optional[NameSearchResolution]:
+    """Backwards-compatible alias for resolve_product_by_name_with_llm."""
+    return await resolve_product_by_name_with_llm(
+        query=query,
+        category_hint=category_hint,
+        catalog_records=catalog_records,
+        web_snippets=web_snippets,
+        api_key=api_key,
+        primary_model=primary_model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+        selected_candidate=selected_candidate,
+        primary_timeout_seconds=primary_timeout_seconds,
+        fallback_timeout_seconds=fallback_timeout_seconds,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        require_provider_params=require_provider_params,
+        budget=budget,
+        **kwargs,
+    )
 
 
 def name_resolution_to_off_payload(resolution: NameSearchResolution) -> dict[str, Any]:

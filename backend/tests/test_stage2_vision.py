@@ -345,7 +345,7 @@ def test_retake_photo_returns_422_without_db_or_disk_artifacts(client, monkeypat
     get_vision_cache().clear()
     scan_user_limiter.reset()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     _, headers = _register_and_login(client, "retake")
 
     class BlurryClient:
@@ -528,7 +528,7 @@ def test_deterministic_validators_and_barcode_enrichment(client, monkeypatch, tm
 
     # Photo scan reads valid EAN-13 -> queries OFF/OBF/OPF with web search disabled, label wins over DB
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-live")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
     from safescan_engines.legal_metrology.ai_parser import (
@@ -601,7 +601,7 @@ def test_deterministic_validators_and_barcode_enrichment(client, monkeypatch, tm
 def test_tesseract_fallback_runs_async_ai_parser_within_budget(client, monkeypatch, tmp_path):
     scan_user_limiter.reset()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
     async def fake_vision_fail(*args, **kwargs):
@@ -638,20 +638,17 @@ def test_tesseract_fallback_runs_async_ai_parser_within_budget(client, monkeypat
     assert resp.json()["legal_metrology"]["batch_number"] == "B77"
 
 
-def test_require_parameters_404_and_400_retries_without_provider(monkeypatch):
+def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
+    from safescan_engines.ocr.vision import extract_label_with_vision_async
+
     get_vision_cache().clear()
     raw_bytes = _make_jpeg_bytes(350, 300, "mintcream")
-    seen_payloads = []
+    seen_calls = []
 
-    def _err_resp(status_code: int, text: str):
-        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-        resp = httpx.Response(status_code, text=text, request=req)
+    async def no_sleep(_):
+        return None
 
-        class FakeErrResp:
-            def raise_for_status(self):
-                raise httpx.HTTPStatusError(text, request=req, response=resp)
-
-        return FakeErrResp()
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -664,18 +661,15 @@ def test_require_parameters_404_and_400_retries_without_provider(monkeypatch):
             return False
 
         async def post(self, url, headers=None, json=None):
-            seen_payloads.append(dict(json or {}))
-            n = len(seen_payloads)
-            if n == 1:
-                assert "provider" in (json or {})
-                return _err_resp(404, "No endpoints found that support require_parameters")
-            if n == 2:
-                assert "provider" not in (json or {})
-                return _fake_resp('{"front_panel": "Herbal Tea", "legal_block": "MRP Rs 120.00", "image_quality_ok": true}')
-            if n == 3:
-                assert "provider" in (json or {})
-                return _err_resp(400, "Unsupported response_format parameter")
-            assert "provider" not in (json or {})
+            seen_calls.append({"url": url, "headers": dict(headers or {}), "body": dict(json or {})})
+            if "api.groq.com" in url:
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(429, text="rate limit exceeded", request=req)
+                raise httpx.HTTPStatusError("429", request=req, response=resp)
+            if len([c for c in seen_calls if "api.cloudflare.com" in c["url"]]) == 1:
+                return _fake_resp(
+                    '```json\n{"front_panel": "Herbal Tea", "legal_block": "MRP Rs 120.00", "image_quality_ok": true}\n```'
+                )
             return _fake_resp(
                 '{"product_name": {"value": "Herbal Tea", "confidence": "high", "region": "front_panel"}, '
                 '"mrp": {"value": "₹120.00", "confidence": "high", "region": "legal_block"}}'
@@ -684,15 +678,28 @@ def test_require_parameters_404_and_400_retries_without_provider(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
     outcome = asyncio.run(
-        extract_label_with_openrouter_vision_async(
+        extract_label_with_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
+            groq_api_key="gsk-test",
+            cloudflare_account_id="cf-acct-123",
+            cloudflare_api_token="cf-tok-456",
+            max_retries=1,
             use_cache=False,
         )
     )
-    assert len(seen_payloads) == 4
+    groq_calls = [c for c in seen_calls if "api.groq.com" in c["url"]]
+    cf_calls = [c for c in seen_calls if "api.cloudflare.com" in c["url"]]
+    assert len(groq_calls) == 2
+    assert groq_calls[0]["body"]["model"] == "qwen/qwen3.8-27b"
+    assert groq_calls[0]["body"]["reasoning_effort"] == "none"
+    assert groq_calls[0]["body"]["response_format"] == {"type": "json_object"}
+    assert len(cf_calls) == 2
+    assert cf_calls[0]["url"] == "https://api.cloudflare.com/client/v4/accounts/cf-acct-123/ai/v1/chat/completions"
+    assert cf_calls[0]["body"]["model"] == "@cf/qwen/qwen3.8-27b"
     assert outcome.error is None
+    assert outcome.provider_used == "cloudflare"
+    assert outcome.model_used == "@cf/qwen/qwen3.8-27b"
+    assert outcome.retried_fallback_model is True
     assert outcome.structured_extraction.product_name.value == "Herbal Tea"
     assert outcome.structured_extraction.mrp.value == "₹120.00"
 
@@ -761,7 +768,7 @@ def test_llm_call_budget_cap_and_log(client, monkeypatch, tmp_path, caplog):
     scan_user_limiter.reset()
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr(settings, "MAX_LLM_CALLS_PER_SCAN", 2)
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
@@ -877,3 +884,118 @@ def test_normalize_nutrition_dict_unit_conversions():
     assert extracted.nutrition_per_100g.value["sodium_mg"] == 500.0
     assert extracted.nutrition_per_100g.value["energy_kcal"] == pytest.approx(100.0, abs=0.1)
     assert extracted.nutrition_per_100g.value["protein_g"] == 6.0
+
+
+def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
+    client, monkeypatch, tmp_path
+):
+    scan_user_limiter.reset()
+    get_vision_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-4panel")
+    monkeypatch.setattr(settings, "CLOUDFLARE_ACCOUNT_ID", "cf-acct-999")
+    monkeypatch.setattr(settings, "CLOUDFLARE_API_TOKEN", "cf-tok-999")
+    monkeypatch.setattr(settings, "LLM_MAX_RETRIES", 0)
+    monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
+    assert (
+        settings.CLOUDFLARE_AI_BASE_URL
+        == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1"
+    )
+
+    image_counts: list[int] = []
+    seen_models: list[tuple[str, str]] = []
+    simulate_groq_429 = {"enabled": False}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen_models.append((url, json["model"]))
+            if "api.groq.com" in url:
+                assert json["reasoning_effort"] == "none"
+                assert json["response_format"] == {"type": "json_object"}
+                if simulate_groq_429["enabled"]:
+                    req = httpx.Request("POST", url)
+                    raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+
+            user_content = json["messages"][1]["content"]
+            if isinstance(user_content, list):
+                imgs = [p for p in user_content if p.get("type") == "image_url"]
+                assert len(imgs) <= 3
+                image_counts.append(len(imgs))
+                if len(imgs) == 3:
+                    return _fake_resp(
+                        '{"front_panel": "Golden Millet Biscuits", '
+                        '"ingredients": "Ingredients: Millet Flour, Jaggery, Butter", '
+                        '"nutrition_facts": "Nutritional Information per 100g: Energy 440 kcal, Protein 8g, Carbohydrates 66g, Sugars 18g, Fat 15g, Saturated Fat 6g, Fiber 5g, Sodium 180mg", '
+                        '"image_quality_ok": true}'
+                    )
+                return _fake_resp(
+                    '{"legal_block": "MRP ₹80.00 Net Wt 200 g MFD 10/2026 EXP 09/2027 Batch MB04 Mfd by Millet Co Bengaluru 560001 FSSAI 10012011000777", '
+                    '"image_quality_ok": true}'
+                )
+
+            if "Golden Millet Biscuits" in user_content:
+                return _fake_resp(
+                    '{"product_name": {"value": "Golden Millet Biscuits", "confidence": "high", "region": "front_panel"}, '
+                    '"category": {"value": "food", "confidence": "high", "region": "front_panel"}, '
+                    '"ingredients": {"value": ["Millet Flour", "Jaggery", "Butter"], "confidence": "high", "region": "ingredients"}, '
+                    '"nutrition_per_100g": {"value": {"energy_kcal": 440, "protein_g": 8, "carbohydrates_g": 66, "sugars_g": 18, "fat_g": 15, "saturated_fat_g": 6, "fiber_g": 5, "sodium_mg": 180}, "confidence": "high", "region": "nutrition_facts"}}'
+                )
+            return _fake_resp(
+                '{"mrp": {"value": "₹80.00", "confidence": "high", "region": "legal_block"}, '
+                '"net_quantity": {"value": "200 g", "confidence": "high", "region": "legal_block"}, '
+                '"manufacture_date": {"value": "10/2026", "confidence": "high", "region": "legal_block"}, '
+                '"expiry_date": {"value": "09/2027", "confidence": "high", "region": "legal_block"}, '
+                '"batch_number": {"value": "MB04", "confidence": "high", "region": "legal_block"}, '
+                '"manufacturer_name": {"value": "Millet Co", "confidence": "high", "region": "legal_block"}, '
+                '"manufacturer_address": {"value": "Bengaluru 560001", "confidence": "high", "region": "legal_block"}, '
+                '"fssai_license_number": {"value": "10012011000777", "confidence": "high", "region": "legal_block"}}'
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    _, headers = _register_and_login(client, "4panel")
+
+    files = [
+        ("files", ("p1.jpg", _make_jpeg_bytes(320, 240, "white"), "image/jpeg")),
+        ("files", ("p2.jpg", _make_jpeg_bytes(320, 240, "ivory"), "image/jpeg")),
+        ("files", ("p3.jpg", _make_jpeg_bytes(320, 240, "linen"), "image/jpeg")),
+        ("files", ("p4.jpg", _make_jpeg_bytes(320, 240, "beige"), "image/jpeg")),
+    ]
+
+    # 1) Normal Groq 4-panel upload -> batches [3, 1] and coalesces all fields
+    resp1 = client.post("/api/v1/scan/upload", headers=headers, files=files)
+    assert resp1.status_code == 200, resp1.text
+    b1 = resp1.json()
+    assert image_counts == [3, 1]
+    assert b1["name"] == "Golden Millet Biscuits"
+    assert b1["ingredients_list"] == ["Millet Flour", "Jaggery", "Butter"]
+    assert b1["nutrition_facts"]["energy_kcal"] == 440.0
+    assert "80.00" in b1["legal_metrology"]["mrp"]
+    assert b1["legal_metrology"]["fssai_license_number"] == "10012011000777"
+    assert all("api.groq.com" in url and model == "qwen/qwen3.8-27b" for url, model in seen_models)
+
+    # 2) Groq returns HTTP 429 -> automatically fails over to Cloudflare (@cf/qwen/qwen3.8-27b)
+    get_vision_cache().clear()
+    image_counts.clear()
+    seen_models.clear()
+    simulate_groq_429["enabled"] = True
+
+    resp2 = client.post("/api/v1/scan/upload", headers=headers, files=files)
+    assert resp2.status_code == 200, resp2.text
+    b2 = resp2.json()
+    assert b2["name"] == "Golden Millet Biscuits"
+    assert b2["extraction_path"] == "vision_fallback_model"
+    assert any("api.groq.com" in url for url, _ in seen_models)
+    assert any(
+        url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"
+        and model == "@cf/qwen/qwen3.8-27b"
+        for url, model in seen_models
+    )

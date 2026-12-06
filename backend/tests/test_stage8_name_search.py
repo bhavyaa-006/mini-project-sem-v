@@ -69,7 +69,7 @@ def test_name_search_known_product_cache_hit_no_duplicate_stubs_and_unverified_l
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-secret-never-log")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-secret-never-log")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", None)
     monkeypatch.setattr(settings, "SERPER_API_KEY", None)
 
@@ -276,7 +276,7 @@ def test_ambiguous_disambiguation_then_candidate_selection_and_off_verified_prot
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test-ambig")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-ambig")
     headers, _ = _register_and_login(client, "s8ambig")
 
     # Seed an OFF-verified product to confirm candidate barcode resolution never overwrites it
@@ -432,7 +432,7 @@ def test_not_found_negative_cache_incomplete_nutrition_null_score_auth_and_rate_
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test-nf")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-nf")
 
     # Unauthenticated request rejected with 401
     assert client.post("/api/v1/analyze/", json={"product_name": "Anything"}).status_code == 401
@@ -621,7 +621,7 @@ def test_tavily_failure_fallback_without_key_leak_and_ddgs_degraded_to_off(
     # 2) Tavily + ddgs both return nothing during name search -> degrades cleanly to OFF result with note
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", None)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", None)
     monkeypatch.setattr(settings, "TAVILY_API_KEY", secret_tavily)
     monkeypatch.setattr("safescan_engines.web_lookup._ddgs_search_sync", lambda q, max_results=5: [])
 

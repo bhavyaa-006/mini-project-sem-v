@@ -65,8 +65,8 @@ See [`../DEPLOY.md`](../DEPLOY.md) for Render + Neon deployment, migrations, and
 
 - **Fail-Fast Production Defaults:** Outside development (`APP_ENV != development`), startup aborts immediately if `SECRET_KEY` is left as the dev default (`< 16` chars) or `ADMIN_PASSWORD` is `admin123` (`< 8` chars). Existing admin passwords are never reset on startup or login.
 - **Network-free startup:** App lifespan validates settings but does not connect to the database or external providers. Apply Alembic migrations before serving requests; the admin is created on first admin login when absent.
-- **Single-worker default:** `VisionExtractionCache` (LRU + TTL keyed by image SHA-256, model ID, and `PROMPT_VERSION`), OFF search TTL cache (`ALTERNATIVES_SEARCH_CACHE_TTL_SECONDS=300`), `scan_user_limiter`, and `alternatives_user_limiter` are in-process and reset on worker restarts/sleeps.
-- **Multi-worker scaling:** Behind multiple Uvicorn/Gunicorn workers or horizontal replicas, back both caches and limiters with Redis keyed by `(image_sha256, model, prompt_version)` / `(domain, sub_category)` and `user_id`.
+- **Single-worker default:** `VisionExtractionCache` (LRU + TTL keyed by image SHA-256, `provider:model`, and `PROMPT_VERSION`), OFF search TTL cache (`ALTERNATIVES_SEARCH_CACHE_TTL_SECONDS=300`), `scan_user_limiter`, and `alternatives_user_limiter` are in-process and reset on worker restarts/sleeps.
+- **Multi-worker scaling:** Behind multiple Uvicorn/Gunicorn workers or horizontal replicas, back both caches and limiters with Redis keyed by `(image_sha256, provider, model, prompt_version)` / `(domain, sub_category)` and `user_id`.
 - **LLM Call Budget:** Controlled by `MAX_LLM_CALLS_PER_SCAN` (default `12`). Logs record call counts only — never API keys, raw images, or PII.
 - **Known Limitations / Follow-ups:**
   - Use the repo root `Dockerfile` (which bundles `engines/`, `backend/`, and `tesseract-ocr`); `backend/Dockerfile` is legacy and omits `engines/` and system OCR deps.

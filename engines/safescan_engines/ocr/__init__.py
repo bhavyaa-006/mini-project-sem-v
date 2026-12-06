@@ -26,8 +26,25 @@ class ExtractedLabelFields(BaseModel):
     manufacturer_text: str | None = None
 
 
+def __getattr__(name: str):
+    if name in {
+        "extract_label_with_vision_async",
+        "extract_panels_with_vision_async",
+        "parse_ocr_text_with_llm",
+        "parse_ocr_text_with_llm_async",
+    }:
+        from safescan_engines.ocr import vision
+
+        return getattr(vision, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "OcrLine",
     "OcrDocumentResult",
     "ExtractedLabelFields",
+    "extract_label_with_vision_async",
+    "extract_panels_with_vision_async",
+    "parse_ocr_text_with_llm",
+    "parse_ocr_text_with_llm_async",
 ]

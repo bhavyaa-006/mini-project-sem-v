@@ -122,9 +122,13 @@ async def _enrich_with_web_search(
         ),
         tavily_api_key=settings.TAVILY_API_KEY,
         serper_api_key=settings.SERPER_API_KEY,
-        openrouter_api_key=settings.OPENROUTER_API_KEY,
-        openrouter_model=settings.OPENROUTER_MODEL,
-        openrouter_base_url=settings.OPENROUTER_BASE_URL,
+        groq_api_key=settings.GROQ_API_KEY,
+        groq_model=settings.GROQ_MODEL,
+        groq_base_url=settings.GROQ_BASE_URL,
+        cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+        cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+        cloudflare_model=settings.CLOUDFLARE_MODEL,
+        cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
     )
     if extraction is None:
         return None
@@ -159,7 +163,7 @@ async def get_or_fetch_product(
         needs_web_cache_bypass = (
             enable_web_lookup
             and not cached_data.get(WEB_ENRICHED_KEY)
-            and bool(settings.OPENROUTER_API_KEY)
+            and settings.has_llm_configured
             and needs_web_enrichment(cached_record, reclassified_type)
         )
 
@@ -173,7 +177,7 @@ async def get_or_fetch_product(
             candidate_type = classify_product_type(candidate)
             web_ran = False
             if enable_web_lookup and needs_web_enrichment(candidate, candidate_type):
-                web_ran = bool(settings.OPENROUTER_API_KEY)
+                web_ran = settings.has_llm_configured
                 web_payload = await _enrich_with_web_search(barcode, candidate)
                 if web_payload:
                     fetched = merge_product_data(fetched or {}, web_payload)
@@ -222,7 +226,7 @@ async def get_or_fetch_product(
     probed_type = classify_product_type(raw) if raw else None
     web_ran = False
     if enable_web_lookup and needs_web_enrichment(raw, probed_type):
-        web_ran = bool(settings.OPENROUTER_API_KEY)
+        web_ran = settings.has_llm_configured
         web_payload = await _enrich_with_web_search(barcode, raw)
         if web_payload:
             raw = merge_product_data(raw, web_payload) if raw else web_payload

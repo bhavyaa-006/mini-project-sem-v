@@ -398,7 +398,7 @@ def test_null_score_api_roundtrip_results_history_and_pdf(client, monkeypatch, t
     scan_user_limiter.reset()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
     monkeypatch.setattr("app.services.report_service.REPORTS_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 20)
 
     structured = ProductExtractionResult(

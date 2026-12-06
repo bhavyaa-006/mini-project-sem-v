@@ -1,12 +1,9 @@
-"""OpenRouter Vision two-pass extraction, JSON repair, caching, and OCR text structuring."""
+"""Vision two-pass extraction, JSON repair, caching, and OCR text structuring via Groq/Cloudflare router."""
 
 import asyncio
-import base64
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
-from io import BytesIO
-import json
 import logging
 import re
 import threading
@@ -21,14 +18,28 @@ from safescan_engines.classifier import (
     normalize_product_type,
     to_internal_category,
 )
+from safescan_engines.llm_client import (
+    CLOUDFLARE_PROVIDER,
+    DEFAULT_CLOUDFLARE_MODEL,
+    DEFAULT_GROQ_BASE_URL,
+    DEFAULT_GROQ_MODEL,
+    GROQ_MAX_IMAGES_PER_REQUEST,
+    GROQ_PROVIDER,
+    LLMProviderTarget,
+    ScanCallBudget,
+    build_provider_targets,
+    coalesce_json_objects,
+    extract_message_text as _extract_message_text,
+    post_chat_json_async,
+    post_chat_json_sync,
+    strip_markdown_fences as _strip_markdown_fences,
+)
 from safescan_engines.legal_metrology import prompts as _prompts_module
 from safescan_engines.legal_metrology.prompts import (
-    JSON_REPAIR_SYSTEM_PROMPT,
     OCR_TEXT_STRUCTURING_SYSTEM_PROMPT,
     PASS1_TRANSCRIPTION_SYSTEM_PROMPT,
     PASS1_TRANSCRIPTION_USER_PROMPT,
     PASS2_STRUCTURING_SYSTEM_PROMPT,
-    build_json_repair_user_prompt,
     build_ocr_structuring_user_payload,
     build_pass2_user_prompt,
 )
@@ -74,10 +85,10 @@ _RETAKE_GUIDANCE: dict[RetakeReason, str] = {
     "unreadable": "Move closer in good lighting so the small printed text is sharp and legible.",
 }
 
-_OPENROUTER_TIMEOUT_SECONDS = 10.0
-_DEFAULT_PRIMARY_MODEL = "google/gemma-4-26b-a4b-it:free"
-_DEFAULT_FALLBACK_MODEL = "google/gemma-4-31b-it:free"
-_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+_DEFAULT_TIMEOUT_SECONDS = 10.0
+_DEFAULT_PRIMARY_MODEL = DEFAULT_GROQ_MODEL
+_DEFAULT_FALLBACK_MODEL = DEFAULT_CLOUDFLARE_MODEL
+_DEFAULT_BASE_URL = DEFAULT_GROQ_BASE_URL
 
 
 def _clean_scalar(value: Any) -> Optional[str]:
@@ -236,10 +247,11 @@ class VisionExtractionOutcome:
     structured_extraction: Optional[ProductExtractionResult] = None
     retake_photo: Optional[dict[str, Any]] = None
     cache_hit: bool = False
+    provider_used: Optional[str] = None
 
 
 class VisionExtractionCache:
-    """Bounded in-memory LRU+TTL cache keyed strictly by SHA-256 image hash + models."""
+    """Bounded in-memory LRU+TTL cache keyed strictly by SHA-256 image hash + provider:model."""
 
     def __init__(self, max_size: int = 256, ttl_seconds: int = 3600) -> None:
         self._max_size = max(1, max_size)
@@ -266,6 +278,7 @@ class VisionExtractionCache:
                 error=outcome.error,
                 retake_photo=dict(outcome.retake_photo) if outcome.retake_photo else None,
                 cache_hit=True,
+                provider_used=outcome.provider_used,
             )
 
     def set(
@@ -299,110 +312,164 @@ def get_vision_cache() -> VisionExtractionCache:
     return _VISION_CACHE
 
 
-class ScanCallBudget:
-    """Thread-safe per-scan LLM call cap counter (counts calls only, no data)."""
-
-    def __init__(self, max_calls: Optional[int] = None) -> None:
-        self.max_calls = max_calls
-        self.calls_used = 0
-        self._lock = threading.Lock()
-
-    def try_consume(self) -> bool:
-        with self._lock:
-            if self.max_calls is not None and self.calls_used >= self.max_calls:
-                return False
-            self.calls_used += 1
-            return True
-
-    @property
-    def exhausted(self) -> bool:
-        with self._lock:
-            return self.max_calls is not None and self.calls_used >= self.max_calls
-
-
 def compute_image_hash(image_bytes: bytes) -> str:
     return hashlib.sha256(image_bytes).hexdigest()
 
 
-def _strip_markdown_fences(content: str) -> str:
-    text = content.strip()
-    fenced = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", text, re.IGNORECASE)
-    if fenced:
-        return fenced.group(1).strip()
-    if not text.startswith("{"):
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            return text[start : end + 1].strip()
-    return text
+def build_vision_cache_key(
+    image_hash: str,
+    *,
+    provider: str,
+    model: str,
+    prompt_version: Optional[str] = None,
+) -> str:
+    """Namespace VisionExtractionCache keys by active provider:model and prompt version."""
+    ver = prompt_version or _prompts_module.PROMPT_VERSION
+    return f"{image_hash}:{provider}:{model}:{ver}"
 
 
-def _extract_message_text(payload: Mapping[str, Any]) -> Optional[str]:
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return None
-    message = choices[0].get("message")
-    if not isinstance(message, Mapping):
-        return None
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = [
-            item.get("text", "")
-            for item in content
-            if isinstance(item, Mapping) and isinstance(item.get("text"), str)
-        ]
-        joined = "".join(parts).strip()
-        return joined or None
-    return None
+def _resolve_ocr_targets(
+    *,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: Optional[str] = None,
+    cloudflare_base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    base_url: Optional[str] = None,
+    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+) -> list[LLMProviderTarget]:
+    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
+    effective_groq_model = groq_model or model or DEFAULT_GROQ_MODEL
+    effective_groq_base = groq_base_url or base_url or DEFAULT_GROQ_BASE_URL
+    return build_provider_targets(
+        groq_api_key=effective_groq_key,
+        groq_base_url=effective_groq_base,
+        groq_model=effective_groq_model,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model or DEFAULT_CLOUDFLARE_MODEL,
+        cloudflare_base_url=cloudflare_base_url,
+        primary_timeout_seconds=primary_timeout,
+        fallback_timeout_seconds=fallback_timeout,
+        fallback_model=fallback_model,
+    )
 
 
-def _build_openrouter_request(
+def _build_ocr_structuring_messages(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+) -> list[dict[str, Any]]:
+    user_payload = build_ocr_structuring_user_payload(ocr_text, existing_fields)
+    return [
+        {"role": "system", "content": OCR_TEXT_STRUCTURING_SYSTEM_PROMPT},
+        {"role": "user", "content": user_payload},
+    ]
+
+
+def parse_ocr_text_with_llm(
+    ocr_text: str,
+    existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+    *,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
+    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = 1,
+    backoff_base_seconds: float = 0.5,
     api_key: Optional[str] = None,
-    model: str = _DEFAULT_PRIMARY_MODEL,
-    base_url: str = _DEFAULT_BASE_URL,
-) -> Optional[tuple[str, dict[str, str], dict[str, Any]]]:
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Optional[ParsedLegalMetrologyFields]:
+    """Structure noisy Tesseract OCR text into Legal Metrology fields via Groq -> Cloudflare router."""
     if not ocr_text or not ocr_text.strip():
         return None
-    if not api_key or not api_key.strip():
+    targets = _resolve_ocr_targets(
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        groq_base_url=groq_base_url,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        primary_timeout=primary_timeout,
+        fallback_timeout=fallback_timeout,
+    )
+    if not targets:
         return None
 
-    endpoint = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key.strip()}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://safescan.app",
-        "X-Title": "SafeScan Legal Metrology Parser",
-    }
-    user_payload = build_ocr_structuring_user_payload(ocr_text, existing_fields)
-    body = {
-        "model": model or _DEFAULT_PRIMARY_MODEL,
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "plugins": [{"id": "response-healing"}],
-        "messages": [
-            {"role": "system", "content": OCR_TEXT_STRUCTURING_SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
-        ],
-    }
-    return endpoint, headers, body
+    res = post_chat_json_sync(
+        targets=targets,
+        messages=_build_ocr_structuring_messages(ocr_text, existing_fields),
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        repair_validator=ParsedLegalMetrologyFields.model_validate,
+        http_client_cls=httpx.Client,
+    )
+    return res.parsed
 
 
-def _parse_openrouter_response(data: Any) -> Optional[ParsedLegalMetrologyFields]:
-    raw_content = _extract_message_text(data) if isinstance(data, Mapping) else None
-    if not raw_content:
-        logger.warning("OpenRouter response contained no message content.")
+async def parse_ocr_text_with_llm_async(
+    ocr_text: str,
+    existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+    *,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
+    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = 1,
+    backoff_base_seconds: float = 0.5,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Optional[ParsedLegalMetrologyFields]:
+    """Async variant of parse_ocr_text_with_llm via Groq -> Cloudflare router."""
+    if not ocr_text or not ocr_text.strip():
+        return None
+    targets = _resolve_ocr_targets(
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        groq_base_url=groq_base_url,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        primary_timeout=primary_timeout,
+        fallback_timeout=fallback_timeout,
+    )
+    if not targets:
         return None
 
-    cleaned_json = _strip_markdown_fences(raw_content)
-    try:
-        return ParsedLegalMetrologyFields.model_validate_json(cleaned_json)
-    except Exception as exc:
-        logger.warning("OpenRouter returned invalid Legal Metrology JSON: %s", exc)
-        return None
+    res = await post_chat_json_async(
+        targets=targets,
+        messages=_build_ocr_structuring_messages(ocr_text, existing_fields),
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        repair_validator=ParsedLegalMetrologyFields.model_validate,
+        http_client_cls=httpx.AsyncClient,
+    )
+    return res.parsed
 
 
 def parse_ocr_text_with_openrouter(
@@ -411,29 +478,17 @@ def parse_ocr_text_with_openrouter(
     api_key: Optional[str] = None,
     model: str = _DEFAULT_PRIMARY_MODEL,
     base_url: str = _DEFAULT_BASE_URL,
+    **kwargs: Any,
 ) -> Optional[ParsedLegalMetrologyFields]:
-    """Structure noisy Tesseract OCR text into Legal Metrology fields via OpenRouter."""
-    req = _build_openrouter_request(
+    """Backwards-compatible alias for parse_ocr_text_with_llm."""
+    return parse_ocr_text_with_llm(
         ocr_text,
         existing_fields=existing_fields,
         api_key=api_key,
         model=model,
         base_url=base_url,
+        **kwargs,
     )
-    if req is None:
-        return None
-    endpoint, headers, body = req
-
-    try:
-        with httpx.Client(timeout=_OPENROUTER_TIMEOUT_SECONDS) as client:
-            response = client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("OpenRouter Legal Metrology parsing request failed: %s", exc)
-        return None
-
-    return _parse_openrouter_response(data)
 
 
 async def parse_ocr_text_with_openrouter_async(
@@ -442,29 +497,17 @@ async def parse_ocr_text_with_openrouter_async(
     api_key: Optional[str] = None,
     model: str = _DEFAULT_PRIMARY_MODEL,
     base_url: str = _DEFAULT_BASE_URL,
+    **kwargs: Any,
 ) -> Optional[ParsedLegalMetrologyFields]:
-    """Async variant of parse_ocr_text_with_openrouter using httpx.AsyncClient."""
-    req = _build_openrouter_request(
+    """Backwards-compatible alias for parse_ocr_text_with_llm_async."""
+    return await parse_ocr_text_with_llm_async(
         ocr_text,
         existing_fields=existing_fields,
         api_key=api_key,
         model=model,
         base_url=base_url,
+        **kwargs,
     )
-    if req is None:
-        return None
-    endpoint, headers, body = req
-
-    try:
-        async with httpx.AsyncClient(timeout=_OPENROUTER_TIMEOUT_SECONDS) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("OpenRouter async Legal Metrology parsing failed: %s", exc)
-        return None
-
-    return _parse_openrouter_response(data)
 
 
 def encode_image_for_vision(image_bytes: bytes) -> str:
@@ -1098,177 +1141,25 @@ def _is_low_confidence_extraction(extraction: ProductExtractionResult) -> bool:
     return all(f.confidence == "low" for f in populated)
 
 
-async def _post_openrouter_json_with_retry_async(
+async def _run_two_pass_single_target_sequence_async(
     *,
-    endpoint: str,
-    api_key: str,
-    model: str,
-    messages: list[dict[str, Any]],
-    timeout_seconds: float,
-    max_retries: int,
-    backoff_base_seconds: float,
-    require_provider_params: bool,
-    repair_validator=None,
-    budget: Optional[ScanCallBudget] = None,
-    http_client_cls: Any = None,
-) -> tuple[Optional[Any], bool, Optional[str]]:
-    """Call OpenRouter chat completions with exponential backoff on 429/5xx, parameter fallback, and 1 JSON repair retry."""
-    headers = {
-        "Authorization": f"Bearer {api_key.strip()}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://safescan.app",
-        "X-Title": "SafeScan",
-    }
-
-    def _build_body(msgs: list[dict[str, Any]], *, use_provider_params: bool) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": model,
-            "temperature": 0.0,
-            "response_format": {"type": "json_object"},
-            "messages": msgs,
-        }
-        if use_provider_params:
-            body["provider"] = {"require_parameters": True}
-        return body
-
-    async def _send_once(
-        msgs: list[dict[str, Any]], *, retry_count: Optional[int] = None
-    ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
-        attempts = max(0, max_retries if retry_count is None else retry_count) + 1
-        last_error: Optional[str] = None
-        last_retryable = False
-        use_provider_params = require_provider_params
-        retried_without_provider_params = False
-        attempt = 0
-
-        while attempt < attempts:
-            if budget is not None and not budget.try_consume():
-                return None, False, "budget_exhausted"
-            try:
-                client_factory = http_client_cls or httpx.AsyncClient
-                async with client_factory(timeout=timeout_seconds) as client:
-                    response = await client.post(
-                        endpoint,
-                        headers=headers,
-                        json=_build_body(msgs, use_provider_params=use_provider_params),
-                    )
-                    response.raise_for_status()
-                    logger.info(
-                        "[SCAN] step=llm_call pipeline=vision pass=%s status=%s",
-                        1 if any(isinstance(part, Mapping) and part.get("type") == "image_url" for msg in msgs for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])) else 2,
-                        getattr(response, "status_code", 200),
-                    )
-                    data = response.json()
-                if isinstance(data, Mapping) and "error" in data and not data.get("choices"):
-                    err_obj = data.get("error")
-                    code = err_obj.get("code") if isinstance(err_obj, Mapping) else None
-                    last_error = f"provider_error:{code or 'unknown'}"
-                    last_retryable = True
-                else:
-                    return dict(data), False, None
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                logger.info(
-                    "[SCAN] step=llm_call pipeline=vision status=%s error_class=%s",
-                    status,
-                    type(exc).__name__,
-                )
-                last_error = f"http_{status}"
-                if (
-                    status in {400, 404}
-                    and use_provider_params
-                    and not retried_without_provider_params
-                ):
-                    use_provider_params = False
-                    retried_without_provider_params = True
-                    continue
-                last_retryable = status == 429 or status >= 500
-                if not last_retryable:
-                    return None, False, last_error
-            except httpx.TimeoutException as exc:
-                logger.info(
-                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
-                    type(exc).__name__,
-                )
-                # Timeouts MUST be retryable so they can back off / fall through to fallback model.
-                last_error = f"timeout:{type(exc).__name__}"
-                last_retryable = True
-            except ValueError as exc:
-                logger.info(
-                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
-                    type(exc).__name__,
-                )
-                return None, True, f"invalid_json:{type(exc).__name__}"
-            except httpx.HTTPError as exc:
-                logger.info(
-                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
-                    type(exc).__name__,
-                )
-                last_error = f"http_error:{type(exc).__name__}"
-                last_retryable = True
-
-            if attempt < attempts - 1 and last_retryable and backoff_base_seconds > 0:
-                delay = backoff_base_seconds * (2 ** attempt)
-                await asyncio.sleep(delay)
-            attempt += 1
-
-        return None, last_retryable, last_error
-
-    data, retryable, err = await _send_once(messages)
-    if data is None:
-        return None, retryable, err
-
-    raw_content = _extract_message_text(data)
-    if not raw_content:
-        return None, True, "empty_message_content"
-
-    cleaned_json = _strip_markdown_fences(raw_content)
-    try:
-        parsed_obj = json.loads(cleaned_json)
-        if repair_validator is not None:
-            return repair_validator(parsed_obj), False, None
-        return parsed_obj, False, None
-    except Exception as first_exc:
-        # Attempt 1 JSON repair call on the same model before failing over.
-        repair_msgs = [
-            {"role": "system", "content": JSON_REPAIR_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": build_json_repair_user_prompt(raw_content, str(first_exc)),
-            },
-        ]
-        # JSON repair is a single bounded retry. Transient retries belong to the
-        # original extraction call and must not multiply repair calls.
-        repair_data, rep_retryable, rep_err = await _send_once(repair_msgs, retry_count=0)
-        if repair_data is None:
-            return None, True, rep_err or f"schema_validation:{type(first_exc).__name__}"
-        repair_content = _extract_message_text(repair_data)
-        if not repair_content:
-            return None, True, f"repair_empty:{type(first_exc).__name__}"
-        try:
-            repaired_obj = json.loads(_strip_markdown_fences(repair_content))
-            if repair_validator is not None:
-                return repair_validator(repaired_obj), False, None
-            return repaired_obj, False, None
-        except Exception as repair_exc:
-            return None, True, f"schema_validation:{type(repair_exc).__name__}"
-
-
-async def _run_two_pass_vision_model_async(
-    *,
-    endpoint: str,
-    api_key: str,
-    model: str,
+    targets: Sequence[LLMProviderTarget],
     image_urls: list[str],
     image_hash: str,
     panel_index: int,
-    timeout_seconds: float,
     max_retries: int,
     backoff_base_seconds: float,
-    require_provider_params: bool,
     budget: Optional[ScanCallBudget] = None,
-) -> tuple[Optional[ProductExtractionResult], bool, Optional[str], Optional[dict[str, Any]]]:
-    """Run Pass 1 (verbatim transcription) then Pass 2 (transcription-only structuring) on one model."""
+) -> tuple[
+    Optional[ProductExtractionResult],
+    bool,
+    Optional[str],
+    Optional[dict[str, Any]],
+    Optional[str],
+    Optional[str],
+    bool,
+]:
+    """Run Pass 1 (transcription) then Pass 2 (structuring) with automatic provider failover."""
     pass1_content: list[dict[str, Any]] = [
         {"type": "text", "text": PASS1_TRANSCRIPTION_USER_PROMPT}
     ]
@@ -1280,64 +1171,110 @@ async def _run_two_pass_vision_model_async(
         {"role": "user", "content": pass1_content},
     ]
 
-    transcription, retryable, err = await _post_openrouter_json_with_retry_async(
-        endpoint=endpoint,
-        api_key=api_key,
-        model=model,
+    p1_res = await post_chat_json_async(
+        targets=targets,
         messages=pass1_messages,
-        timeout_seconds=timeout_seconds,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        require_provider_params=require_provider_params,
-        repair_validator=lambda obj: LabelRegionTranscription.model_validate(obj),
+        repair_validator=LabelRegionTranscription.model_validate,
         budget=budget,
+        http_client_cls=httpx.AsyncClient,
     )
-    if transcription is None:
-        return None, retryable, err, None
+    if p1_res.parsed is None:
+        return (
+            None,
+            p1_res.retryable,
+            p1_res.error,
+            None,
+            p1_res.provider_used,
+            p1_res.model_used,
+            p1_res.used_fallback,
+        )
 
+    transcription: LabelRegionTranscription = p1_res.parsed
     if not transcription.image_quality_ok:
         logger.info("[SCAN] step=vision_pass1 image_quality_ok=false")
-        return None, False, "retake_photo", _build_retake_payload(transcription)
+        return (
+            None,
+            False,
+            "retake_photo",
+            _build_retake_payload(transcription),
+            p1_res.provider_used,
+            p1_res.model_used,
+            p1_res.used_fallback,
+        )
 
     logger.info("[SCAN] step=vision_pass1 image_quality_ok=true")
-
     transcribed_text = _transcription_to_ocr_text(transcription)
     if not transcribed_text:
         if transcription.unusable_reasons:
-            return None, False, "retake_photo", _build_retake_payload(transcription)
-        return None, True, "empty_extraction", None
+            return (
+                None,
+                False,
+                "retake_photo",
+                _build_retake_payload(transcription),
+                p1_res.provider_used,
+                p1_res.model_used,
+                p1_res.used_fallback,
+            )
+        return (
+            None,
+            True,
+            "empty_extraction",
+            None,
+            p1_res.provider_used,
+            p1_res.model_used,
+            p1_res.used_fallback,
+        )
 
-    # Pass 2: Convert ONLY Pass 1 transcription into structured JSON (no image, no external knowledge).
+    # Start Pass 2 on the provider/model that succeeded Pass 1 so down primaries aren't retried twice.
+    p2_start_idx = 0
+    for idx, t in enumerate(targets):
+        if t.provider == p1_res.provider_used and t.model == p1_res.model_used:
+            p2_start_idx = idx
+            break
+    pass2_targets = list(targets[p2_start_idx:]) or list(targets)
+
     transcription_json = transcription.model_dump_json(exclude_none=False)
     pass2_messages = [
         {"role": "system", "content": PASS2_STRUCTURING_SYSTEM_PROMPT},
         {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
     ]
 
-    structured, p2_retryable, p2_err = await _post_openrouter_json_with_retry_async(
-        endpoint=endpoint,
-        api_key=api_key,
-        model=model,
+    p2_res = await post_chat_json_async(
+        targets=pass2_targets,
         messages=pass2_messages,
-        timeout_seconds=timeout_seconds,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        require_provider_params=require_provider_params,
         repair_validator=lambda obj: _parse_pass2_dict(
             obj,
             panel_index=panel_index,
             transcription=transcription,
             image_hash=image_hash,
-            model_used=model,
+            model_used=pass2_targets[0].model,
         ),
         budget=budget,
+        http_client_cls=httpx.AsyncClient,
     )
-    if structured is None:
+    if p2_res.parsed is None:
         logger.info("[SCAN] step=vision_pass2 non_null_fields=0")
-        return None, p2_retryable, p2_err, None
+        return (
+            None,
+            p2_res.retryable,
+            p2_res.error,
+            None,
+            p2_res.provider_used or p1_res.provider_used,
+            p2_res.model_used or p1_res.model_used,
+            p1_res.used_fallback or p2_res.used_fallback,
+        )
+
+    structured: ProductExtractionResult = p2_res.parsed
+    if p2_res.model_used and structured.model_used != p2_res.model_used:
+        structured = structured.model_copy(update={"model_used": p2_res.model_used})
 
     populated_fields = [
-        name for name in structured.model_fields
+        name
+        for name in structured.model_fields
         if isinstance(getattr(structured, name), ExtractedField)
         and getattr(structured, name).value is not None
     ]
@@ -1346,40 +1283,80 @@ async def _run_two_pass_vision_model_async(
         ",".join(populated_fields) if populated_fields else "none",
     )
 
-    return structured, False, None, None
+    used_fb = (
+        p1_res.used_fallback
+        or p2_res.used_fallback
+        or (p2_res.provider_used == CLOUDFLARE_PROVIDER and targets[0].provider == GROQ_PROVIDER)
+    )
+    return (
+        structured,
+        False,
+        None,
+        None,
+        p2_res.provider_used or p1_res.provider_used,
+        p2_res.model_used or p1_res.model_used,
+        used_fb,
+    )
 
 
-async def extract_label_with_openrouter_vision_async(
+async def extract_label_with_vision_async(
     image_bytes: bytes,
     *,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    model: str = _DEFAULT_PRIMARY_MODEL,
-    fallback_model: Optional[str] = _DEFAULT_FALLBACK_MODEL,
-    base_url: str = _DEFAULT_BASE_URL,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    base_url: Optional[str] = None,
     primary_timeout: float = 18.0,
     fallback_timeout: float = 15.0,
     max_retries: int = 2,
     backoff_base_seconds: float = 0.75,
-    require_provider_params: bool = True,
+    require_provider_params: bool = False,
     panel_index: int = 0,
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,
     budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
-    """Two-pass OpenRouter Vision extraction with caching, backoff, repair retry, and fallback."""
+    """Two-pass Vision extraction via Groq primary -> Cloudflare fallback with provider-namespaced cache."""
+    del require_provider_params
     if not image_bytes:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
-    if not api_key or not api_key.strip():
+
+    targets = _resolve_ocr_targets(
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        groq_base_url=groq_base_url,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        api_key=api_key,
+        model=model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+        primary_timeout=primary_timeout,
+        fallback_timeout=fallback_timeout,
+    )
+    if not targets:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="missing_api_key")
 
-    primary_model = (model or _DEFAULT_PRIMARY_MODEL).strip()
-    alt_model = (fallback_model or "").strip()
+    primary_target = targets[0]
     image_hash = compute_image_hash(image_bytes)
-    cache_key = f"{image_hash}:{primary_model}:{alt_model}:{_prompts_module.PROMPT_VERSION}"
+    lookup_key = build_vision_cache_key(
+        image_hash,
+        provider=primary_target.provider,
+        model=primary_target.model,
+    )
 
     if use_cache:
-        cached = _VISION_CACHE.get(cache_key)
+        cached = _VISION_CACHE.get(lookup_key)
         if cached is not None:
             return cached
 
@@ -1392,19 +1369,21 @@ async def extract_label_with_openrouter_vision_async(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
         )
 
-    endpoint = f"{base_url.rstrip('/')}/chat/completions"
-
-    structured, retryable, error_reason, retake_payload = await _run_two_pass_vision_model_async(
-        endpoint=endpoint,
-        api_key=api_key,
-        model=primary_model,
+    (
+        structured,
+        retryable,
+        error_reason,
+        retake_payload,
+        provider_used,
+        model_used,
+        used_fallback,
+    ) = await _run_two_pass_single_target_sequence_async(
+        targets=targets,
         image_urls=image_urls,
         image_hash=image_hash,
         panel_index=panel_index,
-        timeout_seconds=primary_timeout,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        require_provider_params=require_provider_params,
         budget=budget,
     )
 
@@ -1412,124 +1391,90 @@ async def extract_label_with_openrouter_vision_async(
         return VisionExtractionOutcome(
             extraction=None,
             structured_extraction=None,
-            model_used=primary_model,
-            retried_fallback_model=False,
+            model_used=model_used or primary_target.model,
+            retried_fallback_model=used_fallback,
             error="retake_photo",
             retake_photo=retake_payload,
+            provider_used=provider_used or primary_target.provider,
         )
 
+    # If primary succeeded with an empty/low-confidence extraction and a secondary target exists, try it.
     low_confidence = structured is not None and _is_low_confidence_extraction(structured)
-    if structured is not None and not low_confidence:
-        outcome = VisionExtractionOutcome(
-            extraction=product_extraction_to_vision_extraction(structured),
-            structured_extraction=structured,
-            model_used=primary_model,
-            retried_fallback_model=False,
-        )
-        if use_cache:
-            _VISION_CACHE.set(
-                cache_key,
-                outcome,
-                ttl_seconds=cache_ttl_seconds,
-                max_size=cache_max_size,
-            )
-        return outcome
-
-    should_try_fallback = bool(alt_model and alt_model != primary_model) and (
-        retryable or low_confidence or error_reason == "empty_extraction"
-    )
-    if structured is None:
-        logger.warning(
-            "OpenRouter Vision primary model=%s failed (%s, retryable=%s)",
-            primary_model,
-            error_reason,
-            retryable,
-        )
-    elif low_confidence:
-        logger.info(
-            "OpenRouter Vision primary model=%s returned low-confidence extraction; trying fallback=%s",
-            primary_model,
+    if (
+        (low_confidence or error_reason == "empty_extraction")
+        and not used_fallback
+        and len(targets) > 1
+    ):
+        (
+            alt_structured,
+            _,
+            alt_error,
+            alt_retake,
+            alt_provider,
             alt_model,
-        )
-
-    if should_try_fallback:
-        alt_structured, _, alt_error, alt_retake = await _run_two_pass_vision_model_async(
-            endpoint=endpoint,
-            api_key=api_key,
-            model=alt_model,
+            _,
+        ) = await _run_two_pass_single_target_sequence_async(
+            targets=targets[1:],
             image_urls=image_urls,
             image_hash=image_hash,
             panel_index=panel_index,
-            timeout_seconds=fallback_timeout,
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
-            require_provider_params=require_provider_params,
             budget=budget,
         )
         if alt_retake is not None:
             return VisionExtractionOutcome(
                 extraction=None,
                 structured_extraction=None,
-                model_used=alt_model,
+                model_used=alt_model or targets[1].model,
                 retried_fallback_model=True,
                 error="retake_photo",
                 retake_photo=alt_retake,
+                provider_used=alt_provider or targets[1].provider,
             )
         if alt_structured is not None and not _is_low_confidence_extraction(alt_structured):
             outcome = VisionExtractionOutcome(
                 extraction=product_extraction_to_vision_extraction(alt_structured),
                 structured_extraction=alt_structured,
-                model_used=alt_model,
+                model_used=alt_model or targets[1].model,
                 retried_fallback_model=True,
+                provider_used=alt_provider or targets[1].provider,
             )
             if use_cache:
+                store_key = build_vision_cache_key(
+                    image_hash,
+                    provider=outcome.provider_used or targets[1].provider,
+                    model=outcome.model_used or targets[1].model,
+                )
                 _VISION_CACHE.set(
-                    cache_key,
+                    store_key,
                     outcome,
                     ttl_seconds=cache_ttl_seconds,
                     max_size=cache_max_size,
                 )
             return outcome
-
-        # If primary yielded a low-confidence result and fallback failed/was also empty, keep primary.
-        if structured is not None:
-            outcome = VisionExtractionOutcome(
-                extraction=product_extraction_to_vision_extraction(structured),
-                structured_extraction=structured,
-                model_used=primary_model,
-                retried_fallback_model=True,
-            )
-            if use_cache:
-                _VISION_CACHE.set(
-                    cache_key,
-                    outcome,
-                    ttl_seconds=cache_ttl_seconds,
-                    max_size=cache_max_size,
-                )
-            return outcome
-
-        logger.warning(
-            "OpenRouter Vision fallback model=%s failed (%s)",
-            alt_model,
-            alt_error,
-        )
-        return VisionExtractionOutcome(
-            extraction=None,
-            model_used=None,
-            retried_fallback_model=True,
-            error=alt_error or error_reason,
-        )
+        if structured is None:
+            error_reason = alt_error or error_reason
+            used_fallback = True
 
     if structured is not None:
+        eff_provider = provider_used or primary_target.provider
+        eff_model = model_used or primary_target.model
         outcome = VisionExtractionOutcome(
             extraction=product_extraction_to_vision_extraction(structured),
             structured_extraction=structured,
-            model_used=primary_model,
-            retried_fallback_model=False,
+            model_used=eff_model,
+            retried_fallback_model=used_fallback or (eff_provider == CLOUDFLARE_PROVIDER),
+            provider_used=eff_provider,
         )
         if use_cache:
+            store_key = build_vision_cache_key(
+                image_hash,
+                provider=eff_provider,
+                model=eff_model,
+            )
             _VISION_CACHE.set(
-                cache_key,
+                store_key,
                 outcome,
                 ttl_seconds=cache_ttl_seconds,
                 max_size=cache_max_size,
@@ -1539,6 +1484,245 @@ async def extract_label_with_openrouter_vision_async(
     return VisionExtractionOutcome(
         extraction=None,
         model_used=None,
-        retried_fallback_model=False,
+        retried_fallback_model=used_fallback or (len(targets) > 1 and retryable),
         error=error_reason,
+        provider_used=None,
+    )
+
+
+async def extract_panels_with_vision_async(
+    panels: Sequence[bytes],
+    *,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    base_url: Optional[str] = None,
+    primary_timeout: float = 18.0,
+    fallback_timeout: float = 15.0,
+    max_retries: int = 2,
+    backoff_base_seconds: float = 0.75,
+    use_cache: bool = True,
+    cache_ttl_seconds: int = 3600,
+    cache_max_size: int = 256,
+    budget: Optional[ScanCallBudget] = None,
+) -> VisionExtractionOutcome:
+    """Extract 1-4 packaging panels, chunking into <= 3 images per Groq request and coalescing."""
+    valid_panels = [b for b in panels if b]
+    if not valid_panels:
+        return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
+
+    if len(valid_panels) == 1:
+        return await extract_label_with_vision_async(
+            valid_panels[0],
+            groq_api_key=groq_api_key,
+            groq_model=groq_model,
+            groq_base_url=groq_base_url,
+            cloudflare_account_id=cloudflare_account_id,
+            cloudflare_api_token=cloudflare_api_token,
+            cloudflare_model=cloudflare_model,
+            cloudflare_base_url=cloudflare_base_url,
+            api_key=api_key,
+            model=model,
+            fallback_model=fallback_model,
+            base_url=base_url,
+            primary_timeout=primary_timeout,
+            fallback_timeout=fallback_timeout,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            panel_index=0,
+            use_cache=use_cache,
+            cache_ttl_seconds=cache_ttl_seconds,
+            cache_max_size=cache_max_size,
+            budget=budget,
+        )
+
+    targets = _resolve_ocr_targets(
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        groq_base_url=groq_base_url,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        api_key=api_key,
+        model=model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+        primary_timeout=primary_timeout,
+        fallback_timeout=fallback_timeout,
+    )
+    if not targets:
+        return VisionExtractionOutcome(extraction=None, model_used=None, error="missing_api_key")
+
+    primary_target = targets[0]
+    panel_hashes = [compute_image_hash(b) for b in valid_panels]
+    combined_hash = hashlib.sha256("|".join(panel_hashes).encode("ascii")).hexdigest()
+    lookup_key = build_vision_cache_key(
+        combined_hash,
+        provider=primary_target.provider,
+        model=primary_target.model,
+    )
+    if use_cache:
+        cached = _VISION_CACHE.get(lookup_key)
+        if cached is not None:
+            return cached
+
+    try:
+        encoded_urls = [
+            await asyncio.to_thread(encode_image_for_vision, raw_bytes)
+            for raw_bytes in valid_panels
+        ]
+    except Exception as exc:
+        return VisionExtractionOutcome(
+            extraction=None, model_used=None, error=f"encode_failed:{exc}"
+        )
+
+    # Chunk into batches of at most 3 images (panels[:3], panels[3:]) so Groq never rejects >3 images.
+    panel_batches: list[list[tuple[int, str, str]]] = [
+        [
+            (idx, panel_hashes[idx], encoded_urls[idx])
+            for idx in range(start, min(start + GROQ_MAX_IMAGES_PER_REQUEST, len(valid_panels)))
+        ]
+        for start in range(0, len(valid_panels), GROQ_MAX_IMAGES_PER_REQUEST)
+    ]
+
+    structured_results: list[ProductExtractionResult] = []
+    retake_payloads: list[dict[str, Any]] = []
+    providers_used: list[str] = []
+    models_used: list[str] = []
+    used_fallback_any = False
+    last_error: Optional[str] = None
+
+    for batch in panel_batches:
+        batch_urls = [item[2] for item in batch]
+        batch_panel_idx = batch[0][0]
+        batch_hash = batch[0][1]
+        (
+            b_struct,
+            _,
+            b_err,
+            b_retake,
+            b_prov,
+            b_model,
+            b_fb,
+        ) = await _run_two_pass_single_target_sequence_async(
+            targets=targets,
+            image_urls=batch_urls,
+            image_hash=batch_hash,
+            panel_index=batch_panel_idx,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            budget=budget,
+        )
+        if b_fb:
+            used_fallback_any = True
+        if b_prov:
+            providers_used.append(b_prov)
+        if b_model:
+            models_used.append(b_model)
+        if b_retake is not None:
+            b_retake["panel_index"] = batch_panel_idx
+            retake_payloads.append(b_retake)
+        elif b_struct is not None:
+            structured_results.append(
+                b_struct.model_copy(
+                    update={"image_hashes": [item[1] for item in batch]}
+                )
+            )
+        else:
+            last_error = b_err
+
+    if not structured_results and retake_payloads:
+        return VisionExtractionOutcome(
+            extraction=None,
+            structured_extraction=None,
+            model_used=models_used[0] if models_used else primary_target.model,
+            retried_fallback_model=used_fallback_any,
+            error="retake_photo",
+            retake_photo=retake_payloads[0],
+            provider_used=providers_used[0] if providers_used else primary_target.provider,
+        )
+
+    merged_structured = merge_product_extractions(structured_results)
+    if merged_structured is None:
+        return VisionExtractionOutcome(
+            extraction=None,
+            model_used=None,
+            retried_fallback_model=used_fallback_any or (len(targets) > 1),
+            error=last_error or "empty_extraction",
+            provider_used=None,
+        )
+
+    eff_provider = (
+        CLOUDFLARE_PROVIDER
+        if CLOUDFLARE_PROVIDER in providers_used and len(set(providers_used)) == 1
+        else (providers_used[0] if providers_used else primary_target.provider)
+    )
+    eff_model = "+".join(dict.fromkeys(models_used)) or primary_target.model
+    outcome = VisionExtractionOutcome(
+        extraction=product_extraction_to_vision_extraction(merged_structured),
+        structured_extraction=merged_structured,
+        model_used=eff_model,
+        retried_fallback_model=used_fallback_any or (eff_provider == CLOUDFLARE_PROVIDER),
+        provider_used=eff_provider,
+    )
+    if use_cache:
+        store_key = build_vision_cache_key(
+            combined_hash,
+            provider=eff_provider,
+            model=eff_model,
+        )
+        _VISION_CACHE.set(
+            store_key,
+            outcome,
+            ttl_seconds=cache_ttl_seconds,
+            max_size=cache_max_size,
+        )
+    return outcome
+
+
+async def extract_label_with_openrouter_vision_async(
+    image_bytes: bytes,
+    *,
+    api_key: Optional[str] = None,
+    model: str = _DEFAULT_PRIMARY_MODEL,
+    fallback_model: Optional[str] = None,
+    base_url: str = _DEFAULT_BASE_URL,
+    primary_timeout: float = 18.0,
+    fallback_timeout: float = 15.0,
+    max_retries: int = 2,
+    backoff_base_seconds: float = 0.75,
+    require_provider_params: bool = False,
+    panel_index: int = 0,
+    use_cache: bool = True,
+    cache_ttl_seconds: int = 3600,
+    cache_max_size: int = 256,
+    budget: Optional[ScanCallBudget] = None,
+    **kwargs: Any,
+) -> VisionExtractionOutcome:
+    """Backwards-compatible alias for extract_label_with_vision_async."""
+    return await extract_label_with_vision_async(
+        image_bytes,
+        api_key=api_key,
+        model=model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+        primary_timeout=primary_timeout,
+        fallback_timeout=fallback_timeout,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        require_provider_params=require_provider_params,
+        panel_index=panel_index,
+        use_cache=use_cache,
+        cache_ttl_seconds=cache_ttl_seconds,
+        cache_max_size=cache_max_size,
+        budget=budget,
+        **kwargs,
     )

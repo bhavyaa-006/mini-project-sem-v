@@ -42,7 +42,7 @@
 1. **API & Lookup Waterfall (`backend/` → Render)**
 - Resolves product metadata in order: **Neon PostgreSQL cache** → **Open Food Facts / Open Beauty Facts / Open Products Facts** → web search fallback (**Tavily**, **Serper**, or zero-key **DuckDuckGo / `ddgs`**).
 1. **Multi-Stage Label OCR & Parsing (`engines/safescan_engines/`)**
-- Extracts text from 1–4 packaging panels via **OpenRouter Vision-Direct** (`OPENROUTER_MODEL`) with automatic fallback to **Tesseract OCR** (`pytesseract` + OpenCV/Pillow preprocessing), OpenRouter text structuring, and deterministic regex extractors.
+- Extracts text from 1–4 packaging panels via **Groq Vision-Direct** (`qwen/qwen3.8-27b`, `reasoning_effort="none"`, chunked to `<= 3` images per request) with automatic failover to **Cloudflare Workers AI** (`@cf/qwen/qwen3.8-27b`) whenever Groq is unconfigured, times out, or returns HTTP `429` / `5xx`, followed by **Tesseract OCR** (`pytesseract` + OpenCV/Pillow preprocessing), LLM text structuring, and deterministic regex extractors. Both OCR structuring and `web_lookup.py` share the unified provider router in `safescan_engines/llm_client.py`.
 1. **Deterministic Compliance & Scoring Engines (`safescan_engines`)**
 - **Domain Classifier:** Routes items between `food` and `cosmetic` rulesets using barcode metadata, category tags, and INCI/additive markers.
   - **Health & Hazard Scoring (`0–100`):** Applies 2017 Nutri-Score (`A`–`E`) + FSSAI/INS additive deductions for foods, and INCI toxicological screening (CDSCO / BIS / CIR / EU SCCS / EWG) for cosmetics.
@@ -79,11 +79,17 @@ ACCESS_TOKEN_EXPIRE_MINUTES=60
 APP_ENV=development
 CORS_ORIGINS=http://localhost:5173,http://localhost:3000
 
-# Optional AI & web lookup providers
-OPENROUTER_API_KEY=<your-openrouter-api-key>
-OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free
-OPENROUTER_FALLBACK_MODEL=openrouter/free
-OPENROUTER_BASE_URL=[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)
+# Primary LLM & Vision provider (Groq)
+GROQ_API_KEY=<your-groq-api-key>
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+GROQ_MODEL=qwen/qwen3.8-27b
+
+# Automatic fallback LLM & Vision provider (Cloudflare Workers AI)
+CLOUDFLARE_ACCOUNT_ID=<your-cloudflare-account-id>
+CLOUDFLARE_API_TOKEN=<your-cloudflare-api-token>
+CLOUDFLARE_MODEL=@cf/qwen/qwen3.8-27b
+
+# Optional web search & summary keys
 TAVILY_API_KEY=
 SERPER_API_KEY=
 GEMINI_API_KEY=
@@ -247,9 +253,9 @@ Development followed a gated **Waterfall SDLC** across three 4-week milestones, 
 ## Operational Notes: Vision Cache, Rate Limiting & Privacy
 
 
-- **In-Process Cache & Rate Limiter (Single-Worker):** Both `VisionExtractionCache` (LRU TTL keyed by `SHA-256(image_bytes) + model + PROMPT_VERSION`) and `SlidingWindowUserLimiter` live in-memory inside the FastAPI worker process. They work out of the box for single-worker local runs or single-container deployments (`uvicorn app.main:app --workers 1`).
+- **In-Process Cache & Rate Limiter (Single-Worker):** Both `VisionExtractionCache` (LRU TTL keyed by `SHA-256(image_bytes) + provider:model + PROMPT_VERSION`, e.g. `groq:qwen/qwen3.8-27b` vs `cloudflare:@cf/qwen/qwen3.8-27b`) and `SlidingWindowUserLimiter` live in-memory inside the FastAPI worker process. They work out of the box for single-worker local runs or single-container deployments (`uvicorn app.main:app --workers 1`).
 - **Multi-Worker Deployment:** When running multiple Gunicorn/Uvicorn workers or horizontal replicas, replace the in-memory stores with:
-  - A shared Redis (or PostgreSQL) cache keyed by `image_sha256:model:prompt_version` so extracted label JSON is shared across workers without storing raw image bytes.
+  - A shared Redis (or PostgreSQL) cache keyed by `image_sha256:provider:model:prompt_version` so extracted label JSON is shared across workers without storing raw image bytes.
   - A shared Redis sliding-window or token-bucket rate limiter keyed by hashed `user_id` so per-user upload quotas apply globally across workers.
-- **Privacy & Free-Tier Vision Endpoints:** OpenRouter receives only the preprocessed packaging image(s) and label-extraction prompts (no user IDs, emails, filenames, or account metadata). Local cache/rate-limit keys store only SHA-256 image digests and user UUIDs, never image bytes or PII. Avoid uploading sensitive or non-packaging photos when using free-tier endpoints whose upstream providers may retain prompts/images per provider policy.
+- **Privacy & Vision Endpoints:** Groq (primary) and Cloudflare Workers AI (automatic fallback) receive only the preprocessed packaging image(s) and label-extraction prompts (no user IDs, emails, filenames, or account metadata). Local cache/rate-limit keys store only SHA-256 image digests and user UUIDs, never image bytes or PII. Avoid uploading sensitive or non-packaging photos when using external inference endpoints.
 ```
