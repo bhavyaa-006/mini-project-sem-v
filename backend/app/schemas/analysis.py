@@ -1,5 +1,15 @@
-from typing import Dict, List, Optional
-from pydantic import BaseModel, Field
+from typing import Dict, List, Literal, Optional
+from pydantic import BaseModel, Field, model_validator
+
+from safescan_engines.schemas import (
+    ConfidenceLevel,
+    ExtractionConflict,
+    LegalMetrologyOverallStatus,
+    ProductExtractionResult,
+    ScoreFactor,
+    ScoreStatus,
+    TriStateCheckStatus,
+)
 
 
 class FlaggedIngredient(BaseModel):
@@ -17,15 +27,19 @@ class FlaggedIngredient(BaseModel):
 class LegalMetrologyCheck(BaseModel):
     clause_id: str
     title: str
-    status: str
+    status: str                        # Stage 3+: "pass" | "fail" | "insufficient_data"
+    check_status: Optional[TriStateCheckStatus] = None
     field: Optional[str] = None
     extracted_value: Optional[str] = None
     note: Optional[str] = None
+    reason: Optional[str] = None
     source: Optional[str] = None
+    confidence: Optional[ConfidenceLevel] = None
 
 
 class LegalMetrology(BaseModel):
-    compliant: bool
+    compliant: bool = False
+    overall_status: LegalMetrologyOverallStatus = "insufficient_data"
     mrp: Optional[str] = None
     net_quantity: Optional[str] = None
     expiry_date: Optional[str] = None
@@ -36,16 +50,38 @@ class LegalMetrology(BaseModel):
     consumer_care_details: Optional[str] = None
     country_of_origin: Optional[str] = None
     fssai_license_number: Optional[str] = None
+    isi_bis_number: Optional[str] = None
+    cdsco_license_number: Optional[str] = None
+    veg_non_veg_mark: Optional[str] = None
     missing_fields: List[str] = Field(default_factory=list)
+    missing_required_fields: List[str] = Field(default_factory=list)
+    failed_fields: List[str] = Field(default_factory=list)
     compliance_score: Optional[float] = None
     notes: Optional[str] = None
     mandatory_declarations: List[str] = Field(default_factory=list)
     verified_fields: List[str] = Field(default_factory=list)
     field_statuses: Dict[str, str] = Field(default_factory=dict)
+    field_confidences: Dict[str, ConfidenceLevel] = Field(default_factory=dict)
+    field_sources: Dict[str, str] = Field(default_factory=dict)
     checks: List[LegalMetrologyCheck] = Field(default_factory=list)
     clause_checks: List[LegalMetrologyCheck] = Field(default_factory=list)
     verified_declarations: List[str] = Field(default_factory=list)
     raw_ocr_text: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _sync_overall_status_and_compliant(self) -> "LegalMetrology":
+        if "overall_status" in self.model_fields_set:
+            self.compliant = self.overall_status == "compliant"
+        elif self.compliant:
+            self.overall_status = "compliant"
+        elif any(
+            (c.check_status or c.status).casefold() in {"fail", "non_compliant", "noncompliant"}
+            for c in (self.checks or self.clause_checks)
+        ):
+            self.overall_status = "non_compliant"
+        else:
+            self.overall_status = "insufficient_data"
+        return self
 
 
 class AlternativeProduct(BaseModel):
@@ -53,12 +89,21 @@ class AlternativeProduct(BaseModel):
     name: str
     brand: str
     category: str
-    score: float
-    rating_tier: str
+    sub_category: Optional[str] = None
+    score: Optional[float] = None
+    safety_score: Optional[float] = None
+    rating_tier: Optional[str] = None
+    compliance_status: Optional[LegalMetrologyOverallStatus] = None
     highlight_reason: str
+    why_better: List[str] = Field(default_factory=list)
+    trade_offs: List[str] = Field(default_factory=list)
+    unverified_fields: List[str] = Field(default_factory=list)
     mrp: Optional[str] = None
     net_quantity: Optional[str] = None
+    price_per_unit: Optional[float] = None
+    price_unit: Optional[str] = None
     image_url: Optional[str] = None
+    data_source: Optional[str] = None
 
 
 class ProductAnalysisResponse(BaseModel):
@@ -68,27 +113,56 @@ class ProductAnalysisResponse(BaseModel):
     name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    sub_category: Optional[str] = None
+    variant: Optional[str] = None
     product_type: Optional[str] = None
     score: Optional[float] = None
     rating_tier: Optional[str] = None
     rating_label: Optional[str] = None
     nutri_score: Optional[str] = None
     safety_score: Optional[float] = None
+    score_status: ScoreStatus = "insufficient_data"
+    score_confidence: Optional[ConfidenceLevel] = None
+    score_reason: Optional[str] = None
+    missing_score_fields: List[str] = Field(default_factory=list)
+    score_factors: List[ScoreFactor] = Field(default_factory=list)
     summary: str
     image_url: Optional[str] = None
     ingredients_text: Optional[str] = None
     ingredients_list: Optional[List[str]] = None
+    allergens: List[str] = Field(default_factory=list)
+    claims: List[str] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
     flagged_ingredients: List[FlaggedIngredient] = Field(default_factory=list)
     positive_points: List[str] = Field(default_factory=list)
     negative_points: List[str] = Field(default_factory=list)
     legal_metrology: LegalMetrology
     alternatives: List[AlternativeProduct] = Field(default_factory=list)
+    alternatives_status: Literal["ok", "insufficient_data", "none_found"] = "insufficient_data"
+    alternatives_reason: Optional[str] = None
     scanned_at: Optional[str] = None
     pack_verified: Optional[bool] = None
     nutrition_facts: Dict[str, float] = Field(default_factory=dict)
+    nutrition_per_serving: Dict[str, float] = Field(default_factory=dict)
+    serving_size: Optional[str] = None
+    veg_non_veg_mark: Optional[str] = None
     quantity: Optional[str] = None
     categories_tags: List[str] = Field(default_factory=list)
     labels_tags: List[str] = Field(default_factory=list)
     nova_group: Optional[int] = None
     source: Optional[str] = None
     source_urls: List[str] = Field(default_factory=list)
+    extraction: Optional[ProductExtractionResult] = None
+    extraction_conflicts: List[ExtractionConflict] = Field(default_factory=list)
+    field_sources: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sync_additive_statuses(self) -> "ProductAnalysisResponse":
+        if "score_status" not in self.model_fields_set:
+            if self.score is not None or self.safety_score is not None:
+                self.score_status = "ok"
+            else:
+                self.score_status = "insufficient_data"
+        if "alternatives_status" not in self.model_fields_set and self.alternatives:
+            self.alternatives_status = "ok"
+        return self

@@ -1,5 +1,7 @@
-from typing import Literal, Optional, List
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
+
+from safescan_engines.schemas import RetakeReason
 
 
 class ScanResponse(BaseModel):
@@ -7,6 +9,18 @@ class ScanResponse(BaseModel):
     status: str = "success"
     message: Optional[str] = None
     ocr_fields: Optional[dict] = None
+
+
+class RetakePhotoResponse(BaseModel):
+    """Structured HTTP 422 payload returned when uploaded packaging photos are unusable."""
+
+    code: Literal["retake_photo"] = "retake_photo"
+    status: Literal["retake_photo"] = "retake_photo"
+    detail: str
+    reason: RetakeReason
+    reasons: List[RetakeReason] = Field(default_factory=list)
+    guidance: str
+    panel_index: Optional[int] = None
 
 
 class AnalyzeRequest(BaseModel):

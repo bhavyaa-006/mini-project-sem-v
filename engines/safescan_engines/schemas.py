@@ -1,7 +1,23 @@
-from typing import Literal
+from enum import Enum
+from typing import Generic, Literal, Optional, TypeVar
 
 from pydantic import BaseModel, Field
-from enum import Enum
+
+T = TypeVar("T")
+
+ConfidenceLevel = Literal["high", "medium", "low"]
+TriStateCheckStatus = Literal["pass", "fail", "insufficient_data"]
+LegalMetrologyOverallStatus = Literal["compliant", "non_compliant", "insufficient_data"]
+ScoreStatus = Literal["ok", "insufficient_data"]
+RetakeReason = Literal[
+    "blurry",
+    "glare",
+    "cut_off",
+    "label_not_visible",
+    "too_dark",
+    "unreadable",
+]
+VegMark = Literal["veg", "non_veg", "egg", "vegan"]
 
 
 class ProductDomain(str, Enum):
@@ -111,3 +127,105 @@ class AuditReportPayload(BaseModel):
     compliance: ComplianceResult
     alternatives: list[NormalizedProduct] = Field(default_factory=list)
     summary_highlights: list[str] = Field(default_factory=list)
+
+
+class ExtractedField(BaseModel, Generic[T]):
+    """Single extracted label field with value (null if missing), confidence, and provenance."""
+
+    value: Optional[T] = None
+    confidence: Optional[ConfidenceLevel] = None
+    source: Optional[str] = None
+    image_index: Optional[int] = None
+    region: Optional[str] = None
+    validation_note: Optional[str] = None
+
+
+class LabelRegionTranscription(BaseModel):
+    """Pass 1 verbatim transcription grouped by packaging region."""
+
+    front_panel: Optional[str] = None
+    ingredients: Optional[str] = None
+    nutrition_facts: Optional[str] = None
+    legal_block: Optional[str] = None
+    barcode_area: Optional[str] = None
+    other: Optional[str] = None
+    image_quality_ok: bool = True
+    unusable_reasons: list[RetakeReason] = Field(default_factory=list)
+    quality_notes: Optional[str] = None
+
+
+class CertificationMark(BaseModel):
+    """Licence or certification mark/number found on the package."""
+
+    scheme: str
+    number: Optional[str] = None
+    confidence: Optional[ConfidenceLevel] = None
+    source: Optional[str] = None
+    is_valid_format: Optional[bool] = None
+
+
+class ExtractionConflict(BaseModel):
+    """Records disagreement between multiple panels/sources for the same field."""
+
+    field: str
+    values: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    chosen_value: Optional[str] = None
+    chosen_source: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class ProductExtractionResult(BaseModel):
+    """Full structured product extraction with per-field confidence and source."""
+
+    product_name: ExtractedField[str] = Field(default_factory=ExtractedField)
+    brand: ExtractedField[str] = Field(default_factory=ExtractedField)
+    category: ExtractedField[Literal["food", "cosmetic"]] = Field(
+        default_factory=ExtractedField
+    )
+    sub_category: ExtractedField[str] = Field(default_factory=ExtractedField)
+    variant: ExtractedField[str] = Field(default_factory=ExtractedField)
+    ingredients: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    nutrition_per_100g: ExtractedField[dict[str, float]] = Field(
+        default_factory=ExtractedField
+    )
+    nutrition_per_serving: ExtractedField[dict[str, float]] = Field(
+        default_factory=ExtractedField
+    )
+    serving_size: ExtractedField[str] = Field(default_factory=ExtractedField)
+    allergens: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    claims: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    warnings: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    net_quantity: ExtractedField[str] = Field(default_factory=ExtractedField)
+    mrp: ExtractedField[str] = Field(default_factory=ExtractedField)
+    mrp_value: ExtractedField[float] = Field(default_factory=ExtractedField)
+    batch_number: ExtractedField[str] = Field(default_factory=ExtractedField)
+    manufacture_date: ExtractedField[str] = Field(default_factory=ExtractedField)
+    expiry_date: ExtractedField[str] = Field(default_factory=ExtractedField)
+    manufacturer_name: ExtractedField[str] = Field(default_factory=ExtractedField)
+    manufacturer_address: ExtractedField[str] = Field(default_factory=ExtractedField)
+    country_of_origin: ExtractedField[str] = Field(default_factory=ExtractedField)
+    fssai_license_number: ExtractedField[str] = Field(default_factory=ExtractedField)
+    isi_bis_number: ExtractedField[str] = Field(default_factory=ExtractedField)
+    cdsco_license_number: ExtractedField[str] = Field(default_factory=ExtractedField)
+    other_certifications: list[CertificationMark] = Field(default_factory=list)
+    barcode: ExtractedField[str] = Field(default_factory=ExtractedField)
+    consumer_care_details: ExtractedField[str] = Field(default_factory=ExtractedField)
+    veg_non_veg_mark: ExtractedField[VegMark] = Field(default_factory=ExtractedField)
+    raw_transcription: Optional[LabelRegionTranscription] = None
+    raw_ocr_text: Optional[str] = None
+    conflicts: list[ExtractionConflict] = Field(default_factory=list)
+    field_sources: dict[str, str] = Field(default_factory=dict)
+    image_hashes: list[str] = Field(default_factory=list)
+    model_used: Optional[str] = None
+
+
+class ScoreFactor(BaseModel):
+    """Single deterministic factor contributing to the safety/health score."""
+
+    factor: str
+    impact: Literal["positive", "negative", "neutral", "cap"]
+    detail: str
+    points: Optional[float] = None
+    source: Optional[str] = None
+
