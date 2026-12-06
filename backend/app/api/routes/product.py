@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
 from app.api.deps import get_db
-from app.schemas.product import ProductResponse
+from app.schemas.product import ProductResponse, product_to_response
 from app.services.product_service import get_or_fetch_product
 
 router = APIRouter(prefix="/products", tags=["products"])
@@ -37,4 +37,4 @@ async def get_product(
         float(stage.get("db_ms", 0.0)),
         round((time.perf_counter() - t0) * 1000, 1),
     )
-    return product
+    return product_to_response(product)

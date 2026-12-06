@@ -34,17 +34,34 @@ class AlternativeProduct {
   }
 
   factory AlternativeProduct.fromJson(Map<String, dynamic> json) {
-    final rawCategory = json['category']?.toString().toLowerCase();
+    final nestedProduct = asJsonMap(json['product']);
+    final nested = <Map<String, dynamic>>[nestedProduct];
     return AlternativeProduct(
       product: Product(
-        id: json['id']?.toString(),
-        barcode: json['barcode']?.toString() ?? '',
-        name: json['name']?.toString() ?? '',
-        brand: json['brand']?.toString() ?? '',
-        category: (rawCategory == 'cosmetic' || rawCategory == 'cosmetics')
-            ? ProductCategory.cosmetic
-            : ProductCategory.food,
-        imageUrl: json['image_url']?.toString(),
+        id: pickJsonText(json, const <String>['product_id', 'id'], nestedMaps: nested),
+        barcode:
+            pickJsonText(json, const <String>['barcode'], nestedMaps: nested) ??
+            '',
+        name:
+            pickJsonText(
+              json,
+              const <String>['product_name', 'name', 'product_name_en'],
+              nestedMaps: nested,
+            ) ??
+            '',
+        brand:
+            pickJsonText(json, const <String>['brand', 'brands'], nestedMaps: nested) ??
+            '',
+        category: parseProductCategoryFromJson(
+          json,
+          nestedMaps: nested,
+          fallback: ProductCategory.food,
+        ),
+        imageUrl: pickJsonText(
+          json,
+          const <String>['image_url', 'image_front_url'],
+          nestedMaps: nested,
+        ),
       ),
       safetyScore: (json['score'] as num?)?.round().clamp(0, 100),
       reason: json['highlight_reason']?.toString() ?? '',

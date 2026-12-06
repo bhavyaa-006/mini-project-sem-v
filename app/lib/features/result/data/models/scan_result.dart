@@ -115,16 +115,26 @@ class ScanResult {
   };
 
   factory ScanResult.fromJson(Map<String, dynamic> json) {
-    final productId = json['id']?.toString();
-    final rawType = (json['product_type'] ?? json['category'])
-        ?.toString()
-        .trim()
-        .toLowerCase();
-    final category = switch (rawType) {
-      'food' => ProductCategory.food,
-      'cosmetic' || 'cosmetics' => ProductCategory.cosmetic,
-      _ => ProductCategory.unknown,
-    };
+    final productMap = asJsonMap(json['product']);
+    final extractionMap = asJsonMap(json['extraction']);
+    final complianceMap = asJsonMap(
+      json['food_compliance'] ?? json['cosmetic_compliance'],
+    );
+    final nestedMaps = <Map<String, dynamic>>[
+      productMap,
+      complianceMap,
+      extractionMap,
+    ];
+
+    final productId = pickJsonText(
+      json,
+      const <String>['product_id', 'id'],
+      nestedMaps: <Map<String, dynamic>>[productMap],
+    );
+    final category = parseProductCategoryFromJson(
+      json,
+      nestedMaps: nestedMaps,
+    );
     final rawScore = json['score'];
     final score = rawScore is num && rawScore.isFinite
         ? rawScore.round().clamp(0, 100)
@@ -132,7 +142,24 @@ class ScanResult {
     final flags = _mapList(
       json['flagged_ingredients'],
     ).map(FlaggedIngredient.fromJson).toList();
-    final backendIngredients = _stringList(json['ingredients_list']);
+    final ingredientsText = cleanJsonText(json['ingredients_text']);
+    final extractionIngredients = _stringList(
+      asJsonMap(extractionMap['ingredients'])['value'],
+    );
+    final listFromKeys = _stringList(
+      json['ingredients_list'] ?? json['ingredients'],
+    );
+    final backendIngredients = listFromKeys.isNotEmpty
+        ? listFromKeys
+        : (extractionIngredients.isNotEmpty
+              ? extractionIngredients
+              : (ingredientsText != null
+                    ? ingredientsText
+                          .split(RegExp(r'[,;]'))
+                          .map((item) => item.trim())
+                          .where((item) => item.isNotEmpty)
+                          .toList(growable: false)
+                    : const <String>[]));
     final ingredientNames = backendIngredients.isNotEmpty
         ? backendIngredients
         : flags.map((item) => item.name).toList();
@@ -191,18 +218,43 @@ class ScanResult {
               .toList(growable: false)
         : rawNegative;
 
+    final resolvedNutritionFacts = _numberMap(
+      json['nutrition_facts'] ??
+          json['nutrition_per_100g'] ??
+          asJsonMap(extractionMap['nutrition_per_100g'])['value'],
+    );
+
     return ScanResult(
       id: json['scan_id']?.toString() ?? '',
       product: Product(
-        id: json['product_id']?.toString() ?? productId,
-        barcode: json['barcode']?.toString() ?? '',
-        name:
-            (json['name'] ?? json['product_name'] ?? json['product_name_en'])
-                ?.toString() ??
+        id: productId,
+        barcode:
+            pickJsonText(
+              json,
+              const <String>['barcode'],
+              nestedMaps: nestedMaps,
+            ) ??
             '',
-        brand: (json['brand'] ?? json['brands'])?.toString() ?? '',
+        name:
+            pickJsonText(
+              json,
+              const <String>['product_name', 'name', 'product_name_en'],
+              nestedMaps: nestedMaps,
+            ) ??
+            '',
+        brand:
+            pickJsonText(
+              json,
+              const <String>['brand', 'brands'],
+              nestedMaps: nestedMaps,
+            ) ??
+            '',
         category: category,
-        imageUrl: (json['image_url'] ?? json['image_front_url'])?.toString(),
+        imageUrl: pickJsonText(
+          json,
+          const <String>['image_url', 'image_front_url', 'thumbnail_url'],
+          nestedMaps: nestedMaps,
+        ),
       ),
       timestamp: timestamp ?? DateTime.now(),
       overallSafetyScore: score,
@@ -240,13 +292,13 @@ class ScanResult {
       ratingTier: json['rating_tier']?.toString(),
       ratingLabel: json['rating_label']?.toString(),
       safetyScore: (json['safety_score'] as num?)?.round(),
-      ingredientsText: json['ingredients_text']?.toString(),
+      ingredientsText: ingredientsText ?? json['ingredients_text']?.toString(),
       packVerified: json['pack_verified'] as bool?,
       positivePoints: verifiedItems,
       negativePoints: uncertainItems,
       nutritionFacts: category == ProductCategory.cosmetic
           ? const <String, double>{}
-          : _numberMap(json['nutrition_facts']),
+          : resolvedNutritionFacts,
       alternatives: alternatives,
       source: json['source']?.toString(),
       sourceUrls: _stringList(json['sources'] ?? json['source_urls']),
@@ -289,6 +341,7 @@ class ScanResult {
     'id': product.id,
     'barcode': product.barcode.isEmpty ? null : product.barcode,
     'name': product.name,
+    'product_name': product.name,
     'brand': product.brand,
     'category': product.category.name,
     'product_type': productType,
@@ -301,6 +354,7 @@ class ScanResult {
     'image_url': product.imageUrl,
     'ingredients_text': ingredientsText,
     'ingredients_list': ingredients.map((item) => item.name).toList(),
+    'ingredients': ingredients.map((item) => item.name).toList(),
     'flagged_ingredients': flaggedIngredients
         .map((item) => item.toJson())
         .toList(),

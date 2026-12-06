@@ -358,7 +358,9 @@ class _ResultDataView extends StatelessWidget {
                       child: Text(
                         result.product.name.isNotEmpty
                             ? result.product.name
-                            : 'Label Scan Result',
+                            : (result.ingredients.isNotEmpty
+                                  ? 'Label Scan Result'
+                                  : 'Not Identified'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: AppTypography.title,
@@ -519,20 +521,26 @@ class _ProductIdentity extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isGenuinelyEmpty =
+        result.product.name.isEmpty && result.ingredients.isEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Text(
           result.product.name.isNotEmpty
               ? result.product.name
-              : 'Label Scan Result',
+              : (result.ingredients.isNotEmpty
+                    ? 'Label Scan Result'
+                    : 'Not Identified'),
           style: AppTypography.headline,
         ),
         const SizedBox(height: AppSpacing.xs),
         Text(
           result.product.brand.isNotEmpty
               ? result.product.brand
-              : 'Brand not identified',
+              : (isGenuinelyEmpty
+                    ? 'Brand not identified'
+                    : 'Brand unavailable'),
           style: AppTypography.bodySmall,
         ),
         const SizedBox(height: AppSpacing.sm),
@@ -567,7 +575,9 @@ class _ProductIdentity extends StatelessWidget {
                     switch (result.product.category) {
                       ProductCategory.food => 'Food',
                       ProductCategory.cosmetic => 'Cosmetics',
-                      ProductCategory.unknown => 'Category not identified',
+                      ProductCategory.unknown => isGenuinelyEmpty
+                          ? 'Category not identified'
+                          : 'Category unavailable',
                     },
                     style: AppTypography.label.copyWith(
                       color: AppColors.primary,

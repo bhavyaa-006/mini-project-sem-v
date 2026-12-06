@@ -22,6 +22,8 @@ class HistoryItem {
   final String complianceStatus;
 
   factory HistoryItem.fromJson(Map<String, dynamic> json) {
+    final nestedProduct = asJsonMap(json['product']);
+    final nested = <Map<String, dynamic>>[nestedProduct];
     final rawScore = json['score'];
     final score = rawScore is num && rawScore.isFinite
         ? rawScore.round().clamp(0, 100)
@@ -30,16 +32,26 @@ class HistoryItem {
       id: json['id']?.toString() ?? '',
       resultId: json['id']?.toString(),
       product: Product(
-        id: json['product_id']?.toString(),
-        barcode: '',
-        name: json['product_name']?.toString() ?? '',
-        brand: json['brand']?.toString() ?? '',
-        category: switch (json['category']?.toString().toLowerCase()) {
-          'food' => ProductCategory.food,
-          'cosmetic' || 'cosmetics' => ProductCategory.cosmetic,
-          _ => ProductCategory.unknown,
-        },
-        imageUrl: json['thumbnail_url']?.toString(),
+        id: pickJsonText(json, const <String>['product_id', 'id'], nestedMaps: nested),
+        barcode:
+            pickJsonText(json, const <String>['barcode'], nestedMaps: nested) ??
+            '',
+        name:
+            pickJsonText(
+              json,
+              const <String>['product_name', 'name', 'product_name_en'],
+              nestedMaps: nested,
+            ) ??
+            '',
+        brand:
+            pickJsonText(json, const <String>['brand', 'brands'], nestedMaps: nested) ??
+            '',
+        category: parseProductCategoryFromJson(json, nestedMaps: nested),
+        imageUrl: pickJsonText(
+          json,
+          const <String>['thumbnail_url', 'image_url', 'image_front_url'],
+          nestedMaps: nested,
+        ),
       ),
       safetyScore: score,
       scoreStatus:

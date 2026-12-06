@@ -179,9 +179,20 @@ def _product_name(product: Product) -> str | None:
         "",
         "unknown",
         "unknown product",
+        "unidentified",
+        "unidentified label",
+        "not identified",
+        "null",
     }:
         return product.name.strip()
-    return _off_text(product.off_data, "product_name", "product_name_en")
+    return _off_text(
+        product.off_data,
+        "product_name",
+        "product_name_en",
+        "name",
+        "generic_name",
+        "generic_name_en",
+    )
 
 
 def _product_brand(product: Product) -> str | None:
@@ -3001,7 +3012,41 @@ def _apply_structured_extraction_fields(
     if unit_sale_val:
         legal_updates["unit_sale_price"] = unit_sale_val
 
+    resolved_top_name = (
+        response.name
+        or response.product_name
+        or (effective_structured.product_name.value if effective_structured else None)
+        or _off_text(product.off_data if product is not None else None, "product_name", "product_name_en", "name")
+    )
+    resolved_top_brand = (
+        response.brand
+        or (effective_structured.brand.value if effective_structured else None)
+        or _off_text(product.off_data if product is not None else None, "brands", "brand")
+    )
+    resolved_top_category = response.category or (
+        to_internal_category(effective_structured.category.value)
+        if effective_structured is not None and effective_structured.category.value
+        else None
+    )
+    resolved_top_type = response.product_type or normalize_product_type(
+        resolved_top_category
+        or (effective_structured.category.value if effective_structured is not None else None)
+    )
+    resolved_ings = list(response.ingredients_list or response.ingredients or [])
+    if not resolved_ings and effective_structured is not None and effective_structured.ingredients.value:
+        resolved_ings = [str(item).strip() for item in effective_structured.ingredients.value if str(item).strip()]
+    if not resolved_ings and response.ingredients_text:
+        resolved_ings = split_ingredients(response.ingredients_text)
+
     base_updates: dict[str, Any] = {
+        "name": resolved_top_name,
+        "product_name": resolved_top_name,
+        "brand": resolved_top_brand,
+        "category": resolved_top_category,
+        "product_type": resolved_top_type,
+        "ingredients_list": resolved_ings,
+        "ingredients": resolved_ings,
+        "ingredients_text": response.ingredients_text or (", ".join(resolved_ings) if resolved_ings else None),
         "barcode": response.barcode or (effective_structured.barcode.value if effective_structured else None),
         "sub_category": (
             (effective_structured.sub_category.value if effective_structured else None)
@@ -3707,13 +3752,27 @@ class EngineAdapter:
                 "Product category could not be identified; cannot suggest category alternatives."
             )
 
+        resolved_unidentified_name = (
+            (vision.product_name if vision is not None else None)
+            or (structured_extraction.product_name.value if structured_extraction is not None else None)
+            or (_product_name(product) if product is not None else None)
+        )
+        resolved_unidentified_brand = (
+            (vision.brand if vision is not None else None)
+            or (structured_extraction.brand.value if structured_extraction is not None else None)
+            or (_product_brand(product) if product is not None else None)
+        )
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
             extraction_path="label_ocr",
             id=None,
-            barcode=structured_extraction.barcode.value if structured_extraction else None,
-            name=vision.product_name if vision is not None else None,
-            brand=vision.brand if vision is not None else None,
+            barcode=(
+                (structured_extraction.barcode.value if structured_extraction else None)
+                or (product.barcode if product is not None else None)
+            ),
+            name=resolved_unidentified_name,
+            product_name=resolved_unidentified_name,
+            brand=resolved_unidentified_brand,
             category=effective_category,
             sub_category=target_sub,
             product_type=normalize_product_type(effective_category),
@@ -3783,7 +3842,7 @@ class EngineAdapter:
         ingredient_list = split_ingredients(ingredients_text)
         domain = _product_domain(product)
         if domain is None:
-            return self.analyze_unidentified_label(
+            unidentified_resp = self.analyze_unidentified_label(
                 scan_id=scan_id,
                 ocr_text=ocr_text,
                 product=product,
@@ -3793,12 +3852,17 @@ class EngineAdapter:
                 user_allergies=user_allergies,
                 user_dietary_preferences=user_dietary_preferences,
                 user_ingredient_preferences=user_ingredient_preferences,
-            ).model_copy(update={
+            )
+            merged_name = _product_name(product) or unidentified_resp.name
+            merged_brand = _product_brand(product) or unidentified_resp.brand
+            merged_cat = _product_category(product) or unidentified_resp.category
+            return unidentified_resp.model_copy(update={
                 "id": str(product.id),
-                "name": _product_name(product),
-                "brand": _product_brand(product),
-                "category": _product_category(product),
-                "product_type": normalize_product_type(_product_category(product)),
+                "name": merged_name,
+                "product_name": merged_name,
+                "brand": merged_brand,
+                "category": merged_cat,
+                "product_type": normalize_product_type(merged_cat) or unidentified_resp.product_type,
                 "image_url": _product_image_url(product),
                 "quantity": _off_text(
                     product.off_data, "quantity", "product_quantity"

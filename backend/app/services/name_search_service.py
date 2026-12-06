@@ -703,9 +703,9 @@ async def resolve_and_analyze_by_name(
         resolution.resolution_status if resolution is not None else "fallback",
     )
 
-    if resolution is None:
-        # Clean fallback when OpenRouter key is unset or LLM fails after retries/fallback:
-        # degrade cleanly to retrieved OFF/local record if available, never hallucinating web data.
+    if resolution is None or (resolution.resolution_status == "not_found" and catalog_records):
+        # Clean fallback when LLM key is unset, fails, or returns none/not_found despite catalog hit:
+        # degrade cleanly to retrieved OFF/local record if available, never blanking identity.
         if catalog_records:
             top_rec = catalog_records[0]
             fallback_prod = db.query(Product).filter(Product.name == top_rec.get("product_name")).first()

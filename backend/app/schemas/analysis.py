@@ -1,6 +1,8 @@
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
+from safescan_engines.classifier import normalize_product_type, to_internal_category
+from safescan_engines.health.ingredient_matcher import split_ingredients
 from safescan_engines.schemas import (
     ConfidenceLevel,
     ExtractionConflict,
@@ -11,6 +13,26 @@ from safescan_engines.schemas import (
     SearchCandidate,
     TriStateCheckStatus,
 )
+
+_EMPTY_IDENTITY_SENTINELS = {
+    "",
+    "unknown",
+    "unknown product",
+    "unidentified",
+    "unidentified label",
+    "not identified",
+    "null",
+    "none",
+}
+
+
+def _clean_scalar_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.casefold() in _EMPTY_IDENTITY_SENTINELS:
+        return None
+    return cleaned
 
 
 class FlaggedIngredient(BaseModel):
@@ -120,6 +142,7 @@ class ProductAnalysisResponse(BaseModel):
     id: Optional[str] = None
     barcode: Optional[str] = None
     name: Optional[str] = None
+    product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
     sub_category: Optional[str] = None
@@ -141,6 +164,7 @@ class ProductAnalysisResponse(BaseModel):
     image_url: Optional[str] = None
     ingredients_text: Optional[str] = None
     ingredients_list: Optional[List[str]] = None
+    ingredients: List[str] = Field(default_factory=list)
     allergens: List[str] = Field(default_factory=list)
     claims: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
@@ -202,6 +226,78 @@ class ProductAnalysisResponse(BaseModel):
 
     @model_validator(mode="after")
     def _sync_additive_statuses(self) -> "ProductAnalysisResponse":
+        # Hoist nested extraction / compliance identity and formulation fields to top level cleanly.
+        ext = self.extraction
+        hoisted_name = (
+            _clean_scalar_text(self.product_name)
+            or _clean_scalar_text(self.name)
+            or (_clean_scalar_text(ext.product_name.value) if ext is not None else None)
+            or (_clean_scalar_text(self.food_compliance.get("product_name")) if isinstance(self.food_compliance, dict) else None)
+            or (_clean_scalar_text(self.cosmetic_compliance.get("product_name")) if isinstance(self.cosmetic_compliance, dict) else None)
+        )
+        self.name = hoisted_name
+        self.product_name = hoisted_name
+
+        hoisted_brand = (
+            _clean_scalar_text(self.brand)
+            or (_clean_scalar_text(ext.brand.value) if ext is not None else None)
+            or (_clean_scalar_text(self.food_compliance.get("brand")) if isinstance(self.food_compliance, dict) else None)
+            or (_clean_scalar_text(self.cosmetic_compliance.get("brand")) if isinstance(self.cosmetic_compliance, dict) else None)
+        )
+        if hoisted_brand:
+            self.brand = hoisted_brand
+
+        norm_type = normalize_product_type(
+            self.product_type
+            or self.category
+            or (ext.category.value if ext is not None else None)
+        )
+        if not self.category and norm_type:
+            self.category = to_internal_category(norm_type)
+        if not self.product_type and norm_type:
+            self.product_type = norm_type
+
+        if not self.barcode and ext is not None and _clean_scalar_text(ext.barcode.value):
+            self.barcode = _clean_scalar_text(ext.barcode.value)
+
+        ing_from_list = [str(item).strip() for item in (self.ingredients_list or []) if str(item).strip()]
+        ing_from_top = [str(item).strip() for item in (self.ingredients or []) if str(item).strip()]
+        ing_from_ext = (
+            [str(item).strip() for item in (ext.ingredients.value or []) if str(item).strip()]
+            if ext is not None and ext.ingredients.value
+            else []
+        )
+        resolved_ingredients = (
+            ing_from_list
+            or ing_from_top
+            or ing_from_ext
+            or (split_ingredients(self.ingredients_text) if self.ingredients_text else [])
+        )
+        if resolved_ingredients:
+            self.ingredients = list(resolved_ingredients)
+            if self.ingredients_list is None or not self.ingredients_list:
+                self.ingredients_list = list(resolved_ingredients)
+            if not self.ingredients_text:
+                self.ingredients_text = ", ".join(resolved_ingredients)
+        else:
+            self.ingredients = []
+
+        if self.product_type != "cosmetics" and self.category != "cosmetic":
+            ext_nutr = (
+                dict(ext.nutrition_per_100g.value)
+                if ext is not None and isinstance(ext.nutrition_per_100g.value, dict) and ext.nutrition_per_100g.value
+                else None
+            )
+            if not self.nutrition_facts and self.nutrition_per_100g:
+                self.nutrition_facts = dict(self.nutrition_per_100g)
+            elif not self.nutrition_facts and ext_nutr:
+                self.nutrition_facts = dict(ext_nutr)
+            if self.nutrition_per_100g is None and self.nutrition_facts:
+                self.nutrition_per_100g = dict(self.nutrition_facts)
+        else:
+            self.nutrition_facts = {}
+            self.nutrition_per_100g = None
+
         if "score_status" not in self.model_fields_set and self.resolution_status == "resolved":
             if self.score is not None or self.safety_score is not None:
                 self.score_status = "ok"

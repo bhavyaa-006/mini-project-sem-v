@@ -207,9 +207,22 @@ def parse_product_fields(raw: dict, barcode: str, category: str) -> dict:
         if resolved_type == "cosmetics" or raw_nutri not in {"A", "B", "C", "D", "E"}
         else raw_nutri
     )
+    resolved_name = None
+    for name_key in (
+        "product_name",
+        "product_name_en",
+        "name",
+        "generic_name",
+        "generic_name_en",
+        "abbreviated_product_name",
+    ):
+        cand = str(enriched.get(name_key) or "").strip()
+        if cand and cand.casefold() not in {"unknown", "unknown product", "unidentified", "null", "none"}:
+            resolved_name = cand
+            break
     return {
         "barcode": barcode,
-        "name": enriched.get("product_name") or enriched.get("product_name_en") or "Unknown",
+        "name": resolved_name or "Unknown",
         "brand": enriched.get("brands", "") or enriched.get("brand", ""),
         "category": resolved_category,
         "ingredients_text": enriched.get("ingredients_text") or enriched.get("ingredients_text_en", ""),

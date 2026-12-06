@@ -40,9 +40,25 @@ def build_history_item_for_scan(scan: Scan) -> ScanHistoryItem:
     report = _json_dict(result.report_json if result is not None else None)
 
     product_id = snap.get("product_id") or (str(product.id) if product is not None else None)
-    product_name = report.get("name") or snap.get("name") or (product.name if product is not None else None)
+    raw_name = (
+        report.get("product_name")
+        or report.get("name")
+        or snap.get("product_name")
+        or snap.get("name")
+        or (product.name if product is not None else None)
+    )
+    product_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str)
+        and raw_name.strip().casefold() not in {"", "unknown", "unknown product", "unidentified", "null"}
+        else None
+    )
     brand = report.get("brand") or snap.get("brand") or (product.brand if product is not None else None)
-    category = report.get("category") or snap.get("category") or (product.category if product is not None else None)
+    category = (
+        report.get("category")
+        or snap.get("category")
+        or (product.category if product is not None else None)
+    )
     sub_category = report.get("sub_category") or snap.get("sub_category")
     variant = report.get("variant") or snap.get("variant")
     barcode = scan.barcode or report.get("barcode") or snap.get("barcode") or (product.barcode if product is not None else None)

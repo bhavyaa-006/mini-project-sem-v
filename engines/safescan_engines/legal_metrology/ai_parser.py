@@ -1601,14 +1601,51 @@ async def _run_two_pass_single_target_sequence_async(
         http_client_cls=httpx.AsyncClient,
     )
     if p2_res.parsed is None:
-        logger.info("[SCAN] step=vision_pass2 non_null_fields=0")
+        logger.info("[SCAN] step=vision_pass2 non_null_fields=0; using Pass-1 transcription fallback")
+        from safescan_engines.health.ingredient_matcher import split_ingredients as _split_ing
+
+        raw_ing_list = _split_ing(transcription.ingredients or "")
+        front_lines = [
+            ln.strip()
+            for ln in (transcription.front_panel or "").splitlines()
+            if ln.strip() and len(ln.strip()) >= 2
+        ]
+        fallback_name = front_lines[0][:120] if front_lines else None
+        fallback_cat: Optional[Literal["food", "cosmetic"]] = (
+            "cosmetic" if resolved_domain == "cosmetics" else "food"
+        )
+        fallback_structured = ProductExtractionResult(
+            product_name=ExtractedField(
+                value=fallback_name,
+                confidence="low" if fallback_name else None,
+                region="front_panel" if fallback_name else None,
+                source="vision_pass1",
+            ),
+            category=ExtractedField(
+                value=fallback_cat,
+                confidence="low",
+                region="front_panel",
+                source="vision_pass1",
+            ),
+            ingredients=ExtractedField(
+                value=raw_ing_list or None,
+                confidence="medium" if raw_ing_list else None,
+                region="ingredients" if raw_ing_list else None,
+                source="vision_pass1" if raw_ing_list else None,
+            ),
+            raw_ocr_text=transcribed_text,
+            panel_index=panel_index,
+            image_hash=image_hash,
+            model_used=p1_res.model_used,
+            extraction_notes=["Structured Pass 2 unavailable; preserved Pass 1 label transcription."],
+        )
         return (
+            fallback_structured,
+            False,
             None,
-            p2_res.retryable,
-            p2_res.error,
             None,
-            p2_res.provider_used or p1_res.provider_used,
-            p2_res.model_used or p1_res.model_used,
+            p1_res.provider_used,
+            p1_res.model_used,
             p1_res.used_fallback or p2_res.used_fallback,
         )
 

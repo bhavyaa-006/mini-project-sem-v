@@ -156,5 +156,48 @@ void main() {
         expect(legal.checks.first.source, 'ocr_ai');
       },
     );
+
+    test(
+      'maps top-level product_name, ingredients, nutrition_per_100g and nested fallback keys cleanly',
+      () {
+        final topLevel = ScanResult.fromJson(<String, dynamic>{
+          'scan_id': 'top-1',
+          'product_name': 'Classic Peanut Butter',
+          'name': 'Unknown Product',
+          'brand': 'Pintola',
+          'product_type': 'food',
+          'ingredients': <String>['Roasted Peanuts'],
+          'nutrition_per_100g': <String, dynamic>{'energy_kcal': 625.0},
+          'legal_metrology': null,
+        });
+        expect(topLevel.product.name, 'Classic Peanut Butter');
+        expect(topLevel.product.brand, 'Pintola');
+        expect(topLevel.product.category, ProductCategory.food);
+        expect(topLevel.ingredients.map((e) => e.name), <String>['Roasted Peanuts']);
+        expect(topLevel.nutritionFacts['energy_kcal'], 625.0);
+
+        final nested = ScanResult.fromJson(<String, dynamic>{
+          'scan_id': 'nested-1',
+          'name': null,
+          'product': <String, dynamic>{
+            'product_name': 'Herbal Shampoo',
+            'brand': 'Himalaya',
+            'product_type': 'cosmetics',
+          },
+          'extraction': <String, dynamic>{
+            'ingredients': <String, dynamic>{
+              'value': <String>['Aqua', 'Sodium Laureth Sulfate'],
+            },
+          },
+        });
+        expect(nested.product.name, 'Herbal Shampoo');
+        expect(nested.product.brand, 'Himalaya');
+        expect(nested.product.category, ProductCategory.cosmetic);
+        expect(
+          nested.ingredients.map((e) => e.name),
+          <String>['Aqua', 'Sodium Laureth Sulfate'],
+        );
+      },
+    );
   });
 }
