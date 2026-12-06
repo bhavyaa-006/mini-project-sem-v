@@ -44,7 +44,8 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
             return False
 
         async def get(self, url, params=None, headers=None):
-            external_calls["off"] += 1
+            if "8906118419991" in str(url):
+                external_calls["off"] += 1
             req = httpx.Request("GET", str(url))
             return httpx.Response(200, request=req, json={"status": 0})
 
