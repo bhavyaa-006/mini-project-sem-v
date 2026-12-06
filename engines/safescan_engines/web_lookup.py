@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 import json
 import logging
 import re
+import time
 from typing import Any, Literal, Optional
 
 import httpx
@@ -38,6 +39,7 @@ from safescan_engines.data_sources.normalizer import (
     is_indian_market_product,
     normalize_nutrition_units,
 )
+from safescan_engines.http_pool import borrow_async_client
 from safescan_engines.legal_metrology.ai_parser import _clean_scalar
 from safescan_engines.llm_client import (
     DEFAULT_CLOUDFLARE_MODEL,
@@ -61,14 +63,16 @@ from safescan_engines.schemas import (
 
 logger = logging.getLogger(__name__)
 
-_SEARCH_TIMEOUT_SECONDS = 8.0
-_PAGE_FETCH_TIMEOUT_SECONDS = 5.0
-_LLM_WEB_TIMEOUT_SECONDS = 12.0
-_MAX_SNIPPETS_FOR_LLM = 6
+_SEARCH_TIMEOUT_SECONDS = 4.0
+_PAGE_FETCH_TIMEOUT_SECONDS = 2.5
+_LLM_WEB_TIMEOUT_SECONDS = 8.0
+_MAX_SNIPPETS_FOR_LLM = 4
 _MAX_SNIPPET_TITLE_CHARS = 160
 _MAX_SNIPPET_BODY_CHARS = 500
 _MAX_PAGE_BODY_CHARS = 12000
-_MAX_PAGES_TO_FETCH = 3
+_MAX_PAGE_WINDOW_CHARS = 2500
+_MAX_TOTAL_LLM_CONTEXT_CHARS = 6000
+_MAX_PAGES_TO_FETCH = 2
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -261,6 +265,60 @@ def _format_json_ld_summary(products: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+_PRODUCT_WINDOW_KEYWORDS_RE = re.compile(
+    r"\b(?:ingredients?|composition|inci|nutrition|nutritional|mrp|fssai|cdsco|net\s*(?:wt|weight|qty|quantity|vol)|manufacturer|country\s+of\s+origin)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_focused_product_context(
+    raw_text: Optional[str],
+    *,
+    max_chars: int = _MAX_PAGE_WINDOW_CHARS,
+) -> str:
+    """Keep JSON-LD Product lines plus focused ~2.5k-char windows around product spec keywords."""
+    if not raw_text:
+        return ""
+    text = str(raw_text).strip()
+    if len(text) <= max_chars:
+        return text
+
+    lines = text.splitlines()
+    ld_prefix_lines = [line for line in lines[:4] if line.startswith("Product:") or "Brand:" in line]
+    prefix = "\n".join(ld_prefix_lines)
+    budget = max(400, max_chars - (len(prefix) + 1 if prefix else 0))
+
+    windows: list[tuple[int, int]] = []
+    for match in _PRODUCT_WINDOW_KEYWORDS_RE.finditer(text):
+        start = max(0, match.start() - 250)
+        end = min(len(text), match.end() + 900)
+        if windows and start <= windows[-1][1] + 80:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+
+    if not windows:
+        snippet = text[:budget].rstrip()
+        return f"{prefix}\n{snippet}" if prefix else snippet
+
+    parts: list[str] = []
+    used = 0
+    for start, end in windows:
+        chunk = text[start:end].strip()
+        if not chunk:
+            continue
+        remaining = budget - used
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunk = chunk[:remaining].rstrip()
+        parts.append(chunk)
+        used += len(chunk) + 5
+
+    focused = " ... ".join(parts)
+    return f"{prefix}\n{focused}" if prefix else focused
+
+
 async def enrich_snippets_with_full_pages(
     snippets: Sequence[Mapping[str, Any]],
     *,
@@ -268,14 +326,17 @@ async def enrich_snippets_with_full_pages(
     timeout_seconds: float = _PAGE_FETCH_TIMEOUT_SECONDS,
     max_chars: int = _MAX_PAGE_BODY_CHARS,
 ) -> list[dict[str, str]]:
-    """Concurrently fetch top search URLs when full page content is missing, extracting JSON-LD + body text."""
+    """Concurrently fetch top search URLs (max 2, timeout 2.5s) ONLY when Tavily raw_content is empty."""
     enriched: list[dict[str, str]] = [dict(s) for s in snippets]  # type: ignore[arg-type]
+    # Fast-path: skip slow secondary HTML scraping whenever Tavily already returned raw_content.
+    if any(str(item.get("raw_content") or "").strip() for item in enriched):
+        return enriched
+
     to_fetch: list[tuple[int, str]] = []
     for idx, item in enumerate(enriched):
-        raw_md = str(item.get("raw_content") or "").strip()
         short_snip = str(item.get("snippet") or item.get("content") or "").strip()
         url = str(item.get("url") or "").strip()
-        if raw_md or len(short_snip) >= 600:
+        if len(short_snip) >= 600:
             continue
         if url.startswith(("http://", "https://")):
             to_fetch.append((idx, url))
@@ -287,7 +348,10 @@ async def enrich_snippets_with_full_pages(
 
     async def _fetch_one(client: httpx.AsyncClient, idx: int, url: str) -> tuple[int, Optional[str]]:
         try:
-            resp = await client.get(url)
+            resp = await asyncio.wait_for(
+                client.get(url, headers={"User-Agent": _BROWSER_USER_AGENT}),
+                timeout=timeout_seconds,
+            )
             if resp.status_code != 200:
                 return idx, None
             ctype = str(resp.headers.get("content-type") or "").casefold()
@@ -299,23 +363,27 @@ async def enrich_snippets_with_full_pages(
             return idx, None
 
     try:
-        async with httpx.AsyncClient(
+        async with borrow_async_client(
             timeout=timeout_seconds,
-            follow_redirects=True,
             headers={"User-Agent": _BROWSER_USER_AGENT},
         ) as client:
-            fetched_pages = await asyncio.gather(
-                *(_fetch_one(client, idx, url) for idx, url in to_fetch)
+            fetched_pages = await asyncio.wait_for(
+                asyncio.gather(*(_fetch_one(client, idx, url) for idx, url in to_fetch)),
+                timeout=timeout_seconds + 0.3,
             )
     except Exception:
         return enriched
 
-    for idx, page_html in fetched_pages:
-        if not page_html:
-            continue
+    def _parse_page(page_html: str) -> tuple[str, str]:
         ld_products = extract_json_ld_products(page_html)
         ld_summary = _format_json_ld_summary(ld_products)
         body_text = extract_clean_html_body(page_html, max_chars=max_chars)
+        return ld_summary, body_text
+
+    for idx, page_html in fetched_pages:
+        if not page_html:
+            continue
+        ld_summary, body_text = await asyncio.to_thread(_parse_page, page_html)
         existing_snip = str(enriched[idx].get("snippet") or "").strip()
         combined_parts = [p for p in (ld_summary, body_text or existing_snip) if p]
         if combined_parts:
@@ -331,11 +399,13 @@ def sanitize_web_snippets(
     max_snippets: int = _MAX_SNIPPETS_FOR_LLM,
     max_title_chars: int = _MAX_SNIPPET_TITLE_CHARS,
     max_body_chars: int = _MAX_SNIPPET_BODY_CHARS,
+    max_total_chars: Optional[int] = None,
 ) -> list[dict[str, str]]:
-    """Strip HTML/scripts, truncate, and drop snippets containing LLM instruction injections."""
+    """Strip HTML/scripts, focus product spec windows, enforce char cap, and drop prompt injections."""
     safe_snippets: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     dropped = 0
+    total_chars = 0
     for item in snippets or ():
         url = str(item.get("url") or "").strip()
         if not url or url in seen_urls:
@@ -347,7 +417,15 @@ def sanitize_web_snippets(
             or item.get("content")
             or ""
         )
-        body = sanitize_snippet_text(str(raw_body_source), max_chars=max_body_chars)
+        raw_str = str(raw_body_source)
+        body_cap = max_body_chars
+        if max_total_chars is not None:
+            remaining = max_total_chars - total_chars - len(title)
+            if remaining <= 120:
+                break
+            body_cap = max(0, min(max_body_chars, _MAX_PAGE_WINDOW_CHARS, remaining - 3))
+            raw_str = extract_focused_product_context(raw_str, max_chars=body_cap)
+        body = sanitize_snippet_text(raw_str, max_chars=body_cap)
         if is_prompt_injection_snippet(title) or is_prompt_injection_snippet(body):
             dropped += 1
             continue
@@ -355,6 +433,7 @@ def sanitize_web_snippets(
             continue
         seen_urls.add(url)
         safe_snippets.append({"title": title, "url": url, "snippet": body})
+        total_chars += len(title) + len(body)
         if len(safe_snippets) >= max(1, max_snippets):
             break
     if dropped:
@@ -524,22 +603,29 @@ async def _search_tavily(
     query: str,
     api_key: str,
     *,
-    max_results: int = 5,
+    max_results: int = 4,
 ) -> list[dict[str, str]]:
+    capped_results = max(1, min(int(max_results), 4))
     payload = {
         "api_key": api_key.strip(),
         "query": query,
-        "max_results": max_results,
+        "max_results": capped_results,
         "search_depth": "basic",
         "country": "india",
         "include_answer": False,
         "include_raw_content": "markdown",
     }
     try:
-        async with httpx.AsyncClient(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
-            resp = await client.post("https://api.tavily.com/search", json=payload)
+        async with borrow_async_client(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
+            resp = await asyncio.wait_for(
+                client.post("https://api.tavily.com/search", json=payload),
+                timeout=_SEARCH_TIMEOUT_SECONDS,
+            )
             resp.raise_for_status()
             data = resp.json()
+    except asyncio.TimeoutError:
+        logger.warning("Tavily search timed out after %.1fs", _SEARCH_TIMEOUT_SECONDS)
+        return []
     except httpx.HTTPStatusError as exc:
         logger.warning("Tavily search failed with HTTP status %d", exc.response.status_code)
         return []
@@ -551,7 +637,7 @@ async def _search_tavily(
     if not isinstance(results, list):
         return []
     snippets: list[dict[str, str]] = []
-    for item in results[:max_results]:
+    for item in results[:capped_results]:
         if not isinstance(item, Mapping):
             continue
         url = str(item.get("url") or "").strip()
@@ -570,19 +656,25 @@ async def _search_serper(
     query: str,
     api_key: str,
     *,
-    max_results: int = 5,
+    max_results: int = 4,
 ) -> list[dict[str, str]]:
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
     payload = {"q": query, "gl": "in", "num": max_results}
     try:
-        async with httpx.AsyncClient(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
-            resp = await client.post(
-                "https://google.serper.dev/search",
-                headers=headers,
-                json=payload,
+        async with borrow_async_client(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
+            resp = await asyncio.wait_for(
+                client.post(
+                    "https://google.serper.dev/search",
+                    headers=headers,
+                    json=payload,
+                ),
+                timeout=_SEARCH_TIMEOUT_SECONDS,
             )
             resp.raise_for_status()
             data = resp.json()
+    except asyncio.TimeoutError:
+        logger.warning("Serper search timed out after %.1fs", _SEARCH_TIMEOUT_SECONDS)
+        return []
     except httpx.HTTPStatusError as exc:
         logger.warning("Serper search failed with HTTP status %d", exc.response.status_code)
         return []
@@ -708,18 +800,12 @@ def build_web_search_queries(
     ).strip()
 
     if include_site_scope and base_terms:
+        # Single-shot India query (Tavily country="india" already prioritizes top Indian retail domains without cascade latency).
         if norm_domain == "cosmetics":
-            queries.append(
-                f"{base_terms} ingredients INCI mrp net quantity "
-                "site:nykaa.com OR site:purplle.com OR site:tirabeauty.com OR site:amazon.in OR site:1mg.com"
-            )
-            queries.append(f"{base_terms} India ingredients mrp")
+            queries.append(f"{base_terms} ingredients INCI mrp net quantity India")
         else:
-            queries.append(
-                f"{base_terms} ingredients nutrition facts fssai mrp "
-                "site:bigbasket.com OR site:blinkit.com OR site:zeptonow.com OR site:amazon.in OR site:jiomart.com"
-            )
-            queries.append(f"{base_terms} India ingredients nutrition fssai mrp")
+            queries.append(f"{base_terms} ingredients nutrition facts fssai mrp India")
+        return list(dict.fromkeys(queries))
 
     if norm_domain == "cosmetics":
         if clean_code and (clean_brand or clean_name):
@@ -938,8 +1024,9 @@ async def extract_web_product_with_llm(
 
     safe_snippets = sanitize_web_snippets(
         snippets,
-        max_snippets=5,
-        max_body_chars=_MAX_PAGE_BODY_CHARS,
+        max_snippets=4,
+        max_body_chars=_MAX_PAGE_WINDOW_CHARS,
+        max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
     )
     if not safe_snippets:
         return None
@@ -1154,6 +1241,7 @@ def web_extraction_to_off_payload(
         "_safescan_match_confidence": extraction.match_confidence,
         "_safescan_inferred_category": extraction.sub_category or extraction.category,
         "_safescan_web_fields": web_fields,
+        "_safescan_web_timings": getattr(extraction, "_timings", None),
     }
     return {k: v for k, v in payload.items() if v not in (None, "", [], {})}
 
@@ -1208,11 +1296,12 @@ async def lookup_product_on_web_async(
     )
     if not queries:
         return None
+    t_web_start = time.perf_counter()
     snippets = await search_web_snippets(
         queries,
         tavily_api_key=tavily_api_key,
         serper_api_key=serper_api_key,
-        max_results=5,
+        max_results=4,
     )
     if not snippets:
         return None
@@ -1222,7 +1311,10 @@ async def lookup_product_on_web_async(
         timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
         max_chars=_MAX_PAGE_BODY_CHARS,
     )
-    return await extract_web_product_with_llm(
+    web_search_ms = round((time.perf_counter() - t_web_start) * 1000, 1)
+
+    t_llm_start = time.perf_counter()
+    extraction = await extract_web_product_with_llm(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
@@ -1236,6 +1328,20 @@ async def lookup_product_on_web_async(
         cloudflare_model=cloudflare_model,
         cloudflare_base_url=cloudflare_base_url,
     )
+    llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
+    logger.info(
+        "[TIMING] pipeline=web_lookup barcode=%s web_search_ms=%.1f llm_ms=%.1f",
+        barcode or "-",
+        web_search_ms,
+        llm_ms,
+    )
+    if extraction is not None:
+        object.__setattr__(
+            extraction,
+            "_timings",
+            {"web_search_ms": web_search_ms, "llm_ms": llm_ms},
+        )
+    return extraction
 
 
 class NameSearchResolution(BaseModel):
@@ -1658,7 +1764,9 @@ async def resolve_product_by_name_with_llm(
     del require_provider_params
     safe_snippets = sanitize_web_snippets(
         web_snippets,
-        max_body_chars=_MAX_PAGE_BODY_CHARS,
+        max_snippets=4,
+        max_body_chars=_MAX_PAGE_WINDOW_CHARS,
+        max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
     )
     if not catalog_records and not safe_snippets:
         return NameSearchResolution(resolution_status="not_found", match_confidence="low")

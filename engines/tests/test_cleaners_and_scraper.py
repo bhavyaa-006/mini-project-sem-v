@@ -92,8 +92,8 @@ def test_site_scoped_indian_queries_and_html_json_ld_extraction():
         is_indian=True,
         include_site_scope=True,
     )
-    assert "site:nykaa.com OR site:purplle.com OR site:tirabeauty.com OR site:amazon.in OR site:1mg.com" in cosm_q[0]
-    assert "India ingredients mrp" in cosm_q[1]
+    assert len(cosm_q) == 1
+    assert "ingredients INCI mrp net quantity India" in cosm_q[0]
 
     food_q = build_web_search_queries(
         barcode="8901491101837",
@@ -103,8 +103,8 @@ def test_site_scoped_indian_queries_and_html_json_ld_extraction():
         is_indian=True,
         include_site_scope=True,
     )
-    assert "site:bigbasket.com OR site:blinkit.com OR site:zeptonow.com OR site:amazon.in OR site:jiomart.com" in food_q[0]
-    assert "India ingredients nutrition fssai mrp" in food_q[1]
+    assert len(food_q) == 1
+    assert "ingredients nutrition facts fssai mrp India" in food_q[0]
 
     sample_html = """
     <html>

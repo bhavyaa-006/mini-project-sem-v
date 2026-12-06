@@ -1,9 +1,14 @@
 """
 Product service – fetch from DB cache, Tier 1 (OFF/OBF/OPF), or Tier 2 Web Search.
 """
-import json
-from datetime import datetime, timezone
+import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
+from datetime import datetime, timezone
+import json
+import logging
+import threading
+import time
 from typing import Any, Optional
 from sqlalchemy.orm import Session
 
@@ -28,9 +33,90 @@ from app.services.off_client import (
     product_data_needs_refresh,
 )
 
+logger = logging.getLogger(__name__)
+
 WEB_ENRICHED_KEY = "_safescan_web_enriched"
 _CORE_FOOD_MACROS = ("energy_kcal", "protein_g", "carbohydrates_g", "fat_g")
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
+_WEB_ENRICHMENT_BUDGET_SECONDS = 7.5
+_HOT_CACHE_MAX_SIZE = 512
+_HOT_CACHE_TTL_SECONDS = 3600.0
+_HOT_CACHE_LOCK = threading.Lock()
+_PRODUCT_HOT_CACHE: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def clear_product_hot_cache() -> None:
+    """Clear the in-process hot barcode TTL cache (intended for test isolation)."""
+    with _HOT_CACHE_LOCK:
+        _PRODUCT_HOT_CACHE.clear()
+
+
+def _db_bind_key(db: Session) -> str:
+    try:
+        bind = db.get_bind()
+        return str(getattr(bind, "url", "") or "")
+    except Exception:
+        return ""
+
+
+def _read_hot_product(db: Session, barcode: str, category: str) -> Optional[Product]:
+    db_key = _db_bind_key(db)
+    cache_key = (db_key, barcode)
+    now = time.monotonic()
+    with _HOT_CACHE_LOCK:
+        entry = _PRODUCT_HOT_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        expires_at, snap = entry
+        if expires_at <= now:
+            _PRODUCT_HOT_CACHE.pop(cache_key, None)
+            return None
+        _PRODUCT_HOT_CACHE.move_to_end(cache_key)
+        snap_copy = dict(snap)
+
+    # Respect requested category override if it conflicts with cached classification.
+    if category in {"food", "cosmetic"} and snap_copy.get("category") != category:
+        return None
+    cached_off = _read_off_data(snap_copy.get("off_data"))
+    if product_data_needs_refresh(cached_off, category=category):
+        return None
+    prod = Product(
+        id=snap_copy["id"],
+        barcode=snap_copy["barcode"],
+        name=snap_copy["name"],
+        brand=snap_copy.get("brand"),
+        category=snap_copy["category"],
+        ingredients_text=snap_copy.get("ingredients_text"),
+        image_url=snap_copy.get("image_url"),
+        nutri_score=snap_copy.get("nutri_score"),
+        off_data=snap_copy.get("off_data"),
+    )
+    return prod
+
+
+def _write_hot_product(db: Session, product: Product) -> None:
+    if product.id is None or not (product.barcode or "").strip():
+        return
+    if not (product.ingredients_text or "").strip():
+        return
+    db_key = _db_bind_key(db)
+    cache_key = (db_key, str(product.barcode))
+    snap = {
+        "id": product.id,
+        "barcode": product.barcode,
+        "name": product.name,
+        "brand": product.brand,
+        "category": product.category,
+        "ingredients_text": product.ingredients_text,
+        "image_url": product.image_url,
+        "nutri_score": product.nutri_score,
+        "off_data": product.off_data,
+    }
+    with _HOT_CACHE_LOCK:
+        _PRODUCT_HOT_CACHE[cache_key] = (time.monotonic() + _HOT_CACHE_TTL_SECONDS, snap)
+        _PRODUCT_HOT_CACHE.move_to_end(cache_key)
+        while len(_PRODUCT_HOT_CACHE) > _HOT_CACHE_MAX_SIZE:
+            _PRODUCT_HOT_CACHE.popitem(last=False)
 
 
 def _read_off_data(raw: object) -> dict[str, object]:
@@ -114,25 +200,36 @@ async def _enrich_with_web_search(
     *,
     category_hint: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    extraction = await lookup_product_on_web_async(
-        barcode=barcode,
-        brand=str(seed.get("brands") or seed.get("brand") or "").strip() or None if seed else None,
-        product_name=(
-            str(seed.get("product_name") or seed.get("product_name_en") or seed.get("name") or "").strip() or None
-            if seed
-            else None
-        ),
-        category_hint=category_hint,
-        tavily_api_key=settings.TAVILY_API_KEY,
-        serper_api_key=settings.SERPER_API_KEY,
-        groq_api_key=settings.GROQ_API_KEY,
-        groq_model=settings.GROQ_MODEL,
-        groq_base_url=settings.GROQ_BASE_URL,
-        cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-        cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-        cloudflare_model=settings.CLOUDFLARE_MODEL,
-        cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
-    )
+    try:
+        extraction = await asyncio.wait_for(
+            lookup_product_on_web_async(
+                barcode=barcode,
+                brand=str(seed.get("brands") or seed.get("brand") or "").strip() or None if seed else None,
+                product_name=(
+                    str(seed.get("product_name") or seed.get("product_name_en") or seed.get("name") or "").strip() or None
+                    if seed
+                    else None
+                ),
+                category_hint=category_hint,
+                tavily_api_key=settings.TAVILY_API_KEY,
+                serper_api_key=settings.SERPER_API_KEY,
+                groq_api_key=settings.GROQ_API_KEY,
+                groq_model=settings.GROQ_MODEL,
+                groq_base_url=settings.GROQ_BASE_URL,
+                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+            ),
+            timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[TIMING] web_enrichment timed out after %.1fs barcode=%s",
+            _WEB_ENRICHMENT_BUDGET_SECONDS,
+            barcode,
+        )
+        return None
     if extraction is None:
         return None
     return web_extraction_to_off_payload(extraction, barcode=barcode)
@@ -146,8 +243,35 @@ async def get_or_fetch_product(
     enable_web_lookup: bool = True,
 ) -> Optional[Product]:
     """Return cached product, correcting stale classification and running Tier 1 (+ optional Tier 2) waterfall."""
+    t_total = time.perf_counter()
+    catalog_ms = 0.0
+    web_search_ms = 0.0
+    llm_ms = 0.0
+
+    # 0. In-memory hot TTL cache hit avoids Neon PostgreSQL round-trips cleanly.
+    hot_product = _read_hot_product(db, barcode, category)
+    if hot_product is not None:
+        total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+        timings = {
+            "catalog_ms": 0.0,
+            "web_search_ms": 0.0,
+            "llm_ms": 0.0,
+            "db_ms": 0.0,
+            "total_ms": total_ms,
+            "hot_cache": True,
+        }
+        hot_product._stage_timings = timings
+        logger.info(
+            "[TIMING] pipeline=product_lookup barcode=%s hot_cache=True catalog_ms=0.0 web_search_ms=0.0 llm_ms=0.0 db_ms=0.0 total_ms=%.1f",
+            barcode,
+            total_ms,
+        )
+        return hot_product
+
     # 1. Try DB cache first — re-classify and enrich if stale, misclassified, or missing fields.
+    t_db = time.perf_counter()
     product = db.query(Product).filter(Product.barcode == barcode).first()
+    db_ms = (time.perf_counter() - t_db) * 1000
     if product:
         cached_data = _read_off_data(product.off_data)
         cached_record = {
@@ -171,24 +295,35 @@ async def get_or_fetch_product(
         )
 
         if category_drifted or missing_ingredients or cache_needs_refresh or needs_web_cache_bypass:
-            fetched = (
-                await fetch_product(barcode, category)
-                if (category_drifted or missing_ingredients or cache_needs_refresh)
-                else None
-            )
+            fetched = None
+            if category_drifted or missing_ingredients or cache_needs_refresh:
+                t_cat = time.perf_counter()
+                fetched = await fetch_product(barcode, category)
+                catalog_ms += (time.perf_counter() - t_cat) * 1000
             candidate = merge_product_data(cached_record, fetched) if fetched else dict(cached_record)
             candidate_type = classify_product_type(candidate)
             web_ran = False
             if enable_web_lookup and needs_web_enrichment(candidate, candidate_type):
                 web_ran = settings.has_llm_configured
+                t_web = time.perf_counter()
                 web_payload = await _enrich_with_web_search(
                     barcode,
                     candidate,
                     category_hint=(category if category != "auto" else candidate_type),
                 )
+                elapsed_web = (time.perf_counter() - t_web) * 1000
                 if web_payload:
+                    sub_t = web_payload.pop("_safescan_web_timings", None)
+                    if isinstance(sub_t, Mapping):
+                        web_search_ms += float(sub_t.get("web_search_ms") or 0.0)
+                        llm_ms += float(sub_t.get("llm_ms") or 0.0)
+                    else:
+                        web_search_ms += elapsed_web
                     fetched = merge_product_data(fetched or {}, web_payload)
+                elif web_ran:
+                    web_search_ms += elapsed_web
             checked_at = datetime.now(timezone.utc).isoformat()
+            t_db_write = time.perf_counter()
             if fetched:
                 merged = merge_product_data(cached_data, fetched)
                 merged[OFF_CHECKED_AT] = checked_at
@@ -225,26 +360,72 @@ async def get_or_fetch_product(
                     product._off_data_refreshed = True
             db.commit()
             db.refresh(product)
+            db_ms += (time.perf_counter() - t_db_write) * 1000
+
+        if not (category_drifted and not (product.ingredients_text or "").strip()):
+            _write_hot_product(db, product)
+        total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+        timings = {
+            "catalog_ms": round(catalog_ms, 1),
+            "web_search_ms": round(web_search_ms, 1),
+            "llm_ms": round(llm_ms, 1),
+            "db_ms": round(db_ms, 1),
+            "total_ms": total_ms,
+            "hot_cache": False,
+        }
+        product._stage_timings = timings
+        logger.info(
+            "[TIMING] pipeline=product_lookup barcode=%s hot_cache=False catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+            barcode,
+            timings["catalog_ms"],
+            timings["web_search_ms"],
+            timings["llm_ms"],
+            timings["db_ms"],
+            total_ms,
+        )
         return product
 
-    # 2. Fetch parallel OFF + OBF + OPF concurrently
+    # 2. Fetch parallel OFF + OBF + OPF concurrently (capped at 2.5s)
+    t_cat = time.perf_counter()
     raw = await fetch_product(barcode, category)
+    catalog_ms = (time.perf_counter() - t_cat) * 1000
     # 3. Tier 2 Open-Web Product Search whenever DB result is missing or incomplete
     probed_type = classify_product_type(raw) if raw else None
     web_ran = False
     if enable_web_lookup and needs_web_enrichment(raw, probed_type):
         web_ran = settings.has_llm_configured
+        t_web = time.perf_counter()
         web_payload = await _enrich_with_web_search(
             barcode,
             raw,
             category_hint=(category if category != "auto" else probed_type),
         )
+        elapsed_web = (time.perf_counter() - t_web) * 1000
         if web_payload:
+            sub_t = web_payload.pop("_safescan_web_timings", None)
+            if isinstance(sub_t, Mapping):
+                web_search_ms += float(sub_t.get("web_search_ms") or 0.0)
+                llm_ms += float(sub_t.get("llm_ms") or 0.0)
+            else:
+                web_search_ms += elapsed_web
             raw = merge_product_data(raw, web_payload) if raw else web_payload
+        elif web_ran:
+            web_search_ms += elapsed_web
 
     if not raw:
+        total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+        logger.info(
+            "[TIMING] pipeline=product_lookup barcode=%s outcome=not_found catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+            barcode,
+            round(catalog_ms, 1),
+            round(web_search_ms, 1),
+            round(llm_ms, 1),
+            round(db_ms, 1),
+            total_ms,
+        )
         return None
 
+    t_db_write = time.perf_counter()
     raw[OFF_CHECKED_AT] = datetime.now(timezone.utc).isoformat()
     if web_ran:
         raw[WEB_ENRICHED_KEY] = True
@@ -253,4 +434,26 @@ async def get_or_fetch_product(
     db.add(product)
     db.commit()
     db.refresh(product)
+    db_ms += (time.perf_counter() - t_db_write) * 1000
+    _write_hot_product(db, product)
+
+    total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+    timings = {
+        "catalog_ms": round(catalog_ms, 1),
+        "web_search_ms": round(web_search_ms, 1),
+        "llm_ms": round(llm_ms, 1),
+        "db_ms": round(db_ms, 1),
+        "total_ms": total_ms,
+        "hot_cache": False,
+    }
+    product._stage_timings = timings
+    logger.info(
+        "[TIMING] pipeline=product_lookup barcode=%s hot_cache=False catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+        barcode,
+        timings["catalog_ms"],
+        timings["web_search_ms"],
+        timings["llm_ms"],
+        timings["db_ms"],
+        total_ms,
+    )
     return product

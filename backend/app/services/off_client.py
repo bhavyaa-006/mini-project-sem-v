@@ -23,6 +23,7 @@ from safescan_engines.data_sources.normalizer import (
     is_indian_market_product,
     merge_product_records,
 )
+from safescan_engines.http_pool import borrow_async_client
 
 OFF_BASE = "https://world.openfoodfacts.org/api/v2/product"
 OBF_BASE = "https://world.openbeautyfacts.org/api/v2/product"
@@ -162,19 +163,26 @@ async def _fetch_single_db(
 
 
 async def fetch_product(barcode: str, category: str = "auto") -> Optional[dict]:
-    """Query OFF, OBF, and OPF concurrently (timeout=6.0s) and coalesce all returned fields."""
-    async with httpx.AsyncClient(timeout=6.0, headers=HEADERS) as client:
-        off_raw, obf_raw, opf_raw = await asyncio.gather(
-            _fetch_single_db(client, OFF_BASE, barcode),
-            _fetch_single_db(client, OBF_BASE, barcode),
-            _fetch_single_db(client, OPF_BASE, barcode),
-        )
-        if off_raw is not None:
-            off_raw.setdefault(SOURCE_KEY, "off")
-        if obf_raw is not None:
-            obf_raw.setdefault(SOURCE_KEY, "obf")
-        if opf_raw is not None:
-            opf_raw.setdefault(SOURCE_KEY, "opf")
+    """Query OFF, OBF, and OPF concurrently (capped at 2.5s) and coalesce all returned fields."""
+    off_raw = obf_raw = opf_raw = None
+    try:
+        async with borrow_async_client(timeout=2.5, headers=HEADERS) as client:
+            off_raw, obf_raw, opf_raw = await asyncio.wait_for(
+                asyncio.gather(
+                    _fetch_single_db(client, OFF_BASE, barcode),
+                    _fetch_single_db(client, OBF_BASE, barcode),
+                    _fetch_single_db(client, OPF_BASE, barcode),
+                ),
+                timeout=2.5,
+            )
+    except (asyncio.TimeoutError, Exception):
+        return None
+    if off_raw is not None:
+        off_raw.setdefault(SOURCE_KEY, "off")
+    if obf_raw is not None:
+        obf_raw.setdefault(SOURCE_KEY, "obf")
+    if opf_raw is not None:
+        opf_raw.setdefault(SOURCE_KEY, "opf")
 
     return _combine_waterfall_candidates(
         off_raw=off_raw,
@@ -327,7 +335,7 @@ async def search_products_by_category(
     results: list[dict] = []
     seen_codes: set[str] = set()
     try:
-        async with httpx.AsyncClient(timeout=req_timeout, headers=HEADERS) as client:
+        async with borrow_async_client(timeout=req_timeout, headers=HEADERS) as client:
             for url, src in targets:
                 try:
                     resp = await client.get(
@@ -376,7 +384,7 @@ async def search_products_by_name(
     *,
     category: str = "auto",
     limit: int = 5,
-    timeout_seconds: float = 3.0,
+    timeout_seconds: float = 2.5,
 ) -> list[dict]:
     """Query OFF (and/or OBF+OPF) /api/v2/search by product name with clean timeouts."""
     cleaned = str(query or "").strip()
@@ -431,9 +439,12 @@ async def search_products_by_name(
             return []
 
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds, headers=HEADERS) as client:
-            batches = await asyncio.gather(
-                *(_query_target(client, url, src, prod_base) for url, src, prod_base in targets)
+        async with borrow_async_client(timeout=timeout_seconds, headers=HEADERS) as client:
+            batches = await asyncio.wait_for(
+                asyncio.gather(
+                    *(_query_target(client, url, src, prod_base) for url, src, prod_base in targets)
+                ),
+                timeout=timeout_seconds,
             )
         for batch in batches:
             for item in batch:

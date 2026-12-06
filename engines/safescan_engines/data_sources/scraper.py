@@ -5,6 +5,7 @@ import httpx
 
 from safescan_engines.config import settings
 from safescan_engines.data_sources.robots_check import can_fetch_url
+from safescan_engines.http_pool import borrow_async_client
 
 
 _last_request: dict[str, float] = {}
@@ -36,7 +37,7 @@ async def polite_get(
             headers=headers,
             timeout=settings.http_timeout_seconds,
         )
-    async with httpx.AsyncClient() as active_client:
+    async with borrow_async_client(timeout=settings.http_timeout_seconds) as active_client:
         return await active_client.get(
             url,
             headers=headers,

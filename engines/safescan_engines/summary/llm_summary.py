@@ -5,6 +5,7 @@ import httpx
 
 from safescan_engines.alternatives.recommender import AlternativeRecommendation
 from safescan_engines.config import settings
+from safescan_engines.http_pool import borrow_async_client
 from safescan_engines.schemas import ComplianceResult, HealthResult, NormalizedProduct
 from safescan_engines.summary.rule_based_summary import generate_rule_based_highlights
 
@@ -44,7 +45,7 @@ async def generate_summary_highlights(
                 timeout=settings.http_timeout_seconds,
             )
         else:
-            async with httpx.AsyncClient() as active_client:
+            async with borrow_async_client(timeout=settings.http_timeout_seconds) as active_client:
                 response = await active_client.post(
                     f"{settings.llm_base_url.rstrip('/')}/chat/completions",
                     headers={"Authorization": f"Bearer {settings.llm_api_key}"},

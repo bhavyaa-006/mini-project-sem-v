@@ -63,7 +63,7 @@ def validate_image_upload(
         return False, "Corrupted or unreadable image file", None
 
 
-def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 90) -> str:
+def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 82) -> str:
     buffer = BytesIO()
     pil_rgb.save(buffer, format="JPEG", quality=quality, optimize=True)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -73,10 +73,10 @@ def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 90) -> str:
 def prepare_vision_images(
     image_bytes: bytes,
     *,
-    full_max_side: int = 1600,
+    full_max_side: int = 1280,
     tile_min_side: int = 1024,
     tile_threshold: int = 900,
-    jpeg_quality: int = 90,
+    jpeg_quality: int = 82,
 ) -> list[str]:
     """EXIF-orient, resize full panel cleanly, and emit upscaled overlapping tiles for dense labels."""
     from PIL import Image, ImageOps

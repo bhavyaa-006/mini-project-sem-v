@@ -3,6 +3,7 @@ import httpx
 from safescan_engines.config import settings
 from safescan_engines.data_sources.normalizer import FIELDS_TO_REQUEST, normalize_off_product
 from safescan_engines.data_sources.off_client import DataSourceError
+from safescan_engines.http_pool import borrow_async_client
 from safescan_engines.schemas import NormalizedProduct, ProductDomain
 
 
@@ -26,7 +27,7 @@ async def fetch_obf_product(
     if client is not None:
         response = await request(client)
     else:
-        async with httpx.AsyncClient() as active_client:
+        async with borrow_async_client(timeout=min(2.5, float(settings.http_timeout_seconds))) as active_client:
             response = await request(active_client)
 
     if response.status_code == 404:

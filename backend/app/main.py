@@ -15,6 +15,8 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from fastapi.responses import JSONResponse
 
+from safescan_engines.http_pool import close_shared_async_clients
+
 from app.core.config import settings, validate_security_settings
 from app.core.rate_limit import limiter
 import app.models  # noqa: F401 - ensure all models are registered in SQLAlchemy registry
@@ -38,7 +40,10 @@ logging.getLogger("safescan_engines").setLevel(logging.INFO)
 async def lifespan(app: FastAPI):
     # Validate configuration without connecting to the database or external APIs.
     validate_security_settings(settings)
-    yield
+    try:
+        yield
+    finally:
+        await close_shared_async_clients()
 
 
 app = FastAPI(

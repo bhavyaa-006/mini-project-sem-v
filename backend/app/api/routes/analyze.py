@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -33,6 +34,7 @@ async def analyze(
     current_user: User = Depends(get_current_user),
 ):
     """Full product analysis: barcode waterfall, LLM-grounded name search, or inline OCR."""
+    t_total = time.perf_counter()
     requested_category = normalize_category_value(payload.category) or "auto"
     if payload.barcode:
         cleaned_barcode, ok, err = validate_barcode_query_format(payload.barcode)
@@ -55,8 +57,12 @@ async def analyze(
                 category=fallback_cat,
                 ingredients_text=payload.ocr_text,
             )
-            db.add(product)
-            db.flush()
+
+            def _flush_fallback_barcode() -> None:
+                db.add(product)
+                db.flush()
+
+            await asyncio.to_thread(_flush_fallback_barcode)
     elif payload.product_name and payload.product_name.strip():
         has_inline_ocr = bool(payload.ocr_text and payload.ocr_text.strip())
         if payload.candidate is not None or not has_inline_ocr:
@@ -95,8 +101,12 @@ async def analyze(
             category=inline_cat,
             ingredients_text=payload.ocr_text,
         )
-        db.add(product)
-        db.flush()
+
+        def _flush_inline_product() -> None:
+            db.add(product)
+            db.flush()
+
+        await asyncio.to_thread(_flush_inline_product)
     else:
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
 
@@ -104,6 +114,15 @@ async def analyze(
     if not payload.ocr_text and not getattr(product, "_off_data_refreshed", False):
         existing = await asyncio.to_thread(get_latest_product_analysis, db, current_user, product)
         if existing is not None:
+            stage = getattr(product, "_stage_timings", {}) or {}
+            logger.info(
+                "[TIMING] endpoint=POST /analyze/ cached_analysis=True catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+                float(stage.get("catalog_ms", 0.0)),
+                float(stage.get("web_search_ms", 0.0)),
+                float(stage.get("llm_ms", 0.0)),
+                float(stage.get("db_ms", 0.0)),
+                round((time.perf_counter() - t_total) * 1000, 1),
+            )
             return existing
     result = await asyncio.to_thread(
         persist_analysis,
@@ -113,11 +132,13 @@ async def analyze(
         ocr_text=payload.ocr_text,
         timings=timings,
     )
-    if payload.ocr_text:
-        logger.info(
-            "POST /analyze with ocr_text len=%d ai_ms=%.1f db_ms=%.1f",
-            len(payload.ocr_text),
-            timings["ai_ms"],
-            timings["db_ms"],
-        )
+    stage = getattr(product, "_stage_timings", {}) or {}
+    logger.info(
+        "[TIMING] endpoint=POST /analyze/ catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+        float(stage.get("catalog_ms", 0.0)),
+        float(stage.get("web_search_ms", 0.0)),
+        round(float(stage.get("llm_ms", 0.0)) + timings["ai_ms"], 1),
+        round(float(stage.get("db_ms", 0.0)) + timings["db_ms"], 1),
+        round((time.perf_counter() - t_total) * 1000, 1),
+    )
     return result

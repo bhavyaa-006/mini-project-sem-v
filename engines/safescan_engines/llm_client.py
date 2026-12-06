@@ -12,6 +12,7 @@ from typing import Any, Literal, Optional
 
 import httpx
 
+from safescan_engines.http_pool import borrow_async_client
 from safescan_engines.legal_metrology.prompts import (
     JSON_REPAIR_SYSTEM_PROMPT,
     build_json_repair_user_prompt,
@@ -425,12 +426,17 @@ async def _send_with_retry_async(
         if budget is not None and not budget.try_consume():
             return None, False, "budget_exhausted"
         try:
-            client_factory = http_client_cls or httpx.AsyncClient
-            async with client_factory(timeout=target.timeout_seconds) as client:
-                response = await client.post(
-                    target.endpoint,
-                    headers=headers,
-                    json=body,
+            async with borrow_async_client(
+                http_client_cls or httpx.AsyncClient,
+                timeout=target.timeout_seconds,
+            ) as client:
+                response = await asyncio.wait_for(
+                    client.post(
+                        target.endpoint,
+                        headers=headers,
+                        json=body,
+                    ),
+                    timeout=target.timeout_seconds,
                 )
                 response.raise_for_status()
                 logger.info(
@@ -461,6 +467,14 @@ async def _send_with_retry_async(
             last_retryable = status == 429 or status >= 500
             if not last_retryable:
                 return None, False, last_error
+        except asyncio.TimeoutError:
+            logger.info(
+                "[LLM] provider=%s model=%s error_class=TimeoutError",
+                target.provider,
+                target.model,
+            )
+            last_error = "timeout:TimeoutError"
+            last_retryable = True
         except httpx.TimeoutException as exc:
             logger.info(
                 "[LLM] provider=%s model=%s error_class=%s",

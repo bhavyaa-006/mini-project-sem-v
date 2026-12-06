@@ -11,6 +11,7 @@ from safescan_engines.data_sources.normalizer import (
     merge_product_records,
     normalize_off_product,
 )
+from safescan_engines.http_pool import borrow_async_client
 from safescan_engines.schemas import NormalizedProduct, ProductDomain
 
 
@@ -36,16 +37,10 @@ async def fetch_off_product(
             raise DataSourceError(f"Open Food Facts request timed out: {barcode}") from exc
 
     if client is not None:
-        try:
-            response = await request(client)
-        except DataSourceError:
-            raise
+        response = await request(client)
     else:
-        async with httpx.AsyncClient() as active_client:
-            try:
-                response = await request(active_client)
-            except DataSourceError:
-                raise
+        async with borrow_async_client(timeout=min(2.5, float(settings.http_timeout_seconds))) as active_client:
+            response = await request(active_client)
 
     if response.status_code == 404:
         return None
@@ -107,8 +102,8 @@ async def fetch_catalog_concurrent(
     if client is not None:
         raw_hits = await _run(client)
     else:
-        async with httpx.AsyncClient() as active_client:
-            raw_hits = await _run(active_client)
+        async with borrow_async_client(timeout=2.5) as active_client:
+            raw_hits = await asyncio.wait_for(_run(active_client), timeout=2.5)
 
     if not raw_hits:
         return None
