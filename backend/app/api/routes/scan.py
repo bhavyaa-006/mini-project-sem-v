@@ -10,8 +10,14 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
-from safescan_engines.legal_metrology.validators import is_valid_gs1_checksum
-from safescan_engines.ocr.preprocess import validate_image_upload
+from safescan_engines.legal_metrology.validators import (
+    is_valid_gs1_checksum,
+    validate_barcode_query_format,
+)
+from safescan_engines.ocr.preprocess import (
+    normalize_image_upload_to_jpeg,
+    validate_image_upload,
+)
 from safescan_engines.schemas import (
     ExtractedField,
     ExtractionConflict,
@@ -378,7 +384,6 @@ async def _run_ai_with_budget(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
             )
         elif parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER:
@@ -400,7 +405,6 @@ async def _run_ai_with_budget(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -469,7 +473,6 @@ async def _extract_single_panel_raw(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -715,6 +718,7 @@ async def scan_label(
     files: list[UploadFile] | None = File(default=None),
     scan_id: str | None = Form(None),
     barcode: str | None = Form(None),
+    product_name: str | None = Form(None),
     category: str | None = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -745,29 +749,34 @@ async def scan_label(
             detail=f"Upload at most {_MAX_UPLOAD_PANELS} panel images per scan",
         )
 
-    # Validate size, magic bytes, and PIL integrity BEFORE writing anything to disk.
-    validated_uploads: list[tuple[bytes, str, tuple[int, int] | None]] = []
+    # Verify via Pillow regardless of MIME (image/* or application/octet-stream) and normalize to RGB JPEG.
+    raw_sizes: list[int] = []
+    validated_uploads: list[tuple[bytes, tuple[int, int] | None]] = []
     for upload in incoming_files:
         raw_bytes = await upload.read()
-        is_valid, err_msg, dims = await asyncio.to_thread(
-            validate_image_upload,
+        raw_sizes.append(len(raw_bytes))
+        is_valid, err_msg, dims, jpeg_bytes = await asyncio.to_thread(
+            normalize_image_upload_to_jpeg,
             raw_bytes,
             max_bytes=settings.SCAN_MAX_UPLOAD_BYTES,
         )
         if not is_valid:
             raise HTTPException(status_code=422, detail=err_msg or "Invalid image upload")
-        ext = os.path.splitext(os.path.basename(upload.filename or "label.jpg"))[1].lower()
-        if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
-            ext = ".jpg"
-        validated_uploads.append((raw_bytes, ext, dims))
+        validated_uploads.append((jpeg_bytes, dims))
+
+    logger.info(
+        "[SCAN_UPLOAD] panels_received=%d byte_sizes=%s",
+        len(validated_uploads),
+        raw_sizes,
+    )
 
     panel_bytes_list: list[bytes] = []
     saved_paths: list[str] = []
     panel_dimensions: list[tuple[int, int] | None] = []
-    for raw_bytes, ext, dims in validated_uploads:
-        image_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
-        await asyncio.to_thread(_save_upload_file, image_path, raw_bytes)
-        panel_bytes_list.append(raw_bytes)
+    for jpeg_bytes, dims in validated_uploads:
+        image_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.jpg")
+        await asyncio.to_thread(_save_upload_file, image_path, jpeg_bytes)
+        panel_bytes_list.append(jpeg_bytes)
         saved_paths.append(image_path)
         panel_dimensions.append(dims)
 
@@ -922,17 +931,23 @@ async def scan_label(
             )
             enrichment_status = "no_match"
 
-    # Secondary barcode enrichment (OFF/OBF/OPF only, web search disabled) when photo reads a valid barcode.
+    # Secondary barcode enrichment (OFF/OBF/OPF only, web search disabled) using scanned or form barcode.
     enriched_product = None
     detected_barcode: Optional[str] = None
-    if (
-        scan_id is None
-        and barcode is None
-        and merged_structured is not None
+    hinted_barcode = None
+    if barcode and barcode.strip():
+        clean_hint_bc, ok_bc, _ = validate_barcode_query_format(barcode)
+        if ok_bc and clean_hint_bc:
+            hinted_barcode = clean_hint_bc
+    candidate_barcode = hinted_barcode or (
+        merged_structured.barcode.value
+        if merged_structured is not None
         and merged_structured.barcode.value
         and is_valid_gs1_checksum(merged_structured.barcode.value)
-    ):
-        detected_barcode = merged_structured.barcode.value
+        else None
+    )
+    if scan_id is None and candidate_barcode:
+        detected_barcode = candidate_barcode
         try:
             enriched_product = await get_or_fetch_product(
                 db,
@@ -943,6 +958,19 @@ async def scan_label(
         except Exception as exc:
             logger.warning("Secondary barcode lookup failed: %s", exc)
             enriched_product = None
+
+    clean_product_hint = product_name.strip() if isinstance(product_name, str) and product_name.strip() else None
+    if clean_product_hint and merged_structured is not None and not merged_structured.product_name.value:
+        merged_structured = merged_structured.model_copy(
+            update={
+                "product_name": ExtractedField(
+                    value=clean_product_hint,
+                    confidence="medium",
+                    region="front_panel",
+                    source="session_hint",
+                )
+            }
+        )
 
     timings: dict[str, float] = {"ai_ms": vision_ms, "db_ms": 0.0}
     response = await asyncio.to_thread(
@@ -961,6 +989,10 @@ async def scan_label(
         enriched_product=enriched_product,
         detected_barcode=detected_barcode,
     )
+    if clean_product_hint and not (response.product_name or response.name):
+        response = response.model_copy(
+            update={"name": clean_product_hint, "product_name": clean_product_hint}
+        )
     total_ms = round((time.perf_counter() - t_total) * 1000, 1)
     _log_scan_step(
         "done",
@@ -1039,6 +1071,24 @@ async def scan_label(
         response.listed_price = web_resolution.listed_price
         response.listed_price_label = "listed price (unverified)"
         response.is_unverified_web_data = True
+
+    vision_provider = (
+        "tesseract"
+        if "tesseract" in model_used.casefold()
+        else (
+            "cloudflare"
+            if ("@cf/" in model_used.casefold() or "llama" in model_used.casefold())
+            or (fallback_used and settings.has_cloudflare_configured)
+            else "groq"
+        )
+    )
+    logger.info(
+        "[SCAN_UPLOAD] vision_provider=%s extracted_name=%s product_type=%s ingredients_count=%d",
+        vision_provider,
+        response.product_name or response.name,
+        response.product_type,
+        len(response.ingredients),
+    )
 
     # Include additive scan metadata in the persisted report snapshot.
     if scan_id:

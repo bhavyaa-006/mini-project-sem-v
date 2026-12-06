@@ -124,6 +124,7 @@ class _LabelCaptureScreenState extends ConsumerState<LabelCaptureScreen> {
                         )
                       : state.status == LabelScanStatus.error
                       ? _ErrorView(
+                          message: state.message,
                           onRetry: () =>
                               ref.read(labelScanProvider.notifier).reset(),
                           onGallery: () =>
@@ -486,8 +487,10 @@ class _ErrorView extends StatelessWidget {
     required this.onRetry,
     required this.onGallery,
     required this.onBarcode,
+    this.message,
   });
 
+  final String? message;
   final VoidCallback onRetry;
   final VoidCallback onGallery;
   final VoidCallback onBarcode;
@@ -497,7 +500,9 @@ class _ErrorView extends StatelessWidget {
     return Column(
       children: <Widget>[
         ErrorState(
-          message: 'The label photo could not be opened.',
+          message: (message != null && message!.trim().isNotEmpty)
+              ? message!
+              : 'The label photo could not be opened.',
           onRetry: onGallery,
         ),
         const SizedBox(height: AppSpacing.sm),

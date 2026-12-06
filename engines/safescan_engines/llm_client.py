@@ -31,6 +31,7 @@ CLOUDFLARE_STRICT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_TOKENS = 900
 
 GROQ_MAX_IMAGES_PER_REQUEST = 3
+CLOUDFLARE_MAX_IMAGES_PER_REQUEST = 1
 GROQ_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
 
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "na", "not found", "unknown", "-"}
@@ -169,9 +170,9 @@ def build_provider_targets(
     clean_cf_vision_model = (
         (cloudflare_vision_model or "").strip()
         or (
-            DEFAULT_CLOUDFLARE_VISION_MODEL
-            if clean_cf_model == DEFAULT_CLOUDFLARE_MODEL
-            else clean_cf_model
+            clean_cf_model
+            if ("vision" in clean_cf_model.casefold() or "qwen3" in clean_cf_model.casefold())
+            else DEFAULT_CLOUDFLARE_VISION_MODEL
         )
     )
     if cf_base and clean_cf_token:
@@ -186,7 +187,7 @@ def build_provider_targets(
                     CLOUDFLARE_STRICT_TIMEOUT_SECONDS,
                 ),
                 reasoning_effort=None,
-                max_images_per_request=None,
+                max_images_per_request=CLOUDFLARE_MAX_IMAGES_PER_REQUEST,
                 vision_model=clean_cf_vision_model,
                 max_tokens=max_tokens,
             )
@@ -693,6 +694,8 @@ async def post_chat_json_async(
                     failed_batches.append(batch_msgs)
                     retryable = retryable or b_retryable
                     err = b_err
+                    if b_err == "budget_exhausted":
+                        break
 
             # If some batches succeeded on primary and remaining hit retryable errors,
             # fail over only the failed batches to the next target so no panel data is lost.

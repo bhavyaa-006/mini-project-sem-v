@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:http_parser/http_parser.dart';
 
 import '../../../core/config/env.dart';
 import '../../../core/constants/api_endpoints.dart';
@@ -20,6 +21,8 @@ abstract interface class ProductLookupRepository {
   Future<ScanResult> analyseLabels(
     List<String> labelImagePaths, {
     String? category,
+    String? barcode,
+    String? productName,
   });
   Future<ScanResult> verifyDataSide({
     required String labelImagePath,
@@ -89,10 +92,20 @@ class RealProductLookupRepository implements ProductLookupRepository {
   Future<ScanResult> analyseLabels(
     List<String> labelImagePaths, {
     String? category,
+    String? barcode,
+    String? productName,
   }) => apiCall(() async {
     final form = await _multiImageForm(labelImagePaths);
     if (category != null && category.trim().isNotEmpty) {
       form.fields.add(MapEntry<String, String>('category', category.trim()));
+    }
+    if (barcode != null && barcode.trim().isNotEmpty) {
+      form.fields.add(MapEntry<String, String>('barcode', barcode.trim()));
+    }
+    if (productName != null && productName.trim().isNotEmpty) {
+      form.fields.add(
+        MapEntry<String, String>('product_name', productName.trim()),
+      );
     }
     final targetUrl = '${_dio.options.baseUrl}${ApiEndpoints.scanUpload}';
     debugPrint(
@@ -158,10 +171,10 @@ class RealProductLookupRepository implements ProductLookupRepository {
       final isPng = extension.endsWith('.png');
       final isWebp = extension.endsWith('.webp');
       final contentType = isPng
-          ? DioMediaType('image', 'png')
+          ? MediaType('image', 'png')
           : isWebp
-          ? DioMediaType('image', 'webp')
-          : DioMediaType('image', 'jpeg');
+          ? MediaType('image', 'webp')
+          : MediaType('image', 'jpeg');
       final rawName = stablePath.split(Platform.pathSeparator).last;
       final filename =
           (isPng ||
@@ -170,15 +183,15 @@ class RealProductLookupRepository implements ProductLookupRepository {
               extension.endsWith('.jpeg'))
           ? rawName
           : '$rawName.jpg';
-      final bytes = await File(stablePath).readAsBytes();
+      final byteLength = await File(stablePath).length();
       debugPrint(
-        'Prepared OCR upload panel=$filename bytes=${bytes.length} type=$contentType',
+        'Prepared OCR upload panel=$filename bytes=$byteLength type=$contentType',
       );
       form.files.add(
         MapEntry<String, MultipartFile>(
           'files',
-          MultipartFile.fromBytes(
-            bytes,
+          await MultipartFile.fromFile(
+            stablePath,
             filename: filename,
             contentType: contentType,
           ),

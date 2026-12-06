@@ -929,9 +929,11 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
             user_content = json["messages"][1]["content"]
             if isinstance(user_content, list):
                 imgs = [p for p in user_content if p.get("type") == "image_url"]
-                assert len(imgs) <= 3
+                assert len(imgs) <= (1 if "api.cloudflare.com" in url else 3)
                 image_counts.append(len(imgs))
-                if len(imgs) == 3:
+                if len(imgs) == 3 or (
+                    "api.cloudflare.com" in url and len(image_counts) <= 3
+                ):
                     return _fake_resp(
                         '{"front_panel": "Golden Millet Biscuits", '
                         '"ingredients": "Ingredients: Millet Flour, Jaggery, Butter", '
@@ -994,6 +996,7 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
     b2 = resp2.json()
     assert b2["name"] == "Golden Millet Biscuits"
     assert b2["extraction_path"] == "vision_fallback_model"
+    assert image_counts == [1, 1, 1, 1]  # Cloudflare fallback sends 1 image per call
     assert any("api.groq.com" in url for url, _ in seen_models)
     assert any(
         url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"

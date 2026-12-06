@@ -661,3 +661,74 @@ def test_web_prompt_context_capped_at_4500_chars_and_cached(monkeypatch):
     assert r1 is not None and r2 is not None
     assert len(captured_prompts) == 1
     assert len(captured_prompts[0]) <= 5000
+
+
+def test_cloudflare_vision_fallback_splits_to_one_image_per_call(monkeypatch):
+    get_vision_cache().clear()
+    cf_image_counts: list[tuple[str, int]] = []
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    class OnePerCallClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            if "api.groq.com" in url:
+                req = httpx.Request("POST", url)
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            content = json["messages"][1]["content"]
+            imgs = (
+                sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+                if isinstance(content, list)
+                else 0
+            )
+            cf_image_counts.append((json["model"], imgs))
+            if imgs > 0:
+                idx = len(cf_image_counts)
+                if idx == 1:
+                    return _fake_chat_resp('{"front_panel": "Split Oats", "image_quality_ok": true}')
+                return _fake_chat_resp('{"ingredients": "Rolled Oats, Salt", "image_quality_ok": true}')
+            return _fake_chat_resp(
+                '{"product_name": {"value": "Split Oats", "confidence": "high", "region": "front_panel"}, '
+                '"ingredients": {"value": ["Rolled Oats", "Salt"], "confidence": "high", "region": "ingredients"}}'
+            )
+
+    targets = build_provider_targets(
+        groq_api_key="gsk-limit",
+        cloudflare_account_id="cf-acct",
+        cloudflare_api_token="cf-tok",
+    )
+    assert targets[1].max_images_per_request == 1
+
+    res = asyncio.run(
+        post_chat_json_async(
+            targets=targets,
+            messages=[
+                {"role": "system", "content": "verbatim packaging label transcriber"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "read both"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}},
+                    ],
+                },
+            ],
+            http_client_cls=OnePerCallClient,
+        )
+    )
+    assert res.parsed is not None
+    assert cf_image_counts == [
+        ("@cf/meta/llama-3.2-11b-vision-instruct", 1),
+        ("@cf/meta/llama-3.2-11b-vision-instruct", 1),
+    ]

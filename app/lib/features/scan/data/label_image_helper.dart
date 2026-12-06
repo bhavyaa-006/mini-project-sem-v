@@ -16,13 +16,13 @@ Future<String?> pickAndPrepareLabelImage(
     source: source,
     maxWidth: 1600,
     maxHeight: 1600,
-    imageQuality: 82,
+    imageQuality: 85,
   );
   if (image == null) return null;
   return waitForStableFile(image.path);
 }
 
-/// Picks 1–[maxImages] gallery photos, downscaled to 1600px JPEG @ quality 82,
+/// Picks 1–[maxImages] gallery photos, downscaled to 1600px JPEG @ quality 85,
 /// and waits for every picked file on disk to stabilize before returning.
 Future<List<String>> pickAndPrepareMultipleLabelImages({
   ImagePicker? picker,
@@ -31,7 +31,7 @@ Future<List<String>> pickAndPrepareMultipleLabelImages({
   final picked = await (picker ?? ImagePicker()).pickMultiImage(
     maxWidth: 1600,
     maxHeight: 1600,
-    imageQuality: 82,
+    imageQuality: 85,
     limit: maxImages,
   );
   if (picked.isEmpty) return const <String>[];

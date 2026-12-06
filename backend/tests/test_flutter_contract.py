@@ -221,3 +221,84 @@ def test_pass2_failure_preserves_pass1_transcription_name_and_ingredients(
     assert body["product_name"] == "Parle-G Gold Biscuits"
     assert body["product_type"] == "food"
     assert "Wheat Flour" in body["ingredients"]
+
+
+def test_multipanel_upload_accepts_octet_stream_and_populates_flutter_keys(
+    client, monkeypatch, tmp_path
+):
+    get_vision_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-multipanel")
+    headers = _auth_headers(client, "mp")
+
+    seen_panel_counts: list[int] = []
+
+    class MultiPanelGroqClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            msgs = json["messages"]
+            sys_prompt = msgs[0]["content"]
+            user_content = msgs[1]["content"]
+            if "verbatim packaging label transcriber" in sys_prompt:
+                img_count = sum(
+                    1
+                    for part in (user_content if isinstance(user_content, list) else [])
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                )
+                seen_panel_counts.append(img_count)
+                payload = {
+                    "product_type": "cosmetics",
+                    "front_panel": "Cetaphil Gentle Skin Cleanser",
+                    "ingredients": "Ingredients: Aqua, Cetyl Alcohol, Propylene Glycol",
+                    "legal_block": "MRP Rs 399.00 Net Qty 125 ml",
+                    "image_quality_ok": True,
+                }
+            else:
+                payload = {
+                    "product_type": "cosmetics",
+                    "product_name": "Cetaphil Gentle Skin Cleanser",
+                    "brand": "Cetaphil",
+                    "category": "Cleanser",
+                    "ingredients": ["Aqua", "Cetyl Alcohol", "Propylene Glycol"],
+                    "cosmetic_compliance": {
+                        "mrp": "₹399.00",
+                        "net_quantity": "125 ml",
+                    },
+                }
+            return httpx.Response(
+                200,
+                request=req,
+                json={"choices": [{"message": {"content": __import__("json").dumps(payload)}}]},
+            )
+
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", MultiPanelGroqClient)
+
+    p1 = _make_jpeg_bytes(320, 240)
+    p2 = _make_jpeg_bytes(300, 260)
+    resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[
+            ("files", ("panel_front.jpg", p1, "image/jpeg")),
+            ("files", ("panel_back.bin", p2, "application/octet-stream")),
+        ],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert seen_panel_counts == [2]
+    assert body["product_name"] == "Cetaphil Gentle Skin Cleanser"
+    assert body["name"] == "Cetaphil Gentle Skin Cleanser"
+    assert body["brand"] == "Cetaphil"
+    assert body["product_type"] == "cosmetics"
+    assert body["category"] == "cosmetic"
+    assert all(ing in body["ingredients"] for ing in ("Aqua", "Cetyl Alcohol", "Propylene Glycol"))
+    assert "399.00" in body["legal_metrology"]["mrp"]

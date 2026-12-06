@@ -19,15 +19,68 @@ _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
+def _register_optional_image_plugins() -> None:
+    try:
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+
+
 def has_supported_image_magic(raw_bytes: bytes) -> bool:
-    """Verify JPEG, PNG, or WebP magic bytes before decoding or writing to disk."""
+    """Verify JPEG, PNG, WebP, or ISO-BMFF (HEIC/AVIF) magic bytes."""
     if not raw_bytes or len(raw_bytes) < 12:
         return False
     if raw_bytes.startswith(_JPEG_MAGIC) or raw_bytes.startswith(_PNG_MAGIC):
         return True
     if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         return True
+    if raw_bytes[4:8] == b"ftyp":
+        return True
     return False
+
+
+def normalize_image_upload_to_jpeg(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+    jpeg_quality: int = 90,
+) -> tuple[bool, Optional[str], Optional[tuple[int, int]], bytes]:
+    """Verify via Pillow regardless of MIME type and normalize any valid image to clean RGB JPEG bytes."""
+    from PIL import Image, ImageOps
+
+    if not raw_bytes:
+        return False, "Uploaded image is empty", None, b""
+    if len(raw_bytes) > max_bytes:
+        max_mb = max(1, round(max_bytes / (1024 * 1024)))
+        return False, f"Uploaded image exceeds {max_mb} MB limit", None, b""
+
+    _register_optional_image_plugins()
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            img_format = img.format
+            img.verify()
+        with Image.open(BytesIO(raw_bytes)) as img:
+            exif_orientation = 1
+            try:
+                exif_orientation = int(img.getexif().get(274, 1))
+            except Exception:
+                exif_orientation = 1
+            oriented = ImageOps.exif_transpose(img)
+            width, height = oriented.size
+            oriented.load()
+            if width < 16 or height < 16:
+                return False, "Uploaded image dimensions are too small", None, b""
+            # Preserve already-upright RGB/grayscale JPEG bytes without re-compression.
+            if img_format == "JPEG" and exif_orientation == 1 and oriented.mode in {"RGB", "L"}:
+                return True, None, (width, height), raw_bytes
+            rgb = oriented.convert("RGB")
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        return True, None, (width, height), buf.getvalue()
+    except Exception:
+        return False, "Corrupted or unsupported image file", None, b""
 
 
 def validate_image_upload(
@@ -35,32 +88,9 @@ def validate_image_upload(
     *,
     max_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[bool, Optional[str], Optional[tuple[int, int]]]:
-    """Validate upload emptiness, byte size, magic header, and PIL image integrity."""
-    from PIL import Image, ImageOps
-
-    if not raw_bytes:
-        return False, "Uploaded image is empty", None
-    if len(raw_bytes) > max_bytes:
-        max_mb = max(1, round(max_bytes / (1024 * 1024)))
-        return False, f"Uploaded image exceeds {max_mb} MB limit", None
-    if not has_supported_image_magic(raw_bytes):
-        return (
-            False,
-            "Unsupported or invalid image format (allowed: JPEG, PNG, WebP)",
-            None,
-        )
-    try:
-        with Image.open(BytesIO(raw_bytes)) as img:
-            img.verify()
-        with Image.open(BytesIO(raw_bytes)) as img:
-            oriented = ImageOps.exif_transpose(img)
-            width, height = oriented.size
-            oriented.load()
-        if width < 16 or height < 16:
-            return False, "Uploaded image dimensions are too small", None
-        return True, None, (width, height)
-    except Exception:
-        return False, "Corrupted or unreadable image file", None
+    """Validate upload emptiness, byte size, and PIL image integrity."""
+    ok, err, dims, _ = normalize_image_upload_to_jpeg(raw_bytes, max_bytes=max_bytes)
+    return ok, err, dims
 
 
 def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 82) -> str:
