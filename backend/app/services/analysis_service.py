@@ -100,6 +100,11 @@ def _build_product_snapshot(
         "barcode": response.barcode or barcode,
         "image_url": response.image_url,
         "source": response.source,
+        "extraction_path": response.extraction_path,
+        "enrichment_status": response.enrichment_status,
+        "enrichment_sources": response.enrichment_sources,
+        "is_unverified_web_data": response.is_unverified_web_data,
+        "field_provenance": response.field_provenance,
     }
     return json.dumps(payload)
 
@@ -109,6 +114,12 @@ def _build_extraction_snapshot(response: ProductAnalysisResponse) -> str:
         "ingredients_text": response.ingredients_text,
         "ingredients_list": response.ingredients_list,
         "nutrition_facts": response.nutrition_facts,
+        "nutrition_per_serving": response.nutrition_per_serving,
+        "field_sources": response.field_sources,
+        "field_provenance": response.field_provenance,
+        "enrichment_status": response.enrichment_status,
+        "enrichment_sources": response.enrichment_sources,
+        "is_unverified_web_data": response.is_unverified_web_data,
         "flagged_ingredients": [
             item.model_dump() if hasattr(item, "model_dump") else item
             for item in response.flagged_ingredients
@@ -609,17 +620,29 @@ def update_existing_scan_analysis(
             scan.product.safety_score = response.safety_score
 
         if previous is not None:
+            previous_provenance = previous.field_provenance or {}
+            previous_web_fields = {
+                name for name, item in previous_provenance.items()
+                if isinstance(item, Mapping) and item.get("source") in {"web_search", "off"}
+            }
+            current_label_fields = {
+                name for name, source in (response.field_sources or {}).items()
+                if source in {"ocr", "vision", "vision_fallback_model"}
+                or source.startswith("panel_")
+            }
             merged_legal = _merge_legal_metrology(
                 previous.legal_metrology,
                 response.legal_metrology,
             )
-            merged_nutrition = {
-                **(response.nutrition_facts or {}),
-                **(previous.nutrition_facts or {}),
-            }
-            merged_ingredients_list = filter_ingredient_tokens(
-                [*(previous.ingredients_list or []), *(response.ingredients_list or [])]
-            )
+            merged_nutrition = dict(response.nutrition_facts or {})
+            if not ("nutrition_per_100g" in previous_web_fields and "nutrition_per_100g" in current_label_fields):
+                merged_nutrition = {**merged_nutrition, **(previous.nutrition_facts or {})}
+            if "ingredients" in previous_web_fields and "ingredients" in current_label_fields:
+                merged_ingredients_list = filter_ingredient_tokens(response.ingredients_list or [])
+            else:
+                merged_ingredients_list = filter_ingredient_tokens(
+                    [*(previous.ingredients_list or []), *(response.ingredients_list or [])]
+                )
             merged_nutri_score = response.nutri_score or previous.nutri_score
             merged_safety_score = (
                 response.safety_score
@@ -740,6 +763,15 @@ def update_existing_scan_analysis(
                         dict.fromkeys([*(previous.source_urls or []), *(response.source_urls or [])])
                     ),
                     "nutrition_facts": merged_nutrition,
+                    "field_provenance": {
+                        **previous_provenance,
+                        **(response.field_provenance or {}),
+                        **{
+                            field: {"source": response.field_sources[field], "confidence": "high"}
+                            for field in current_label_fields
+                            if field in previous_web_fields and field in response.field_sources
+                        },
+                    },
                     "positive_points": pos_points,
                     "negative_points": neg_points,
                     "legal_metrology": merged_legal,

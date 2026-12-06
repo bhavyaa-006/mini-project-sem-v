@@ -2,9 +2,11 @@
 
 import asyncio
 from collections.abc import Mapping
+import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any, Literal, Optional
 
 import httpx
@@ -17,12 +19,16 @@ from safescan_engines.classifier import (
 )
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.legal_metrology.ai_parser import (
+    ScanCallBudget,
     _clean_scalar,
     _extract_message_text,
     _strip_markdown_fences,
 )
 
 logger = logging.getLogger(__name__)
+
+_WEB_CACHE: dict[str, tuple[float, Optional["WebProductExtraction"]]] = {}
+_WEB_CACHE_TTL_SECONDS = 3600
 
 _SEARCH_TIMEOUT_SECONDS = 8.0
 _OPENROUTER_WEB_TIMEOUT_SECONDS = 12.0
@@ -36,6 +42,7 @@ Return a single JSON object with keys:
 - "product_type": "food", "cosmetics", or null (use "cosmetics" for skincare, haircare, soaps, shampoos, serums, lotions, sunscreens, or INCI labels; use "food" for edible packaged foods/drinks)
 - "category": "food", "cosmetics", or null
 - "net_quantity": string or null (e.g. "200 g", "100 ml")
+- "variant": string or null (flavour, fat level, scent, or other variant printed for this product)
 - "mrp": string or null (e.g. "₹150.00")
 - "manufacturer_name": string or null (manufacturer, marketer, or importer company name if stated)
 - "ingredients": array of ingredient strings ONLY if an ingredient/composition list appears in the snippets (never prices, dates, batch codes, or URLs; [] if absent)
@@ -44,7 +51,7 @@ Return a single JSON object with keys:
 - "match_confidence": "high", "medium", or "none"
 
 Rules:
-- Set "match_confidence": "none" if snippets do not clearly describe the queried barcode/product or are ambiguous/unrelated. Never fabricate or guess ingredients or nutrition values."""
+- Set "match_confidence": "none" if snippets do not clearly describe the queried product, variant, and size or are ambiguous/unrelated. Never fabricate or guess ingredients or nutrition values."""
 
 
 class WebProductExtraction(BaseModel):
@@ -53,6 +60,7 @@ class WebProductExtraction(BaseModel):
     category: Optional[str] = None
     product_type: Optional[Literal["food", "cosmetics"]] = None
     net_quantity: Optional[str] = None
+    variant: Optional[str] = None
     mrp: Optional[str] = None
     manufacturer_name: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
@@ -60,7 +68,7 @@ class WebProductExtraction(BaseModel):
     source_urls: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "none"] = "none"
 
-    @field_validator("product_name", "brand", "net_quantity", "mrp", "manufacturer_name", mode="before")
+    @field_validator("product_name", "brand", "net_quantity", "variant", "mrp", "manufacturer_name", mode="before")
     @classmethod
     def _clean_text(cls, value: Any) -> Optional[str]:
         return _clean_scalar(value)
@@ -168,7 +176,11 @@ async def _search_tavily(
             resp.raise_for_status()
             data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Tavily search failed: %s", exc)
+        logger.info(
+            "[SCAN] step=web_search provider=tavily status=%s error_class=%s",
+            getattr(getattr(exc, "response", None), "status_code", "error"),
+            type(exc).__name__,
+        )
         return []
 
     results = data.get("results")
@@ -204,7 +216,11 @@ async def _search_serper(
             resp.raise_for_status()
             data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Serper search failed: %s", exc)
+        logger.info(
+            "[SCAN] step=web_search provider=serper status=%s error_class=%s",
+            getattr(getattr(exc, "response", None), "status_code", "error"),
+            type(exc).__name__,
+        )
         return []
 
     organic = data.get("organic")
@@ -233,7 +249,7 @@ def _ddgs_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
         with DDGS() as ddgs:
             raw_results = list(ddgs.text(query, max_results=max_results))
     except Exception as exc:
-        logger.warning("ddgs search failed: %s", exc)
+        logger.info("[SCAN] step=web_search provider=ddgs error_class=%s", type(exc).__name__)
         return []
 
     snippets: list[dict[str, str]] = []
@@ -293,6 +309,8 @@ def build_web_search_queries(
     barcode: Optional[str] = None,
     brand: Optional[str] = None,
     product_name: Optional[str] = None,
+    variant: Optional[str] = None,
+    net_quantity: Optional[str] = None,
 ) -> list[str]:
     queries: list[str] = []
     clean_code = barcode.strip() if barcode and barcode.strip() else ""
@@ -304,6 +322,7 @@ def build_web_search_queries(
         and product_name.strip().casefold() not in {"unknown", "unknown product"}
         else ""
     )
+    identity_tail = " ".join(part.strip() for part in (variant, net_quantity) if part and part.strip())
 
     if clean_code and (clean_brand or clean_name):
         # Single high-recall primary query combining barcode + discovered identity for 1-credit Tavily searches.
@@ -316,7 +335,7 @@ def build_web_search_queries(
         queries.append(f'"{clean_code}"')
     if clean_name:
         if clean_brand:
-            queries.append(f'"{clean_brand}" "{clean_name}" ingredients nutrition')
+            queries.append(f'"{clean_brand}" "{clean_name}" {identity_tail} ingredients nutrition')
         else:
             queries.append(f'"{clean_name}" ingredients nutrition')
     return queries
@@ -329,6 +348,8 @@ async def extract_web_product_with_openrouter(
     product_name: Optional[str],
     snippets: list[dict[str, str]],
     api_key: Optional[str],
+    variant: Optional[str] = None,
+    net_quantity: Optional[str] = None,
     model: str = "google/gemma-4-26b-a4b-it:free",
     base_url: str = "https://openrouter.ai/api/v1",
 ) -> Optional[WebProductExtraction]:
@@ -348,6 +369,8 @@ async def extract_web_product_with_openrouter(
             "target_barcode": barcode,
             "known_brand": brand,
             "known_product_name": product_name,
+            "known_variant": variant,
+            "known_net_quantity": net_quantity,
             "search_results": snippets[:5],
         },
         ensure_ascii=False,
@@ -366,9 +389,14 @@ async def extract_web_product_with_openrouter(
         async with httpx.AsyncClient(timeout=_OPENROUTER_WEB_TIMEOUT_SECONDS) as client:
             resp = await client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
+            logger.info("[SCAN] step=llm_call pipeline=web_extraction status=%s", resp.status_code)
             data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("OpenRouter web extraction failed: %s", exc)
+        logger.info(
+            "[SCAN] step=llm_call pipeline=web_extraction status=%s error_class=%s",
+            getattr(getattr(exc, "response", None), "status_code", "error"),
+            type(exc).__name__,
+        )
         return None
 
     raw_content = _extract_message_text(data) if isinstance(data, Mapping) else None
@@ -380,7 +408,7 @@ async def extract_web_product_with_openrouter(
             _strip_markdown_fences(raw_content)
         )
     except Exception as exc:
-        logger.warning("Invalid OpenRouter web extraction JSON: %s", exc)
+        logger.info("[SCAN] step=llm_call pipeline=web_extraction error_class=%s", type(exc).__name__)
         return None
 
     if parsed.match_confidence == "none":
@@ -459,19 +487,34 @@ async def lookup_product_on_web_async(
     barcode: Optional[str] = None,
     brand: Optional[str] = None,
     product_name: Optional[str] = None,
+    variant: Optional[str] = None,
+    net_quantity: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     openrouter_api_key: Optional[str] = None,
     openrouter_model: str = "google/gemma-4-26b-a4b-it:free",
     openrouter_base_url: str = "https://openrouter.ai/api/v1",
+    budget: Optional[ScanCallBudget] = None,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
     if not openrouter_api_key or not openrouter_api_key.strip():
         return None
+    cache_material = "|".join(
+        " ".join(value.casefold().split())
+        for value in (barcode or "", brand or "", product_name or "", variant or "", net_quantity or "")
+    )
+    cache_key = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
+    cached = _WEB_CACHE.get(cache_key)
+    if cached is not None:
+        if cached[0] > time.monotonic():
+            return cached[1].model_copy(deep=True) if cached[1] is not None else None
+        _WEB_CACHE.pop(cache_key, None)
     queries = build_web_search_queries(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
+        variant=variant,
+        net_quantity=net_quantity,
     )
     if not queries:
         return None
@@ -482,13 +525,20 @@ async def lookup_product_on_web_async(
         max_results=5,
     )
     if not snippets:
+        _WEB_CACHE[cache_key] = (time.monotonic() + _WEB_CACHE_TTL_SECONDS, None)
         return None
-    return await extract_web_product_with_openrouter(
+    if budget is not None and not budget.try_consume():
+        return None
+    result = await extract_web_product_with_openrouter(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
+        variant=variant,
+        net_quantity=net_quantity,
         snippets=snippets,
         api_key=openrouter_api_key,
         model=openrouter_model,
         base_url=openrouter_base_url,
     )
+    _WEB_CACHE[cache_key] = (time.monotonic() + _WEB_CACHE_TTL_SECONDS, result)
+    return result
