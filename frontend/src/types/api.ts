@@ -180,7 +180,7 @@ export interface ProductAnalysis {
   alternatives: AlternativeProduct[];
   scannedAt?: string;
   packVerified?: boolean;
-  extractionPath?: 'vision' | 'vision_fallback_model' | 'tesseract_fallback';
+  extractionPath?: string;
   extractionNote?: string;
   missingPanelsHint?: string[];
   enrichmentStatus?: 'not_needed' | 'applied' | 'skipped_low_identity' | 'no_match' | 'ambiguous';
@@ -188,26 +188,25 @@ export interface ProductAnalysis {
   enrichmentCandidates?: Array<{ brand?: string; product_name?: string; variant?: string; net_quantity?: string; source_urls?: string[] }>;
   enrichmentSources?: string[];
   isUnverifiedWebData?: boolean;
-  scoreSource?: 'label' | 'off' | 'web_enriched';
   fieldSources?: Record<string, string>;
   fieldProvenance?: Record<string, { source?: string; confidence?: string; source_url?: string }>;
+  allergens?: string[];
+  claims?: string[];
   /** Internal: UUID scan_id from the backend, used for PDF report downloads. */
   _scanId?: string;
   scoreStatus?: 'ok' | 'insufficient_data';
-  scoreSource?: string;
   scoreConfidence?: string;
   scoreReason?: string;
   missingScoreFields?: string[];
   scoreFactors?: Array<{ factor: string; impact: 'positive' | 'negative' | 'neutral' | 'cap'; detail: string; points?: number | null; source?: string | null }>;
   scoreAssumptions?: string[];
+  scoreSource?: string;
   resolutionStatus?: 'resolved' | 'ambiguous';
   candidates?: Array<{ name: string; brand?: string | null; variant?: string | null; size?: string | null; barcode?: string | null; category?: string | null; source_url?: string | null }>;
   dataSource?: string;
   sources?: string[];
-  fieldSources?: Record<string, string>;
   fieldConfidences?: Record<string, string>;
   isUnverifiedWebResult?: boolean;
-  extractionPath?: string;
   listedPrice?: string;
   listedPriceLabel?: string;
   alternativesStatus?: 'ok' | 'insufficient_data' | 'none_found';

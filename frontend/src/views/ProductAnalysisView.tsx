@@ -202,9 +202,16 @@ export const ProductAnalysisView: React.FC = () => {
   const handlePhotoUpload = async (file?: File) => {
     if (!file) return;
     if (!isAuthenticated()) { setUploadError({ reason: 'Sign in to inspect a package photo.', guidance: '', canRetake: false }); return; }
-    setIsSearching(true); setUploadError(null); setSearchError(null);
+    setIsSearching(true); setUploadError(null); setSearchError(null); setAmbiguousCandidates([]);
     try {
       const result = await analyzePackageImage(file, { category: categoryFilter === 'all' ? 'auto' : categoryFilter });
+      if (result.resolutionStatus === 'ambiguous') {
+        setCurrentProduct(null);
+        setSearchInput([result.brand, result.name].filter(Boolean).join(' '));
+        setAmbiguousCandidates(result.candidates ?? []);
+        setHasSearched(true);
+        return;
+      }
       setCurrentProduct(result); setHasSearched(true);
     } catch (err: unknown) {
       const response = (err as { response?: { status?: number; data?: { code?: string; detail?: string; reason?: string; guidance?: string } } }).response;

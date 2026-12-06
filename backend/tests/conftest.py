@@ -1,14 +1,3 @@
-<<<<<<< HEAD
-"""Shared test fixtures backed only by per-run temporary SQLite databases."""
-import os
-from pathlib import Path
-import tempfile
-import uuid
-
-_TEST_RUN_ID = uuid.uuid4().hex
-_APP_TEST_DB_PATH = Path(tempfile.gettempdir()) / f"safescan-app-test-{_TEST_RUN_ID}.db"
-os.environ["DATABASE_URL"] = f"sqlite:///{_APP_TEST_DB_PATH}"
-=======
 """Shared fixtures with an isolated, fail-closed SQLite test database."""
 import faulthandler
 import os
@@ -17,20 +6,14 @@ import signal
 import tempfile
 import threading
 from urllib.parse import unquote, urlparse
->>>>>>> origin/main
 
 import pytest
 
 
-<<<<<<< HEAD
-TEST_DB_PATH = Path(tempfile.gettempdir()) / f"safescan-fixture-test-{_TEST_RUN_ID}.db"
-TEST_DB_URL = f"sqlite:///{TEST_DB_PATH}"
-=======
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 _SENSITIVE_KEYS = ("OPENROUTER_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY")
 _LOCAL_DB_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
 _TEST_TIMEOUT_SECONDS = 90
->>>>>>> origin/main
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -136,9 +119,6 @@ def setup_db():
     yield
     Base.metadata.drop_all(bind=engine)
     engine.dispose()
-<<<<<<< HEAD
-    TEST_DB_PATH.unlink(missing_ok=True)
-=======
 
 
 @pytest.fixture(autouse=True)
@@ -148,7 +128,6 @@ def clean_db_between_tests(setup_db):
         for table in reversed(Base.metadata.sorted_tables):
             connection.execute(table.delete())
     yield
->>>>>>> origin/main
 
 
 @pytest.fixture()

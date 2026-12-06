@@ -161,8 +161,7 @@ interface BackendProductAnalysis {
   alternatives?: BackendAlternativeProduct[];
   scanned_at?: string;
   pack_verified?: boolean;
-<<<<<<< HEAD
-  extraction_path?: ProductAnalysis['extractionPath'];
+  extraction_path?: string;
   extraction_note?: string;
   missing_panels_hint?: string[];
   enrichment_status?: ProductAnalysis['enrichmentStatus'];
@@ -170,18 +169,16 @@ interface BackendProductAnalysis {
   enrichment_candidates?: ProductAnalysis['enrichmentCandidates'];
   enrichment_sources?: string[];
   is_unverified_web_data?: boolean;
-  score_source?: ProductAnalysis['scoreSource'];
-  field_sources?: Record<string, string>;
   field_provenance?: ProductAnalysis['fieldProvenance'];
-=======
+  allergens?: string[];
+  claims?: string[];
   score_status?: 'ok' | 'insufficient_data'; score_source?: string; score_confidence?: string; score_reason?: string;
   missing_score_fields?: string[]; score_factors?: ProductAnalysis['scoreFactors']; score_assumptions?: string[];
   resolution_status?: 'resolved' | 'ambiguous'; candidates?: ProductAnalysis['candidates']; data_source?: string;
   sources?: string[]; field_sources?: Record<string, string>; field_confidences?: Record<string, string>;
-  is_unverified_web_result?: boolean; extraction_path?: string; listed_price?: string; listed_price_label?: string;
+  is_unverified_web_result?: boolean; listed_price?: string; listed_price_label?: string;
   alternatives_status?: ProductAnalysis['alternativesStatus']; alternatives_reason?: string;
   product_expired?: boolean; expiry_warning?: string;
->>>>>>> origin/main
 }
 
 // Backend: ScanHistoryItem (snake_case)
@@ -332,9 +329,9 @@ function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis 
     enrichmentCandidates: raw.enrichment_candidates,
     enrichmentSources: raw.enrichment_sources,
     isUnverifiedWebData: raw.is_unverified_web_data,
-    scoreSource: raw.score_source,
-    fieldSources: raw.field_sources,
     fieldProvenance: raw.field_provenance,
+    allergens: raw.allergens ?? [],
+    claims: raw.claims ?? [],
     // Carry scan_id through so the PDF endpoint can use it
     _scanId: raw.scan_id,
     scoreStatus: raw.score_status ?? (score === null ? 'insufficient_data' : 'ok'), scoreSource: raw.score_source,
@@ -342,7 +339,7 @@ function transformProductAnalysis(raw: BackendProductAnalysis): ProductAnalysis 
     scoreFactors: raw.score_factors ?? [], scoreAssumptions: raw.score_assumptions ?? [],
     resolutionStatus: raw.resolution_status ?? 'resolved', candidates: raw.candidates ?? [], dataSource: raw.data_source,
     sources: raw.sources ?? [], fieldSources: raw.field_sources ?? {}, fieldConfidences: raw.field_confidences ?? {},
-    isUnverifiedWebResult: raw.is_unverified_web_result ?? false, extractionPath: raw.extraction_path,
+    isUnverifiedWebResult: raw.is_unverified_web_result ?? false,
     listedPrice: raw.listed_price, listedPriceLabel: raw.listed_price_label,
     alternativesStatus: raw.alternatives_status ?? 'insufficient_data', alternativesReason: raw.alternatives_reason,
   } as ProductAnalysis & { _scanId: string };

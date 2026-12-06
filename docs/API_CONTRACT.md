@@ -1,25 +1,3 @@
-<<<<<<< HEAD
-# Scan API contract
-
-`POST /api/v1/scan/upload` continues to return the existing `ProductAnalysisResponse` fields. The following fields are additive and may be absent on older saved scans:
-
-| Field | Type | Meaning |
-|---|---|---|
-| `extraction_path` | `vision`, `vision_fallback_model`, `tesseract_fallback`, or `null` | Extraction route used for this scan. |
-| `extraction_note` | string or `null` | Present for Tesseract output; warns that text may be incomplete. |
-| `missing_panels_hint` | string array | Additional package panels that could supply currently missing declarations. |
-| `enrichment_status` | `not_needed`, `applied`, `skipped_low_identity`, `no_match`, or `ambiguous` | Result of optional web enrichment. |
-| `enrichment_note` | string or `null` | Explains unavailable or ambiguous web matches. |
-| `enrichment_candidates` | object array | Candidate identity and source URLs when a match is ambiguous. |
-| `enrichment_sources` | URL array | Supporting web sources when enrichment is applied. |
-| `is_unverified_web_data` | boolean | Indicates that one or more displayed values came from the web. |
-| `field_sources` | string map | Existing field source map; photo values use `ocr`/`vision`, web values use `web_search`, and database values use `off`. |
-| `field_provenance` | object map | Per-field source, confidence, and optional supporting URL. |
-| `score_source` | `label`, `off`, `web_enriched`, or `null` | Data source class used by deterministic scoring. |
-| `listed_price` | string or `null` | Unverified listed price, separate from label-read legal metrology. |
-
-Legal metrology values (`mrp`, dates, batch, manufacturer details, FSSAI, country of origin, and net quantity) are based on the package only. Older clients can ignore all additive fields.
-=======
 # SafeScan API contract
 
 Base API prefix: `/api/v1`. Authenticated endpoints require
@@ -145,4 +123,28 @@ payload:
 
 All history, result, scan, alternatives, and legal-confirmation endpoints
 require authentication. Resource IDs are scoped to the authenticated user.
->>>>>>> origin/main
+
+## Photo scan enrichment fields
+
+`POST /api/v1/scan/upload` may return these additive fields. Older clients may
+ignore them. Enrichment is grounded in retrieved, sanitized catalog and web
+records; it fills missing product fields and does not supply legal metrology.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `extraction_path` | string or `null` | `vision`, `vision_fallback_model`, or `tesseract_fallback`. |
+| `extraction_note` | string or `null` | Warns that Tesseract text may be incomplete. |
+| `missing_panels_hint` | string array | Package panel and missing details that could add data. |
+| `enrichment_status` | `not_needed`, `applied`, `skipped_low_identity`, `no_match`, or `ambiguous` | Photo scan enrichment outcome. |
+| `enrichment_note` | string or `null` | Why enrichment data was not applied. |
+| `enrichment_sources` | URL array | Sources supporting enrichment or ambiguous candidates. |
+| `enrichment_candidates` | object array | Potential matches when enrichment is ambiguous. `candidates` also carries the Stage 8 picker shape. |
+| `is_unverified_web_data` | boolean | At least one displayed field came from an unverified web/catalog source. |
+| `field_sources` | string map | Existing per-field source labels, such as `vision`, `web_search`, or `off`. |
+| `field_provenance` | object map | Filled field metadata: `source`, `confidence`, and optional `source_url`. |
+| `score_source` | string or `null` | `label`, `off`, or `web_enriched`; web-enriched scoring is capped at medium confidence and includes `score_assumptions`. |
+| `listed_price` | string or `null` | Unverified web-listed price, separate from label-read MRP. |
+
+Legal metrology (MRP, dates, batch, manufacturer, FSSAI, origin, and net
+quantity) remains based on the package only. Saved scan snapshots include the
+enrichment result so reopening history does not repeat external calls.

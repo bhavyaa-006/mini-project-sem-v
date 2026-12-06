@@ -2,7 +2,7 @@
 
 from app.api.routes.scan import _apply_web_gaps
 from safescan_engines.schemas import ExtractedField, ProductExtractionResult
-from safescan_engines.web_lookup import WebProductExtraction
+from safescan_engines.web_lookup import NameSearchResolution
 
 
 def _label_extraction(*, ingredients=None):
@@ -20,18 +20,32 @@ def _label_extraction(*, ingredients=None):
 
 
 def _web_product(**updates):
-    values = {
+    fields = {
         "brand": "Nandini",
         "product_name": "Pasteurised Standardised Milk",
         "variant": "Standardised",
         "net_quantity": "500 ml",
         "ingredients": ["milk", "vitamin D"],
         "nutrition_per_100g": {"energy_kcal": 60.0},
-        "match_confidence": "high",
-        "source_urls": ["https://example.org/product"],
     }
-    values.update(updates)
-    return WebProductExtraction(**values)
+    fields.update(updates)
+    extraction = ProductExtractionResult(
+        **{
+            key: ExtractedField(
+                value=value,
+                confidence="high",
+                source="web_search",
+                source_url="https://example.org/product",
+            )
+            for key, value in fields.items()
+        }
+    )
+    return NameSearchResolution(
+        resolution_status="resolved",
+        match_confidence="high",
+        extraction=extraction,
+        sources=["https://example.org/product"],
+    )
 
 
 def test_label_values_win_and_conflicts_are_recorded():

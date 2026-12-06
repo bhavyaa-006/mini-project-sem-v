@@ -55,7 +55,7 @@ def _normalize_identity_key(
 
 
 class _CacheEntry:
-    __slots__ = ("expires_at", "status", "product_id", "candidates", "sources", "notes", "extraction")
+    __slots__ = ("expires_at", "status", "product_id", "candidates", "sources", "notes", "extraction", "match_confidence")
 
     def __init__(
         self,
@@ -67,6 +67,7 @@ class _CacheEntry:
         sources: Optional[list[str]] = None,
         notes: Optional[list[str]] = None,
         extraction: Optional[ProductExtractionResult] = None,
+        match_confidence: str = "medium",
     ) -> None:
         self.expires_at = expires_at
         self.status = status
@@ -75,6 +76,7 @@ class _CacheEntry:
         self.sources = sources or []
         self.notes = notes or []
         self.extraction = extraction
+        self.match_confidence = match_confidence
 
 
 class NameSearchCache:
@@ -114,6 +116,93 @@ _NAME_SEARCH_CACHE = NameSearchCache()
 
 def get_name_search_cache() -> NameSearchCache:
     return _NAME_SEARCH_CACHE
+
+
+async def resolve_scan_photo_enrichment(
+    db: Session,
+    *,
+    brand: str,
+    product_name: str,
+    variant: Optional[str],
+    net_quantity: Optional[str],
+    budget: ScanCallBudget,
+) -> NameSearchResolution:
+    """Resolve photo identity through the shared Stage 8 retrieval, cache, and grounded LLM path."""
+    query = " ".join(
+        part.strip()
+        for part in (brand, product_name, variant or "", net_quantity or "")
+        if part and part.strip()
+    )
+    norm_query = normalize_name_query(query)
+    cache_key = _search_cache_key(norm_query=norm_query, category="auto", candidate=None)
+    cache = get_name_search_cache()
+    cached = cache.get(cache_key)
+    if cached is not None:
+        logger.info("[SEARCH] step=cache_hit status=%s calls=0", cached.status)
+        return NameSearchResolution(
+            resolution_status=("not_found" if cached.status == "not_found" else cached.status),
+            match_confidence=cached.match_confidence,
+            extraction=cached.extraction,
+            candidates=cached.candidates,
+            sources=cached.sources,
+            data_source="web_search",
+        )
+
+    terms = [token for token in re.split(r"\W+", norm_query) if len(token) >= 2]
+    local_records = _collect_local_catalog_matches(db, terms=terms, limit=4)
+    off_records = await search_products_by_name(query, category="auto", limit=5)
+    catalog_records = [*local_records, *[_compact_catalog_record(record) for record in off_records]]
+
+    web_queries = [f'"{brand}" "{product_name}" {variant or ""} {net_quantity or ""} ingredients nutrition']
+    max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
+    if max_tavily >= 2:
+        web_queries.append(f'"{brand}" "{product_name}" {variant or ""} {net_quantity or ""}')
+    web_snippets = await search_web_snippets(
+        web_queries,
+        tavily_api_key=settings.TAVILY_API_KEY,
+        serper_api_key=settings.SERPER_API_KEY,
+        max_results=6,
+        max_tavily_queries=max_tavily,
+    )
+
+    if not catalog_records and not web_snippets:
+        resolution = NameSearchResolution(resolution_status="not_found", match_confidence="low")
+    else:
+        resolution = await resolve_product_by_name_with_openrouter(
+            query=query,
+            category_hint="auto",
+            catalog_records=catalog_records,
+            web_snippets=web_snippets,
+            api_key=settings.OPENROUTER_API_KEY,
+            primary_model=settings.OPENROUTER_MODEL,
+            fallback_model=settings.OPENROUTER_FALLBACK_MODEL,
+            base_url=settings.OPENROUTER_BASE_URL,
+            primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
+            fallback_timeout_seconds=settings.OPENROUTER_FALLBACK_TIMEOUT_SECONDS,
+            max_retries=settings.OPENROUTER_MAX_RETRIES,
+            backoff_base_seconds=settings.OPENROUTER_BACKOFF_BASE_SECONDS,
+            require_provider_params=settings.OPENROUTER_REQUIRE_PROVIDER_PARAMS,
+            budget=budget,
+        )
+        if resolution is None:
+            resolution = NameSearchResolution(resolution_status="not_found", match_confidence="low")
+
+    cache_status = resolution.resolution_status
+    if cache_status == "resolved" and resolution.match_confidence != "high":
+        cache_status = "ambiguous"
+    cache.set(
+        cache_key,
+        _CacheEntry(
+            expires_at=time.monotonic() + float(settings.NAME_SEARCH_CACHE_TTL_SECONDS),
+            status=cache_status,
+            candidates=resolution.candidates,
+            sources=resolution.sources,
+            extraction=resolution.extraction,
+            match_confidence=resolution.match_confidence,
+        ),
+        max_size=settings.NAME_SEARCH_CACHE_MAX_SIZE,
+    )
+    return resolution
 
 
 def _candidate_cache_key(cand: Optional[SelectedSearchCandidate]) -> str:
