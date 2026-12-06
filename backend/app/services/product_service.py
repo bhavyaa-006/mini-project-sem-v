@@ -111,6 +111,8 @@ _needs_web_enrichment = needs_web_enrichment
 async def _enrich_with_web_search(
     barcode: str,
     seed: Optional[Mapping[str, Any]] = None,
+    *,
+    category_hint: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     extraction = await lookup_product_on_web_async(
         barcode=barcode,
@@ -120,6 +122,7 @@ async def _enrich_with_web_search(
             if seed
             else None
         ),
+        category_hint=category_hint,
         tavily_api_key=settings.TAVILY_API_KEY,
         serper_api_key=settings.SERPER_API_KEY,
         groq_api_key=settings.GROQ_API_KEY,
@@ -178,7 +181,11 @@ async def get_or_fetch_product(
             web_ran = False
             if enable_web_lookup and needs_web_enrichment(candidate, candidate_type):
                 web_ran = settings.has_llm_configured
-                web_payload = await _enrich_with_web_search(barcode, candidate)
+                web_payload = await _enrich_with_web_search(
+                    barcode,
+                    candidate,
+                    category_hint=(category if category != "auto" else None),
+                )
                 if web_payload:
                     fetched = merge_product_data(fetched or {}, web_payload)
             checked_at = datetime.now(timezone.utc).isoformat()
@@ -227,7 +234,11 @@ async def get_or_fetch_product(
     web_ran = False
     if enable_web_lookup and needs_web_enrichment(raw, probed_type):
         web_ran = settings.has_llm_configured
-        web_payload = await _enrich_with_web_search(barcode, raw)
+        web_payload = await _enrich_with_web_search(
+            barcode,
+            raw,
+            category_hint=(category if category != "auto" else None),
+        )
         if web_payload:
             raw = merge_product_data(raw, web_payload) if raw else web_payload
 

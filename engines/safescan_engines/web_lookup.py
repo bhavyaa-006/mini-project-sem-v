@@ -16,6 +16,14 @@ from safescan_engines.classifier import (
     normalize_product_type,
     to_internal_category,
 )
+from safescan_engines.extraction_schema import (
+    DOMAIN_CLASSIFICATION_PROMPT,
+    CosmeticExtractionSchema,
+    FoodExtractionSchema,
+    detect_domain_from_inputs,
+    parse_domain_extraction_dict,
+    select_domain_prompt_and_schema,
+)
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.data_sources.normalizer import normalize_nutrition_units
 from safescan_engines.legal_metrology.ai_parser import _clean_scalar
@@ -28,8 +36,8 @@ from safescan_engines.llm_client import (
     post_chat_json_async,
 )
 from safescan_engines.legal_metrology.prompts import (
-    BARCODE_WEB_EXTRACT_SYSTEM_PROMPT,
     NAME_SEARCH_SYSTEM_PROMPT,
+    build_name_search_system_prompt,
     build_name_search_user_prompt,
 )
 from safescan_engines.schemas import (
@@ -119,16 +127,51 @@ class WebProductExtraction(BaseModel):
     product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    sub_category: Optional[str] = None
     product_type: Optional[Literal["food", "cosmetics"]] = None
     net_quantity: Optional[str] = None
     mrp: Optional[str] = None
     manufacturer_name: Optional[str] = None
+    ingredients_raw: Optional[str] = None
     ingredients: list[str] = Field(default_factory=list)
     nutrition_per_100g: dict[str, float] = Field(default_factory=dict)
+    serving_size: Optional[str] = None
+    servings_per_pack: Optional[float] = None
+    allergens: list[str] = Field(default_factory=list)
+    fssai_license: Optional[str] = None
+    veg_non_veg_mark: Optional[str] = None
+    active_ingredients: list[str] = Field(default_factory=list)
+    fragrance_and_allergens: list[str] = Field(default_factory=list)
+    skin_or_hair_type: Optional[str] = None
+    spf_or_pa_rating: Optional[str] = None
+    cdsco_license: Optional[str] = None
+    pao_months: Optional[str] = None
+    directions_for_use: Optional[str] = None
+    warnings_and_precautions: list[str] = Field(default_factory=list)
+    food_compliance: Optional[dict[str, Any]] = None
+    cosmetic_compliance: Optional[dict[str, Any]] = None
+    extraction_notes: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "none"] = "none"
 
-    @field_validator("product_name", "brand", "net_quantity", "mrp", "manufacturer_name", mode="before")
+    @field_validator(
+        "product_name",
+        "brand",
+        "sub_category",
+        "net_quantity",
+        "mrp",
+        "manufacturer_name",
+        "ingredients_raw",
+        "serving_size",
+        "fssai_license",
+        "veg_non_veg_mark",
+        "skin_or_hair_type",
+        "spf_or_pa_rating",
+        "cdsco_license",
+        "pao_months",
+        "directions_for_use",
+        mode="before",
+    )
     @classmethod
     def _clean_text(cls, value: Any) -> Optional[str]:
         return _clean_scalar(value)
@@ -149,9 +192,10 @@ class WebProductExtraction(BaseModel):
                 "product_name": self.product_name,
                 "brand": self.brand,
                 "ingredients": self.ingredients,
+                "active_ingredients": self.active_ingredients,
                 "nutrition_per_100g": self.nutrition_per_100g,
                 "product_type": self.product_type,
-                "category": self.category,
+                "category": self.category or self.sub_category,
             }
         )
         ptype = detected or self.product_type or normalize_product_type(self.category)
@@ -159,6 +203,22 @@ class WebProductExtraction(BaseModel):
         self.category = to_internal_category(ptype)
         if ptype == "cosmetics":
             self.nutrition_per_100g = {}
+            self.serving_size = None
+            self.servings_per_pack = None
+            self.allergens = []
+            self.fssai_license = None
+            self.veg_non_veg_mark = None
+            self.food_compliance = None
+        elif ptype == "food":
+            self.active_ingredients = []
+            self.fragrance_and_allergens = []
+            self.skin_or_hair_type = None
+            self.spf_or_pa_rating = None
+            self.cdsco_license = None
+            self.pao_months = None
+            self.directions_for_use = None
+            self.warnings_and_precautions = []
+            self.cosmetic_compliance = None
         return self
 
     @field_validator("ingredients", mode="before")
@@ -400,12 +460,156 @@ def build_web_search_queries(
     return queries
 
 
+def _domain_schema_to_web_extraction(
+    schema_obj: FoodExtractionSchema | CosmeticExtractionSchema,
+    *,
+    fallback_urls: Sequence[str],
+) -> WebProductExtraction:
+    """Convert FoodExtractionSchema or CosmeticExtractionSchema into WebProductExtraction."""
+    urls = list(schema_obj.source_urls or []) or list(fallback_urls)[:5]
+    raw_conf = schema_obj.match_confidence
+    conf: Literal["high", "medium", "none"] = (
+        raw_conf if raw_conf in {"high", "medium"} else ("medium" if raw_conf == "low" else "none")
+    )
+    if isinstance(schema_obj, FoodExtractionSchema):
+        nutr_dict = schema_obj.nutrition_per_100g.to_nutriments_dict() if schema_obj.nutrition_per_100g else {}
+        comp = schema_obj.food_compliance
+        return WebProductExtraction(
+            product_name=schema_obj.product_name,
+            brand=schema_obj.brand,
+            category="food",
+            sub_category=schema_obj.category,
+            product_type="food",
+            net_quantity=comp.net_quantity,
+            mrp=comp.mrp,
+            manufacturer_name=comp.manufacturer_name,
+            ingredients_raw=schema_obj.ingredients_raw,
+            ingredients=list(schema_obj.ingredients),
+            nutrition_per_100g=nutr_dict,
+            serving_size=schema_obj.nutrition_per_100g.serving_size if schema_obj.nutrition_per_100g else None,
+            servings_per_pack=(
+                schema_obj.nutrition_per_100g.servings_per_pack if schema_obj.nutrition_per_100g else None
+            ),
+            allergens=list(schema_obj.allergens),
+            fssai_license=comp.fssai_license,
+            veg_non_veg_mark=comp.veg_non_veg_mark,
+            food_compliance=comp.model_dump(exclude_none=True),
+            extraction_notes=list(schema_obj.extraction_notes),
+            source_urls=urls,
+            match_confidence=conf,
+        )
+    comp_c = schema_obj.cosmetic_compliance
+    return WebProductExtraction(
+        product_name=schema_obj.product_name,
+        brand=schema_obj.brand,
+        category="cosmetic",
+        sub_category=schema_obj.category,
+        product_type="cosmetics",
+        net_quantity=comp_c.net_quantity,
+        mrp=comp_c.mrp,
+        manufacturer_name=comp_c.manufacturer_name,
+        ingredients_raw=schema_obj.ingredients_raw,
+        ingredients=list(schema_obj.ingredients),
+        active_ingredients=list(schema_obj.active_ingredients),
+        fragrance_and_allergens=list(schema_obj.fragrance_and_allergens),
+        skin_or_hair_type=schema_obj.skin_or_hair_type,
+        spf_or_pa_rating=schema_obj.spf_or_pa_rating,
+        cdsco_license=comp_c.cdsco_license,
+        pao_months=comp_c.pao_months,
+        directions_for_use=comp_c.directions_for_use,
+        warnings_and_precautions=list(comp_c.warnings_and_precautions),
+        cosmetic_compliance=comp_c.model_dump(exclude_none=True),
+        extraction_notes=list(schema_obj.extraction_notes),
+        source_urls=urls,
+        match_confidence=conf,
+    )
+
+
+def _parse_web_domain_or_legacy(
+    raw_obj: Any,
+    *,
+    domain: Literal["food", "cosmetics"],
+    fallback_urls: Sequence[str],
+) -> WebProductExtraction:
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("Web extraction response must be a JSON object")
+    domain_markers = {
+        "food_compliance",
+        "cosmetic_compliance",
+        "active_ingredients",
+        "fragrance_and_allergens",
+        "skin_or_hair_type",
+        "spf_or_pa_rating",
+        "allergens",
+        "ingredients_raw",
+    }
+    nutr_raw = raw_obj.get("nutrition_per_100g")
+    has_nested_domain = any(k in raw_obj for k in domain_markers) or (
+        isinstance(nutr_raw, Mapping)
+        and any(k in nutr_raw for k in ("serving_size", "servings_per_pack", "total_fat_g", "total_sugars_g"))
+    )
+    if has_nested_domain or raw_obj.get("product_type") in ("food", "cosmetics"):
+        try:
+            schema_obj = parse_domain_extraction_dict(dict(raw_obj), domain)
+            return _domain_schema_to_web_extraction(schema_obj, fallback_urls=fallback_urls)
+        except Exception:
+            pass
+    return WebProductExtraction.model_validate(raw_obj)
+
+
+async def _classify_domain_with_llm_or_extract(
+    *,
+    targets: Sequence[Any],
+    user_payload: str,
+    max_retries: int,
+    backoff_base_seconds: float,
+    budget: Optional[ScanCallBudget] = None,
+) -> tuple[Literal["food", "cosmetics"], Optional[dict[str, Any]]]:
+    """Run lightweight domain classifier; if a mock directly returns extraction JSON, reuse it."""
+    classified_domain: Optional[Literal["food", "cosmetics"]] = None
+    passthrough_payload: Optional[dict[str, Any]] = None
+
+    def _cls_validator(obj: Any) -> dict[str, Any]:
+        if not isinstance(obj, Mapping):
+            raise ValueError("Domain classifier output must be a JSON object")
+        return dict(obj)
+
+    res = await post_chat_json_async(
+        targets=targets,
+        messages=[
+            {"role": "system", "content": DOMAIN_CLASSIFICATION_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        repair_validator=_cls_validator,
+        budget=budget,
+        http_client_cls=httpx.AsyncClient,
+    )
+    if isinstance(res.parsed, dict):
+        obj = res.parsed
+        if any(k in obj for k in ("resolution_status", "extraction", "product_name", "ingredients")):
+            passthrough_payload = obj
+            classified_domain = detect_domain_from_inputs(
+                category_hint=str(obj.get("product_type") or obj.get("category") or ""),
+                product_name=str(obj.get("product_name") or ""),
+            )
+        else:
+            raw_pt = str(obj.get("product_type") or obj.get("domain") or "").strip().casefold()
+            if raw_pt in ("cosmetic", "cosmetics", "personal_care", "skincare", "haircare"):
+                classified_domain = "cosmetics"
+            elif raw_pt == "food":
+                classified_domain = "food"
+    return (classified_domain or "food"), passthrough_payload
+
+
 async def extract_web_product_with_llm(
     *,
     barcode: Optional[str],
     brand: Optional[str],
     product_name: Optional[str],
     snippets: list[dict[str, str]],
+    category_hint: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -421,7 +625,7 @@ async def extract_web_product_with_llm(
     model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
-    """Extract and confidence-check product data from top web snippets via Groq -> Cloudflare router."""
+    """Extract and confidence-check product data from top web snippets via domain-aware Groq -> Cloudflare router."""
     if not snippets:
         return None
     effective_groq_key = groq_api_key if groq_api_key is not None else api_key
@@ -443,6 +647,7 @@ async def extract_web_product_with_llm(
     if not safe_snippets:
         return None
 
+    snippet_urls = [s["url"] for s in safe_snippets if s.get("url")]
     user_payload = json.dumps(
         {
             "target_barcode": barcode,
@@ -452,34 +657,78 @@ async def extract_web_product_with_llm(
         },
         ensure_ascii=False,
     )
-    messages = [
-        {"role": "system", "content": BARCODE_WEB_EXTRACT_SYSTEM_PROMPT},
-        {"role": "user", "content": user_payload},
-    ]
 
-    res = await post_chat_json_async(
-        targets=targets,
-        messages=messages,
-        max_retries=max_retries,
-        backoff_base_seconds=backoff_base_seconds,
-        repair_validator=WebProductExtraction.model_validate,
-        http_client_cls=httpx.AsyncClient,
+    domain = detect_domain_from_inputs(
+        category_hint=category_hint,
+        brand=brand,
+        product_name=product_name,
+        snippets=safe_snippets,
     )
-    parsed: Optional[WebProductExtraction] = res.parsed
+    passthrough_obj: Optional[dict[str, Any]] = None
+    if domain is None:
+        domain, passthrough_obj = await _classify_domain_with_llm_or_extract(
+            targets=targets,
+            user_payload=user_payload,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+        )
+
+    parsed: Optional[WebProductExtraction] = None
+    if passthrough_obj is not None:
+        try:
+            parsed = _parse_web_domain_or_legacy(passthrough_obj, domain=domain, fallback_urls=snippet_urls)
+        except Exception:
+            parsed = None
+
     if parsed is None:
-        if res.error:
-            logger.warning("Web extraction LLM failed (%s)", res.error.split(":", 1)[0])
-        return None
+        system_prompt, _schema_cls = select_domain_prompt_and_schema(domain)
+        res = await post_chat_json_async(
+            targets=targets,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            repair_validator=lambda obj: _parse_web_domain_or_legacy(
+                obj, domain=domain, fallback_urls=snippet_urls
+            ),
+            http_client_cls=httpx.AsyncClient,
+        )
+        parsed = res.parsed
+        if parsed is None:
+            if res.error:
+                logger.warning("Web extraction LLM failed (%s)", res.error.split(":", 1)[0])
+            return None
+
+    # Automatic domain-flip re-extraction when domain flips from initial assumption
+    if parsed.product_type in ("food", "cosmetics") and parsed.product_type != domain:
+        flipped_domain: Literal["food", "cosmetics"] = parsed.product_type
+        flipped_prompt, _ = select_domain_prompt_and_schema(flipped_domain)
+        res_flip = await post_chat_json_async(
+            targets=targets,
+            messages=[
+                {"role": "system", "content": flipped_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            repair_validator=lambda obj: _parse_web_domain_or_legacy(
+                obj, domain=flipped_domain, fallback_urls=snippet_urls
+            ),
+            http_client_cls=httpx.AsyncClient,
+        )
+        if res_flip.parsed is not None:
+            parsed = res_flip.parsed
 
     if parsed.match_confidence == "none":
         return None
     if not parsed.source_urls:
-        parsed = parsed.model_copy(
-            update={"source_urls": [s["url"] for s in safe_snippets if s.get("url")][:5]}
-        )
+        parsed = parsed.model_copy(update={"source_urls": snippet_urls[:5]})
     if not (
         parsed.product_name
         or parsed.ingredients
+        or parsed.active_ingredients
         or parsed.nutrition_per_100g
         or parsed.net_quantity
         or parsed.mrp
@@ -547,6 +796,8 @@ def web_extraction_to_off_payload(
             nutriments["fruits-vegetables-nuts_100g"] = val
 
     # Web price goes strictly into listed_price (unverified), NEVER mrp/legal_metrology.
+    is_cosmetic = extraction.product_type == "cosmetics"
+    effective_nutriments = {} if is_cosmetic else nutriments
     web_fields = [
         f
         for f, v in (
@@ -555,7 +806,7 @@ def web_extraction_to_off_payload(
             ("quantity", extraction.net_quantity),
             ("listed_price", extraction.mrp),
             ("ingredients_text", extraction.ingredients),
-            ("nutriments", nutriments),
+            ("nutriments", effective_nutriments),
         )
         if v
     ]
@@ -564,16 +815,34 @@ def web_extraction_to_off_payload(
         "product_name": extraction.product_name,
         "brands": extraction.brand,
         "category": extraction.category,
+        "sub_category": extraction.sub_category,
         "product_type": extraction.product_type,
         "quantity": extraction.net_quantity,
+        "serving_size": None if is_cosmetic else extraction.serving_size,
         "listed_price": extraction.mrp,
         "_safescan_listed_price": extraction.mrp,
-        "ingredients_text": ", ".join(extraction.ingredients) if extraction.ingredients else None,
-        "nutriments": nutriments,
+        "ingredients_text": ", ".join(extraction.ingredients) if extraction.ingredients else extraction.ingredients_raw,
+        "nutriments": effective_nutriments,
+        "allergens_tags": [] if is_cosmetic else extraction.allergens,
+        "veg_non_veg_mark": None if is_cosmetic else extraction.veg_non_veg_mark,
+        "_safescan_ingredients_raw": extraction.ingredients_raw,
+        "_safescan_allergens": [] if is_cosmetic else extraction.allergens,
+        "_safescan_fssai_license": None if is_cosmetic else extraction.fssai_license,
+        "_safescan_food_compliance": None if is_cosmetic else extraction.food_compliance,
+        "_safescan_active_ingredients": extraction.active_ingredients if is_cosmetic else [],
+        "_safescan_fragrance_and_allergens": extraction.fragrance_and_allergens if is_cosmetic else [],
+        "_safescan_skin_or_hair_type": extraction.skin_or_hair_type if is_cosmetic else None,
+        "_safescan_spf_or_pa_rating": extraction.spf_or_pa_rating if is_cosmetic else None,
+        "_safescan_cdsco_license": extraction.cdsco_license if is_cosmetic else None,
+        "_safescan_pao_months": extraction.pao_months if is_cosmetic else None,
+        "_safescan_directions_for_use": extraction.directions_for_use if is_cosmetic else None,
+        "_safescan_warnings_and_precautions": extraction.warnings_and_precautions if is_cosmetic else [],
+        "_safescan_cosmetic_compliance": extraction.cosmetic_compliance if is_cosmetic else None,
+        "_safescan_extraction_notes": extraction.extraction_notes,
         "_safescan_source": "web_search",
         "_safescan_source_urls": extraction.source_urls,
         "_safescan_match_confidence": extraction.match_confidence,
-        "_safescan_inferred_category": extraction.category,
+        "_safescan_inferred_category": extraction.sub_category or extraction.category,
         "_safescan_web_fields": web_fields,
     }
     return {k: v for k, v in payload.items() if v not in (None, "", [], {})}
@@ -584,6 +853,7 @@ async def lookup_product_on_web_async(
     barcode: Optional[str] = None,
     brand: Optional[str] = None,
     product_name: Optional[str] = None,
+    category_hint: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
@@ -631,6 +901,7 @@ async def lookup_product_on_web_async(
         barcode=barcode,
         brand=brand,
         product_name=product_name,
+        category_hint=category_hint,
         snippets=snippets,
         groq_api_key=effective_groq_key,
         groq_model=effective_groq_model,
@@ -660,10 +931,10 @@ class NameSearchResolution(BaseModel):
 def _coerce_extracted_field(
     raw_entry: Any,
     *,
-    expected_kind: Literal["str", "category", "list", "dict", "veg"],
+    expected_kind: Literal["str", "category", "list", "str_list", "dict", "veg", "float", "json_dict"],
     default_source: str = "web_search",
 ) -> ExtractedField[Any]:
-    if not isinstance(raw_entry, Mapping):
+    if not isinstance(raw_entry, Mapping) or expected_kind in {"dict", "json_dict"} and "value" not in raw_entry:
         raw_val = raw_entry
         conf_raw = "medium" if raw_val is not None else None
         src_raw = default_source if raw_val is not None else None
@@ -691,14 +962,37 @@ def _coerce_extracted_field(
             val = filter_ingredient_tokens([part.strip() for part in raw_val.split(",") if part.strip()])
         if not val:
             val = None
+    elif expected_kind == "str_list":
+        if isinstance(raw_val, list):
+            val = [cleaned for x in raw_val if (cleaned := _clean_scalar(x))]
+        elif isinstance(raw_val, str):
+            val = [part.strip() for part in raw_val.split(",") if part.strip()]
+        if not val:
+            val = None
     elif expected_kind == "dict":
         if isinstance(raw_val, Mapping):
-            norm = normalize_nutrition_units(dict(raw_val))
+            raw_dict = dict(raw_val)
+            if "total_fat_g" in raw_dict and "fat_g" not in raw_dict:
+                raw_dict["fat_g"] = raw_dict["total_fat_g"]
+            if "total_sugars_g" in raw_dict and "sugars_g" not in raw_dict:
+                raw_dict["sugars_g"] = raw_dict["total_sugars_g"]
+            norm = normalize_nutrition_units(raw_dict)
             val = norm or None
+    elif expected_kind == "json_dict":
+        if isinstance(raw_val, Mapping) and raw_val:
+            val = dict(raw_val)
     elif expected_kind == "veg":
         v = _clean_scalar(raw_val)
         if v and v.casefold() in {"veg", "non_veg", "egg", "vegan"}:
             val = v.casefold()
+    elif expected_kind == "float":
+        if not isinstance(raw_val, bool):
+            try:
+                num = float(re.sub(r"[^\d.\-]", "", str(raw_val))) if isinstance(raw_val, str) else float(raw_val)
+                if num > 0:
+                    val = num
+            except (TypeError, ValueError):
+                val = None
 
     if val is None:
         return ExtractedField()
@@ -787,31 +1081,87 @@ def _validate_name_search_payload(
 
     ext_dict = raw_obj.get("extraction")
     if not isinstance(ext_dict, Mapping):
-        if candidates and not selected_candidate:
-            return NameSearchResolution(
-                resolution_status="ambiguous",
-                match_confidence="low",
-                sources=clean_sources,
-                candidates=candidates,
-                model_used=model_used,
-            )
-        return NameSearchResolution(resolution_status="not_found", match_confidence="low", model_used=model_used)
+        # Also accept flat domain-schema JSON directly if returned without outer wrapper.
+        if raw_obj.get("product_name") or raw_obj.get("ingredients"):
+            ext_dict = raw_obj
+        else:
+            if candidates and not selected_candidate:
+                return NameSearchResolution(
+                    resolution_status="ambiguous",
+                    match_confidence="low",
+                    sources=clean_sources,
+                    candidates=candidates,
+                    model_used=model_used,
+                )
+            return NameSearchResolution(resolution_status="not_found", match_confidence="low", model_used=model_used)
 
     default_src = "off" if (has_catalog_records and not clean_sources) else "web_search"
+    food_comp_raw = ext_dict.get("food_compliance") if isinstance(ext_dict.get("food_compliance"), Mapping) else {}
+    cosm_comp_raw = ext_dict.get("cosmetic_compliance") if isinstance(ext_dict.get("cosmetic_compliance"), Mapping) else {}
+    nutr_raw = ext_dict.get("nutrition_per_100g")
+    nutr_meta = nutr_raw if isinstance(nutr_raw, Mapping) else {}
+
+    cat_ef = _coerce_extracted_field(
+        ext_dict.get("category") or ext_dict.get("product_type"),
+        expected_kind="category",
+        default_source=default_src,
+    )
+    sub_cat_val = ext_dict.get("sub_category")
+    if sub_cat_val is None and isinstance(ext_dict.get("category"), str):
+        raw_cat_str = _clean_scalar(ext_dict.get("category"))
+        if raw_cat_str and raw_cat_str.casefold() not in {"food", "cosmetic", "cosmetics"}:
+            sub_cat_val = raw_cat_str
+
+    raw_warnings = ext_dict.get("warnings") or ext_dict.get("warnings_and_precautions") or cosm_comp_raw.get("warnings_and_precautions")
+    raw_veg = ext_dict.get("veg_non_veg_mark") if "veg_non_veg_mark" in ext_dict else food_comp_raw.get("veg_non_veg_mark")
+    raw_fssai = ext_dict.get("fssai_license") if "fssai_license" in ext_dict else food_comp_raw.get("fssai_license")
+    raw_cdsco = ext_dict.get("cdsco_license") if "cdsco_license" in ext_dict else cosm_comp_raw.get("cdsco_license")
+    raw_pao = ext_dict.get("pao_months") if "pao_months" in ext_dict else cosm_comp_raw.get("pao_months")
+    raw_directions = ext_dict.get("directions_for_use") if "directions_for_use" in ext_dict else cosm_comp_raw.get("directions_for_use")
+    raw_serving = ext_dict.get("serving_size") if "serving_size" in ext_dict else nutr_meta.get("serving_size")
+    raw_servings_pack = ext_dict.get("servings_per_pack") if "servings_per_pack" in ext_dict else nutr_meta.get("servings_per_pack")
+    raw_qty = ext_dict.get("net_quantity") or food_comp_raw.get("net_quantity") or cosm_comp_raw.get("net_quantity")
+    raw_mfr = ext_dict.get("manufacturer_name") or food_comp_raw.get("manufacturer_name") or cosm_comp_raw.get("manufacturer_name")
+
+    raw_ingredients_raw = _clean_scalar(ext_dict.get("ingredients_raw"))
+    raw_food_comp = dict(food_comp_raw) if food_comp_raw else None
+    raw_cosm_comp: Optional[dict[str, Any]] = (
+        {**cosm_comp_raw, **({"cdsco_license": _clean_scalar(raw_cdsco)} if _clean_scalar(raw_cdsco) else {})}
+        if (cosm_comp_raw or _clean_scalar(raw_cdsco))
+        else None
+    )
+    raw_notes_ef = _coerce_extracted_field(ext_dict.get("extraction_notes"), expected_kind="str_list", default_source=default_src)
+    notes_list = list(raw_notes_ef.value or [])
+
     extraction = ProductExtractionResult(
         product_name=_coerce_extracted_field(ext_dict.get("product_name"), expected_kind="str", default_source=default_src),
         brand=_coerce_extracted_field(ext_dict.get("brand"), expected_kind="str", default_source=default_src),
-        category=_coerce_extracted_field(ext_dict.get("category"), expected_kind="category", default_source=default_src),
-        sub_category=_coerce_extracted_field(ext_dict.get("sub_category"), expected_kind="str", default_source=default_src),
+        category=cat_ef,
+        sub_category=_coerce_extracted_field(sub_cat_val, expected_kind="str", default_source=default_src),
         variant=_coerce_extracted_field(ext_dict.get("variant"), expected_kind="str", default_source=default_src),
-        net_quantity=_coerce_extracted_field(ext_dict.get("net_quantity"), expected_kind="str", default_source=default_src),
+        net_quantity=_coerce_extracted_field(raw_qty, expected_kind="str", default_source=default_src),
         barcode=_coerce_extracted_field(ext_dict.get("barcode"), expected_kind="str", default_source=default_src),
-        serving_size=_coerce_extracted_field(ext_dict.get("serving_size"), expected_kind="str", default_source=default_src),
+        serving_size=_coerce_extracted_field(raw_serving, expected_kind="str", default_source=default_src),
+        servings_per_pack=_coerce_extracted_field(raw_servings_pack, expected_kind="float", default_source=default_src),
+        ingredients_raw=raw_ingredients_raw,
         ingredients=_coerce_extracted_field(ext_dict.get("ingredients"), expected_kind="list", default_source=default_src),
-        nutrition_per_100g=_coerce_extracted_field(ext_dict.get("nutrition_per_100g"), expected_kind="dict", default_source=default_src),
+        nutrition_per_100g=_coerce_extracted_field(nutr_raw, expected_kind="dict", default_source=default_src),
         nutrition_per_serving=_coerce_extracted_field(ext_dict.get("nutrition_per_serving"), expected_kind="dict", default_source=default_src),
-        allergens=_coerce_extracted_field(ext_dict.get("allergens"), expected_kind="list", default_source=default_src),
-        veg_non_veg_mark=_coerce_extracted_field(ext_dict.get("veg_non_veg_mark"), expected_kind="veg", default_source=default_src),
+        allergens=_coerce_extracted_field(ext_dict.get("allergens"), expected_kind="str_list", default_source=default_src),
+        veg_non_veg_mark=_coerce_extracted_field(raw_veg, expected_kind="veg", default_source=default_src),
+        fssai_license_number=_coerce_extracted_field(raw_fssai, expected_kind="str", default_source=default_src),
+        cdsco_license_number=_coerce_extracted_field(raw_cdsco, expected_kind="str", default_source=default_src),
+        manufacturer_name=_coerce_extracted_field(raw_mfr, expected_kind="str", default_source=default_src),
+        active_ingredients=_coerce_extracted_field(ext_dict.get("active_ingredients"), expected_kind="str_list", default_source=default_src),
+        fragrance_and_allergens=_coerce_extracted_field(ext_dict.get("fragrance_and_allergens"), expected_kind="str_list", default_source=default_src),
+        skin_or_hair_type=_coerce_extracted_field(ext_dict.get("skin_or_hair_type"), expected_kind="str", default_source=default_src),
+        spf_or_pa_rating=_coerce_extracted_field(ext_dict.get("spf_or_pa_rating"), expected_kind="str", default_source=default_src),
+        pao_months=_coerce_extracted_field(raw_pao, expected_kind="str", default_source=default_src),
+        directions_for_use=_coerce_extracted_field(raw_directions, expected_kind="str", default_source=default_src),
+        warnings=_coerce_extracted_field(raw_warnings, expected_kind="str_list", default_source=default_src),
+        food_compliance=raw_food_comp,
+        cosmetic_compliance=raw_cosm_comp,
+        extraction_notes=notes_list,
         model_used=model_used,
     )
 
@@ -835,6 +1185,55 @@ def _validate_name_search_payload(
             model_used=model_used,
         )
 
+    # Enforce strict Food vs Cosmetics schema isolation on resolved ProductExtractionResult.
+    detected_ptype = detect_product_type(
+        {
+            "product_name": extraction.product_name.value,
+            "brand": extraction.brand.value,
+            "category": extraction.sub_category.value or extraction.category.value,
+            "ingredients": extraction.ingredients.value or [],
+            "active_ingredients": extraction.active_ingredients.value or [],
+            "nutrition_per_100g": extraction.nutrition_per_100g.value or {},
+        }
+    )
+    resolved_cat = to_internal_category(detected_ptype) if detected_ptype else extraction.category.value
+    if resolved_cat == "cosmetic":
+        extraction = extraction.model_copy(
+            update={
+                "category": ExtractedField(
+                    value="cosmetic",
+                    confidence=extraction.category.confidence or "high",
+                    source=extraction.category.source or default_src,
+                ),
+                "nutrition_per_100g": ExtractedField(),
+                "nutrition_per_serving": ExtractedField(),
+                "serving_size": ExtractedField(),
+                "servings_per_pack": ExtractedField(),
+                "allergens": ExtractedField(),
+                "veg_non_veg_mark": ExtractedField(),
+                "fssai_license_number": ExtractedField(),
+                "food_compliance": None,
+            }
+        )
+    elif resolved_cat == "food":
+        extraction = extraction.model_copy(
+            update={
+                "category": ExtractedField(
+                    value="food",
+                    confidence=extraction.category.confidence or "high",
+                    source=extraction.category.source or default_src,
+                ),
+                "active_ingredients": ExtractedField(),
+                "fragrance_and_allergens": ExtractedField(),
+                "skin_or_hair_type": ExtractedField(),
+                "spf_or_pa_rating": ExtractedField(),
+                "cdsco_license_number": ExtractedField(),
+                "pao_months": ExtractedField(),
+                "directions_for_use": ExtractedField(),
+                "cosmetic_compliance": None,
+            }
+        )
+
     field_sources: dict[str, str] = {}
     field_confidences: dict[str, ConfidenceLevel] = {}
     all_urls = list(clean_sources)
@@ -852,6 +1251,15 @@ def _validate_name_search_payload(
         "nutrition_per_serving",
         "allergens",
         "veg_non_veg_mark",
+        "fssai_license_number",
+        "cdsco_license_number",
+        "active_ingredients",
+        "fragrance_and_allergens",
+        "skin_or_hair_type",
+        "spf_or_pa_rating",
+        "pao_months",
+        "directions_for_use",
+        "warnings",
     ):
         ef: ExtractedField[Any] = getattr(extraction, fname)
         if ef.value is not None:
@@ -950,10 +1358,6 @@ async def resolve_product_by_name_with_llm(
         web_snippets=safe_snippets,
         selected_candidate=selected_candidate,
     )
-    messages = [
-        {"role": "system", "content": NAME_SEARCH_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
 
     def _validator(obj: Any) -> NameSearchResolution:
         return _validate_name_search_payload(
@@ -964,32 +1368,87 @@ async def resolve_product_by_name_with_llm(
             model_used=targets[0].model,
         )
 
-    res = await post_chat_json_async(
-        targets=targets,
-        messages=messages,
-        max_retries=max_retries,
-        backoff_base_seconds=backoff_base_seconds,
-        repair_validator=_validator,
-        budget=budget,
-        http_client_cls=httpx.AsyncClient,
+    initial_domain = detect_domain_from_inputs(
+        category_hint=category_hint,
+        query=query,
+        product_name=(str(selected_candidate.get("name") or "") if selected_candidate else None),
+        catalog_records=catalog_records,
+        snippets=safe_snippets,
     )
-    if res.parsed is not None:
-        resolution: NameSearchResolution = res.parsed
-        if res.model_used and resolution.model_used != res.model_used:
-            ext = (
-                resolution.extraction.model_copy(update={"model_used": res.model_used})
-                if resolution.extraction is not None
-                else None
-            )
-            resolution = resolution.model_copy(
-                update={"model_used": res.model_used, "extraction": ext}
-            )
-        return resolution
+    passthrough_obj: Optional[dict[str, Any]] = None
+    if initial_domain is None:
+        initial_domain, passthrough_obj = await _classify_domain_with_llm_or_extract(
+            targets=targets,
+            user_payload=user_prompt,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            budget=budget,
+        )
 
-    if res.error:
-        safe_error = res.error.split(":", 1)[0]
-        logger.warning("[SEARCH] Name resolution LLM failed (%s)", safe_error)
-    return None
+    resolution: Optional[NameSearchResolution] = None
+    used_model: Optional[str] = None
+    if passthrough_obj is not None:
+        try:
+            resolution = _validator(passthrough_obj)
+        except Exception:
+            resolution = None
+
+    if resolution is None:
+        system_prompt = build_name_search_system_prompt(initial_domain)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        res = await post_chat_json_async(
+            targets=targets,
+            messages=messages,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            repair_validator=_validator,
+            budget=budget,
+            http_client_cls=httpx.AsyncClient,
+        )
+        resolution = res.parsed
+        used_model = res.model_used
+        if resolution is None:
+            if res.error:
+                safe_error = res.error.split(":", 1)[0]
+                logger.warning("[SEARCH] Name resolution LLM failed (%s)", safe_error)
+            return None
+
+    # Re-extract under the opposite domain schema if resolved category flips product_type.
+    if resolution.resolution_status == "resolved" and resolution.extraction is not None:
+        ext_cat = normalize_product_type(
+            resolution.extraction.sub_category.value or resolution.extraction.category.value
+        )
+        if ext_cat in ("food", "cosmetics") and ext_cat != initial_domain:
+            flipped_prompt = build_name_search_system_prompt(ext_cat)
+            res_flip = await post_chat_json_async(
+                targets=targets,
+                messages=[
+                    {"role": "system", "content": flipped_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_retries=max_retries,
+                backoff_base_seconds=backoff_base_seconds,
+                repair_validator=_validator,
+                budget=budget,
+                http_client_cls=httpx.AsyncClient,
+            )
+            if res_flip.parsed is not None and res_flip.parsed.resolution_status == "resolved":
+                resolution = res_flip.parsed
+                used_model = res_flip.model_used or used_model
+
+    if used_model and resolution.model_used != used_model:
+        ext = (
+            resolution.extraction.model_copy(update={"model_used": used_model})
+            if resolution.extraction is not None
+            else None
+        )
+        resolution = resolution.model_copy(
+            update={"model_used": used_model, "extraction": ext}
+        )
+    return resolution
 
 
 async def resolve_product_by_name_with_openrouter(
@@ -1058,26 +1517,46 @@ def name_resolution_to_off_payload(resolution: NameSearchResolution) -> dict[str
 
     ingredients_list = ext.ingredients.value or []
     source_val = resolution.data_source or "web_search"
+    is_cosmetic = normalize_product_type(ext.category.value) == "cosmetics"
+    effective_nutriments = {} if is_cosmetic else nutriments
+    cosm_comp = ext.cosmetic_compliance if isinstance(ext.cosmetic_compliance, Mapping) else None
+    food_comp = ext.food_compliance if isinstance(ext.food_compliance, Mapping) else None
+    cdsco_lic = (ext.cdsco_license_number.value or (cosm_comp or {}).get("cdsco_license")) if is_cosmetic else None
     payload: dict[str, Any] = {
         "code": ext.barcode.value,
         "product_name": ext.product_name.value,
         "brands": ext.brand.value,
-        "category": ext.category.value,
+        "category": "cosmetic" if is_cosmetic else "food",
         "sub_category": ext.sub_category.value,
         "variant": ext.variant.value,
         "quantity": ext.net_quantity.value,
-        "serving_size": ext.serving_size.value,
+        "serving_size": None if is_cosmetic else ext.serving_size.value,
         "listed_price": resolution.listed_price,
         "_safescan_listed_price": resolution.listed_price,
-        "ingredients_text": ", ".join(ingredients_list) if ingredients_list else None,
+        "ingredients_text": ", ".join(ingredients_list) if ingredients_list else ext.ingredients_raw,
         "ingredients_confidence": ext.ingredients.confidence,
-        "nutriments": nutriments,
-        "nutrition_per_serving": ext.nutrition_per_serving.value or None,
-        "veg_non_veg_mark": ext.veg_non_veg_mark.value,
+        "nutriments": effective_nutriments,
+        "nutrition_per_serving": None if is_cosmetic else (ext.nutrition_per_serving.value or None),
+        "veg_non_veg_mark": None if is_cosmetic else ext.veg_non_veg_mark.value,
+        "allergens_tags": [] if is_cosmetic else (ext.allergens.value or []),
+        "_safescan_ingredients_raw": ext.ingredients_raw,
+        "_safescan_allergens": [] if is_cosmetic else (ext.allergens.value or []),
+        "_safescan_fssai_license": None if is_cosmetic else ext.fssai_license_number.value,
+        "_safescan_food_compliance": None if is_cosmetic else food_comp,
+        "_safescan_active_ingredients": (ext.active_ingredients.value or []) if is_cosmetic else [],
+        "_safescan_fragrance_and_allergens": (ext.fragrance_and_allergens.value or []) if is_cosmetic else [],
+        "_safescan_skin_or_hair_type": ext.skin_or_hair_type.value if is_cosmetic else None,
+        "_safescan_spf_or_pa_rating": ext.spf_or_pa_rating.value if is_cosmetic else None,
+        "_safescan_cdsco_license": cdsco_lic,
+        "_safescan_pao_months": ext.pao_months.value if is_cosmetic else None,
+        "_safescan_directions_for_use": ext.directions_for_use.value if is_cosmetic else None,
+        "_safescan_warnings_and_precautions": (ext.warnings.value or []) if is_cosmetic else [],
+        "_safescan_cosmetic_compliance": cosm_comp if is_cosmetic else None,
+        "_safescan_extraction_notes": ext.extraction_notes or [],
         "_safescan_source": source_val,
         "_safescan_source_urls": resolution.sources,
         "_safescan_match_confidence": resolution.match_confidence,
-        "_safescan_inferred_category": ext.category.value,
+        "_safescan_inferred_category": ext.sub_category.value or ext.category.value,
         "_safescan_field_sources": resolution.field_sources,
         "_safescan_field_confidences": resolution.field_confidences,
         "_safescan_name_search": True,

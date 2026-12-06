@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Generic, Literal, Optional, TypeVar
+from typing import Any, Generic, Literal, Optional, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -167,6 +167,7 @@ class LabelRegionTranscription(BaseModel):
     legal_block: Optional[str] = None
     barcode_area: Optional[str] = None
     other: Optional[str] = None
+    detected_product_type: Optional[Literal["food", "cosmetics"]] = None
     image_quality_ok: bool = True
     unusable_reasons: list[RetakeReason] = Field(default_factory=list)
     quality_notes: Optional[str] = None
@@ -203,7 +204,12 @@ class ProductExtractionResult(BaseModel):
     )
     sub_category: ExtractedField[str] = Field(default_factory=ExtractedField)
     variant: ExtractedField[str] = Field(default_factory=ExtractedField)
+    ingredients_raw: Optional[str] = None
     ingredients: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    active_ingredients: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    fragrance_and_allergens: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
+    skin_or_hair_type: ExtractedField[str] = Field(default_factory=ExtractedField)
+    spf_or_pa_rating: ExtractedField[str] = Field(default_factory=ExtractedField)
     nutrition_per_100g: ExtractedField[dict[str, float]] = Field(
         default_factory=ExtractedField
     )
@@ -211,18 +217,25 @@ class ProductExtractionResult(BaseModel):
         default_factory=ExtractedField
     )
     serving_size: ExtractedField[str] = Field(default_factory=ExtractedField)
+    servings_per_pack: ExtractedField[float] = Field(default_factory=ExtractedField)
     allergens: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
     claims: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
     warnings: ExtractedField[list[str]] = Field(default_factory=ExtractedField)
     net_quantity: ExtractedField[str] = Field(default_factory=ExtractedField)
     mrp: ExtractedField[str] = Field(default_factory=ExtractedField)
     mrp_value: ExtractedField[float] = Field(default_factory=ExtractedField)
+    unit_sale_price: ExtractedField[str] = Field(default_factory=ExtractedField)
     batch_number: ExtractedField[str] = Field(default_factory=ExtractedField)
     manufacture_date: ExtractedField[str] = Field(default_factory=ExtractedField)
     expiry_date: ExtractedField[str] = Field(default_factory=ExtractedField)
+    pao_months: ExtractedField[str] = Field(default_factory=ExtractedField)
+    shelf_life: ExtractedField[str] = Field(default_factory=ExtractedField)
     manufacturer_name: ExtractedField[str] = Field(default_factory=ExtractedField)
+    importer_name: ExtractedField[str] = Field(default_factory=ExtractedField)
     manufacturer_address: ExtractedField[str] = Field(default_factory=ExtractedField)
     country_of_origin: ExtractedField[str] = Field(default_factory=ExtractedField)
+    storage_instructions: ExtractedField[str] = Field(default_factory=ExtractedField)
+    directions_for_use: ExtractedField[str] = Field(default_factory=ExtractedField)
     fssai_license_number: ExtractedField[str] = Field(default_factory=ExtractedField)
     isi_bis_number: ExtractedField[str] = Field(default_factory=ExtractedField)
     cdsco_license_number: ExtractedField[str] = Field(default_factory=ExtractedField)
@@ -230,6 +243,9 @@ class ProductExtractionResult(BaseModel):
     barcode: ExtractedField[str] = Field(default_factory=ExtractedField)
     consumer_care_details: ExtractedField[str] = Field(default_factory=ExtractedField)
     veg_non_veg_mark: ExtractedField[VegMark] = Field(default_factory=ExtractedField)
+    food_compliance: Optional[dict[str, Any]] = None
+    cosmetic_compliance: Optional[dict[str, Any]] = None
+    extraction_notes: list[str] = Field(default_factory=list)
     raw_transcription: Optional[LabelRegionTranscription] = None
     raw_ocr_text: Optional[str] = None
     conflicts: list[ExtractionConflict] = Field(default_factory=list)

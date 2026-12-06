@@ -1,5 +1,16 @@
 """Vision-Direct label extraction & OCR text structuring backed by the shared Groq/Cloudflare LLM router."""
 
+from safescan_engines.extraction_schema import (
+    COSMETIC_EXTRACTION_PROMPT,
+    DOMAIN_CLASSIFICATION_PROMPT,
+    FOOD_EXTRACTION_PROMPT,
+    CosmeticExtractionSchema,
+    FoodExtractionSchema,
+    detect_domain_from_inputs,
+    parse_domain_extraction_dict,
+    schema_to_product_extraction_result,
+    select_domain_prompt_and_schema,
+)
 from safescan_engines.legal_metrology.ai_parser import (
     ParsedLegalMetrologyFields,
     VisionExtractionCache,

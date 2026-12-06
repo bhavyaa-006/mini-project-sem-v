@@ -18,6 +18,7 @@ Return strictly one JSON object with these exact keys:
   "legal_block": string or null,
   "barcode_area": string or null,
   "other": string or null,
+  "detected_product_type": "food" | "cosmetics" | null,
   "image_quality_ok": boolean,
   "unusable_reasons": array of strings from ["blurry", "glare", "cut_off", "label_not_visible", "too_dark", "unreadable"],
   "quality_notes": string or null
@@ -30,6 +31,7 @@ Region rules:
 - "legal_block": Verbatim MRP, Net Wt / Net Qty, MFD / PKD, EXP / Best Before / Use By, Batch / Lot No., Manufactured/Marketed/Packed/Imported by + full address + PIN code, Consumer Care phone/email, Country of Origin, FSSAI / CDSCO / ISI / BIS / AGMARK licence numbers.
 - "barcode_area": Verbatim digits printed below/near the barcode (if visible).
 - "other": Any other readable text on the package that does not fit the above regions (storage instructions, usage directions, veg/non-veg symbol description like "[green dot vegetarian mark]").
+- "detected_product_type": Set to "food" for edible packaged food/drinks/supplements or "cosmetics" for shampoos, conditioners, soaps, cleansers, creams, serums, sunscreens, toothpastes, or personal care; null if unclear.
 - If a region has no visible text, set it to null.
 
 Strict anti-hallucination & quality rules:
@@ -259,3 +261,30 @@ def build_name_search_user_prompt(
         "retrieved_web_snippets": web_snippets,
     }
     return json.dumps(payload, ensure_ascii=False)
+
+
+def build_name_search_system_prompt(domain: Optional[str]) -> str:
+    """Return a domain-specialized name-search system prompt isolating Food vs Cosmetics fields."""
+    if domain == "cosmetics":
+        return (
+            NAME_SEARCH_SYSTEM_PROMPT
+            + "\n\nDOMAIN ENFORCEMENT (COSMETICS - CDSCO):\n"
+            + "- This is strictly a COSMETICS / PERSONAL CARE query.\n"
+            + "- Extract INCI ingredients, plus optional domain fields inside \"extraction\": "
+            + "\"active_ingredients\" (list[str]), \"fragrance_and_allergens\" (list[str]), "
+            + "\"skin_or_hair_type\" (str|null), \"spf_or_pa_rating\" (str|null), "
+            + "\"directions_for_use\" (str|null), \"warnings\" (list[str]).\n"
+            + "- NEVER populate \"nutrition_per_100g\", \"nutrition_per_serving\", \"serving_size\", "
+            + "\"veg_non_veg_mark\", or FSSAI fields for cosmetics (keep them null)."
+        )
+    if domain == "food":
+        return (
+            NAME_SEARCH_SYSTEM_PROMPT
+            + "\n\nDOMAIN ENFORCEMENT (FOOD - FSSAI):\n"
+            + "- This is strictly a FOOD / BEVERAGE query.\n"
+            + "- Extract ordered food ingredients/INS codes, \"allergens\", \"nutrition_per_100g\" "
+            + "(converting kJ/4.184 to energy_kcal and normalizing per-serve tables to per 100g/100ml), "
+            + "and \"veg_non_veg_mark\" if explicitly stated.\n"
+            + "- NEVER include cosmetic-only INCI fields like \"active_ingredients\", \"pao_months\", or \"spf_or_pa_rating\"."
+        )
+    return NAME_SEARCH_SYSTEM_PROMPT

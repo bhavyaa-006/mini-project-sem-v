@@ -1505,6 +1505,7 @@ def _apply_openrouter_enrichment(
     display_fields: Mapping[str, str],
     off_verified_fields: Mapping[str, str],
     unidentified: bool = False,
+    category_hint: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
 ) -> tuple[bool, list[str]]:
@@ -1538,6 +1539,7 @@ def _apply_openrouter_enrichment(
             parsed = parse_ocr_text_with_llm(
                 raw_text,
                 existing_fields=legal_values,
+                category_hint=category_hint,
                 groq_api_key=settings.GROQ_API_KEY,
                 groq_model=settings.GROQ_MODEL,
                 groq_base_url=settings.GROQ_BASE_URL,
@@ -2255,6 +2257,7 @@ def _legal_metrology(
         display_fields=display_fields,
         off_verified_fields=off_verified_fields,
         unidentified=False,
+        category_hint=domain.value,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
     )
@@ -2897,16 +2900,31 @@ def extract_existing_legal_fields(
     return legal_values
 
 
+def _as_str_list(val: Any) -> list[str]:
+    if not isinstance(val, (list, tuple)):
+        return []
+    return [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+
 def _apply_structured_extraction_fields(
     response: ProductAnalysisResponse,
     structured: Optional[ProductExtractionResult],
     product: Optional[Product] = None,
+    precomputed_ai_fields: Any = None,
 ) -> ProductAnalysisResponse:
-    """Attach structured Vision extraction, conflicts, and per-field provenance to response."""
-    if structured is None:
-        return response
+    """Attach domain-isolated Food/Cosmetics schema fields, conflicts, and provenance to response."""
+    effective_structured = structured or getattr(precomputed_ai_fields, "_structured_extraction", None)
+    off_data: dict[str, Any] = _read_off_data(product.off_data) if product is not None else {}
 
-    field_sources = dict(structured.field_sources)
+    is_cosmetic = (
+        response.category == "cosmetic"
+        or response.product_type == "cosmetics"
+        or (effective_structured is not None and effective_structured.category.value == "cosmetic")
+    )
+
+    field_sources = dict(response.field_sources or {})
+    if effective_structured is not None:
+        field_sources = {**effective_structured.field_sources, **field_sources}
     if product is not None:
         off_source = _off_text(product.off_data, "_safescan_source") or (
             "open_beauty_facts" if response.category == "cosmetic" else "open_food_facts"
@@ -2917,7 +2935,7 @@ def _apply_structured_extraction_fields(
             field_sources["brand"] = off_source
         if not field_sources.get("ingredients") and response.ingredients_list:
             field_sources["ingredients"] = off_source
-        if not field_sources.get("nutrition_per_100g") and response.nutrition_facts:
+        if not is_cosmetic and not field_sources.get("nutrition_per_100g") and response.nutrition_facts:
             field_sources["nutrition_per_100g"] = off_source
         for check in response.legal_metrology.checks:
             if check.field and check.extracted_value and check.field not in field_sources:
@@ -2925,46 +2943,264 @@ def _apply_structured_extraction_fields(
                     field_sources[check.field] = check.source
 
     field_confidences: dict[str, ConfidenceLevel] = dict(response.field_confidences or {})
-    for attr_name in (
-        "product_name",
-        "brand",
-        "category",
-        "sub_category",
-        "variant",
-        "ingredients",
-        "nutrition_per_100g",
-        "nutrition_per_serving",
-        "serving_size",
-        "allergens",
-        "net_quantity",
-        "barcode",
-        "veg_non_veg_mark",
-    ):
-        ef = getattr(structured, attr_name, None)
-        if ef is not None and ef.value is not None and ef.confidence in {"high", "medium", "low"}:
-            field_confidences.setdefault(attr_name, ef.confidence)
+    if effective_structured is not None:
+        for attr_name in (
+            "product_name",
+            "brand",
+            "category",
+            "sub_category",
+            "variant",
+            "ingredients",
+            "nutrition_per_100g",
+            "nutrition_per_serving",
+            "serving_size",
+            "allergens",
+            "net_quantity",
+            "barcode",
+            "veg_non_veg_mark",
+            "active_ingredients",
+            "fragrance_and_allergens",
+            "skin_or_hair_type",
+            "spf_or_pa_rating",
+            "pao_months",
+            "directions_for_use",
+        ):
+            ef = getattr(effective_structured, attr_name, None)
+            if ef is not None and ef.value is not None and ef.confidence in {"high", "medium", "low"}:
+                field_confidences.setdefault(attr_name, ef.confidence)
 
-    return response.model_copy(
-        update={
-            "barcode": response.barcode or structured.barcode.value,
-            "sub_category": structured.sub_category.value or response.sub_category,
-            "variant": structured.variant.value,
-            "allergens": list(structured.allergens.value or []),
-            "claims": list(structured.claims.value or []),
-            "warnings": list(
-                dict.fromkeys(
-                    [*(response.warnings or []), *(structured.warnings.value or [])]
-                )
-            ),
-            "nutrition_per_serving": dict(structured.nutrition_per_serving.value or {}),
-            "serving_size": structured.serving_size.value,
-            "veg_non_veg_mark": structured.veg_non_veg_mark.value,
-            "extraction": structured,
-            "extraction_conflicts": list(structured.conflicts),
-            "field_sources": field_sources,
-            "field_confidences": field_confidences,
-        }
+    notes_list = _as_str_list(
+        effective_structured.extraction_notes
+        if effective_structured is not None
+        else off_data.get("_safescan_extraction_notes")
     )
+    legal = response.legal_metrology
+    legal_updates: dict[str, Any] = {}
+    shelf_life_val = (
+        effective_structured.shelf_life.value
+        if effective_structured is not None and effective_structured.shelf_life.value
+        else legal.shelf_life
+    )
+    unit_sale_val = (
+        effective_structured.unit_sale_price.value
+        if effective_structured is not None and effective_structured.unit_sale_price.value
+        else legal.unit_sale_price
+    )
+    if shelf_life_val:
+        legal_updates["shelf_life"] = shelf_life_val
+    if unit_sale_val:
+        legal_updates["unit_sale_price"] = unit_sale_val
+
+    base_updates: dict[str, Any] = {
+        "barcode": response.barcode or (effective_structured.barcode.value if effective_structured else None),
+        "sub_category": (
+            (effective_structured.sub_category.value if effective_structured else None)
+            or response.sub_category
+        ),
+        "variant": effective_structured.variant.value if effective_structured else response.variant,
+        "claims": list(effective_structured.claims.value or []) if effective_structured else response.claims,
+        "warnings": list(
+            dict.fromkeys(
+                [
+                    *(response.warnings or []),
+                    *(effective_structured.warnings.value or [] if effective_structured else []),
+                ]
+            )
+        ),
+        "extraction": effective_structured or response.extraction,
+        "extraction_conflicts": (
+            list(effective_structured.conflicts)
+            if effective_structured is not None
+            else response.extraction_conflicts
+        ),
+        "extraction_notes": notes_list,
+        "field_sources": field_sources,
+        "field_confidences": field_confidences,
+    }
+
+    if is_cosmetic:
+        cosm_comp = (
+            dict(effective_structured.cosmetic_compliance)
+            if effective_structured is not None and isinstance(effective_structured.cosmetic_compliance, Mapping)
+            else (
+                dict(off_data["_safescan_cosmetic_compliance"])
+                if isinstance(off_data.get("_safescan_cosmetic_compliance"), Mapping)
+                else None
+            )
+        )
+        cdsco_lic = (
+            (effective_structured.cdsco_license_number.value if effective_structured else None)
+            or (cosm_comp or {}).get("cdsco_license")
+            or legal.cdsco_license_number
+            or off_data.get("_safescan_cdsco_license")
+        )
+        pao_val = (
+            (effective_structured.pao_months.value if effective_structured else None)
+            or (cosm_comp or {}).get("pao_months")
+            or legal.pao_months
+            or off_data.get("_safescan_pao_months")
+        )
+        directions_val = (
+            (effective_structured.directions_for_use.value if effective_structured else None)
+            or (cosm_comp or {}).get("directions_for_use")
+            or legal.directions_for_use
+            or off_data.get("_safescan_directions_for_use")
+        )
+        importer_val = (
+            (effective_structured.importer_name.value if effective_structured else None)
+            or (cosm_comp or {}).get("importer_name")
+            or legal.importer_name
+        )
+        active_ings = _as_str_list(
+            effective_structured.active_ingredients.value
+            if effective_structured is not None and effective_structured.active_ingredients.value
+            else off_data.get("_safescan_active_ingredients")
+        )
+        frag_allergens = _as_str_list(
+            effective_structured.fragrance_and_allergens.value
+            if effective_structured is not None and effective_structured.fragrance_and_allergens.value
+            else off_data.get("_safescan_fragrance_and_allergens")
+        )
+        skin_hair = (
+            (effective_structured.skin_or_hair_type.value if effective_structured else None)
+            or off_data.get("_safescan_skin_or_hair_type")
+        )
+        spf_pa = (
+            (effective_structured.spf_or_pa_rating.value if effective_structured else None)
+            or off_data.get("_safescan_spf_or_pa_rating")
+        )
+        cosm_warnings = list(
+            dict.fromkeys(
+                [
+                    *_as_str_list((cosm_comp or {}).get("warnings_and_precautions")),
+                    *_as_str_list(off_data.get("_safescan_warnings_and_precautions")),
+                    *(
+                        _as_str_list(effective_structured.warnings.value)
+                        if effective_structured is not None
+                        else []
+                    ),
+                ]
+            )
+        )
+        legal_updates.update(
+            {
+                "fssai_license_number": None,
+                "veg_non_veg_mark": None,
+                "storage_instructions": None,
+                **({"cdsco_license_number": cdsco_lic} if cdsco_lic else {}),
+                **({"pao_months": pao_val} if pao_val else {}),
+                **({"directions_for_use": directions_val} if directions_val else {}),
+                **({"importer_name": importer_val} if importer_val else {}),
+            }
+        )
+        base_updates.update(
+            {
+                "nutrition_facts": {},
+                "nutrition_per_100g": None,
+                "nutri_score": None,
+                "nutrition_per_serving": {},
+                "serving_size": None,
+                "fssai_license": None,
+                "veg_non_veg_mark": None,
+                "allergens": [],
+                "food_compliance": None,
+                "cdsco_license": cdsco_lic,
+                "active_ingredients": active_ings,
+                "fragrance_and_allergens": frag_allergens,
+                "skin_or_hair_type": skin_hair,
+                "spf_or_pa_rating": spf_pa,
+                "pao_months": pao_val,
+                "directions_for_use": directions_val,
+                "warnings_and_precautions": cosm_warnings,
+                "cosmetic_compliance": cosm_comp,
+            }
+        )
+    else:
+        food_comp = (
+            dict(effective_structured.food_compliance)
+            if effective_structured is not None and isinstance(effective_structured.food_compliance, Mapping)
+            else (
+                dict(off_data["_safescan_food_compliance"])
+                if isinstance(off_data.get("_safescan_food_compliance"), Mapping)
+                else None
+            )
+        )
+        fssai_val = (
+            (effective_structured.fssai_license_number.value if effective_structured else None)
+            or (food_comp or {}).get("fssai_license")
+            or legal.fssai_license_number
+            or off_data.get("_safescan_fssai_license")
+        )
+        veg_val = (
+            (effective_structured.veg_non_veg_mark.value if effective_structured else None)
+            or (food_comp or {}).get("veg_non_veg_mark")
+            or legal.veg_non_veg_mark
+            or off_data.get("veg_non_veg_mark")
+        )
+        storage_val = (
+            (effective_structured.storage_instructions.value if effective_structured else None)
+            or (food_comp or {}).get("storage_instructions")
+            or legal.storage_instructions
+        )
+        allergens_val = list(
+            dict.fromkeys(
+                [
+                    *_as_str_list(
+                        effective_structured.allergens.value if effective_structured else []
+                    ),
+                    *_as_str_list(off_data.get("_safescan_allergens")),
+                    *[
+                        str(tag).split(":", 1)[-1].replace("-", " ").strip()
+                        for tag in _as_str_list(off_data.get("allergens_tags"))
+                    ],
+                ]
+            )
+        )
+        nutr_per_100g = dict(response.nutrition_facts) if response.nutrition_facts else (
+            dict(effective_structured.nutrition_per_100g.value)
+            if effective_structured is not None and effective_structured.nutrition_per_100g.value
+            else None
+        )
+        if storage_val:
+            legal_updates["storage_instructions"] = storage_val
+        if fssai_val and not legal.fssai_license_number:
+            legal_updates["fssai_license_number"] = fssai_val
+        if veg_val and not legal.veg_non_veg_mark:
+            legal_updates["veg_non_veg_mark"] = veg_val
+
+        base_updates.update(
+            {
+                "allergens": allergens_val,
+                "nutrition_per_100g": nutr_per_100g,
+                "nutrition_per_serving": (
+                    dict(effective_structured.nutrition_per_serving.value or {})
+                    if effective_structured is not None
+                    else response.nutrition_per_serving
+                ),
+                "serving_size": (
+                    effective_structured.serving_size.value
+                    if effective_structured is not None
+                    else response.serving_size
+                ),
+                "veg_non_veg_mark": veg_val,
+                "fssai_license": fssai_val,
+                "food_compliance": food_comp,
+                "cdsco_license": None,
+                "active_ingredients": [],
+                "fragrance_and_allergens": [],
+                "skin_or_hair_type": None,
+                "spf_or_pa_rating": None,
+                "pao_months": None,
+                "directions_for_use": None,
+                "warnings_and_precautions": [],
+                "cosmetic_compliance": None,
+            }
+        )
+
+    if legal_updates:
+        base_updates["legal_metrology"] = legal.model_copy(update=legal_updates)
+
+    return response.model_copy(update=base_updates)
 
 
 class EngineAdapter:
@@ -2983,6 +3219,10 @@ class EngineAdapter:
         user_dietary_preferences: Optional[List[str]] = None,
         user_ingredient_preferences: Optional[List[str]] = None,
     ) -> ProductAnalysisResponse:
+        if structured_extraction is None and precomputed_ai_fields is not AI_UNSET:
+            structured_extraction = getattr(
+                precomputed_ai_fields, "_structured_extraction", None
+            )
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
         legal_values, extracted_ingredients = _extract_unidentified_legal_values(
@@ -3113,6 +3353,7 @@ class EngineAdapter:
             display_fields=labels,
             off_verified_fields={},
             unidentified=False,
+            category_hint=(category_hint or effective_category),
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
         )
@@ -3506,7 +3747,12 @@ class EngineAdapter:
             pack_verified=legal.compliant,
             nutrition_facts=merged_nutrition,
         )
-        return _apply_structured_extraction_fields(resp, structured_extraction, product)
+        return _apply_structured_extraction_fields(
+            resp,
+            structured_extraction,
+            product,
+            precomputed_ai_fields=precomputed_ai_fields,
+        )
 
     def analyze_product(
         self,
@@ -3924,7 +4170,12 @@ class EngineAdapter:
             is_unverified_web_result=is_unverified_web,
             unverified_banner="unverified, from web sources" if is_unverified_web else None,
         )
-        return _apply_structured_extraction_fields(resp, structured_extraction, product)
+        return _apply_structured_extraction_fields(
+            resp,
+            structured_extraction,
+            product,
+            precomputed_ai_fields=precomputed_ai_fields,
+        )
 
 
 def _rating_tier(score: Optional[float]) -> Optional[str]:

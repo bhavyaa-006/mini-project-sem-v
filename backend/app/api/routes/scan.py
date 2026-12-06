@@ -108,15 +108,32 @@ def _apply_web_gaps(
     conflicts: list[ExtractionConflict] = []
     web_extraction = web.extraction
     source_url = web.sources[0] if web.sources else None
+    is_cosmetic = (
+        extraction.category.value == "cosmetic"
+        or web_extraction.category.value == "cosmetic"
+    )
     candidates = {
         "ingredients": web_extraction.ingredients.value,
-        "nutrition_per_100g": web_extraction.nutrition_per_100g.value,
-        "nutrition_per_serving": web_extraction.nutrition_per_serving.value,
-        "allergens": web_extraction.allergens.value,
         "claims": web_extraction.claims.value,
         "category": web_extraction.category.value,
         "sub_category": web_extraction.sub_category.value,
         "warnings": web_extraction.warnings.value,
+        **(
+            {
+                "active_ingredients": web_extraction.active_ingredients.value,
+                "fragrance_and_allergens": web_extraction.fragrance_and_allergens.value,
+                "skin_or_hair_type": web_extraction.skin_or_hair_type.value,
+                "spf_or_pa_rating": web_extraction.spf_or_pa_rating.value,
+                "pao_months": web_extraction.pao_months.value,
+                "directions_for_use": web_extraction.directions_for_use.value,
+            }
+            if is_cosmetic
+            else {
+                "nutrition_per_100g": web_extraction.nutrition_per_100g.value,
+                "nutrition_per_serving": web_extraction.nutrition_per_serving.value,
+                "allergens": web_extraction.allergens.value,
+            }
+        ),
     }
     for name, value in candidates.items():
         current = getattr(extraction, name)
@@ -323,6 +340,7 @@ async def _run_ai_with_budget(
     ocr_text: str,
     existing_fields: dict[str, str | None],
     *,
+    category_hint: Optional[str] = None,
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Any, float, str]:
     has_key = settings.has_llm_configured
@@ -353,6 +371,7 @@ async def _run_ai_with_budget(
                 llm_parser,
                 ocr_text,
                 existing_fields=existing_fields,
+                category_hint=category_hint,
                 groq_api_key=settings.GROQ_API_KEY,
                 groq_model=settings.GROQ_MODEL,
                 groq_base_url=settings.GROQ_BASE_URL,
@@ -373,6 +392,7 @@ async def _run_ai_with_budget(
             coro = parse_ocr_text_with_llm_async(
                 ocr_text,
                 existing_fields=existing_fields,
+                category_hint=category_hint,
                 groq_api_key=settings.GROQ_API_KEY,
                 groq_model=settings.GROQ_MODEL,
                 groq_base_url=settings.GROQ_BASE_URL,
@@ -408,6 +428,7 @@ async def _extract_single_panel_raw(
     panel_index: int,
     ocr_monkeypatched: bool,
     has_key: bool,
+    category_hint: Optional[str] = None,
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[
     str,
@@ -432,6 +453,7 @@ async def _extract_single_panel_raw(
                 max_retries=settings.LLM_MAX_RETRIES,
                 backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
                 panel_index=panel_index,
+                domain_hint=category_hint,
                 cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
                 cache_max_size=settings.VISION_CACHE_MAX_SIZE,
                 budget=budget,
@@ -451,6 +473,7 @@ async def _extract_single_panel_raw(
                 max_retries=settings.LLM_MAX_RETRIES,
                 backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
                 panel_index=panel_index,
+                domain_hint=category_hint,
                 cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
                 cache_max_size=settings.VISION_CACHE_MAX_SIZE,
                 budget=budget,
@@ -493,6 +516,7 @@ async def _extract_panels_vision_or_fallback(
     current_user: User,
     scan_id: str | None,
     barcode: str | None,
+    category_hint: str | None = None,
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[
     str,
@@ -535,6 +559,7 @@ async def _extract_panels_vision_or_fallback(
             fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
+            domain_hint=category_hint,
             cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
             cache_max_size=settings.VISION_CACHE_MAX_SIZE,
             budget=budget,
@@ -596,6 +621,7 @@ async def _extract_panels_vision_or_fallback(
                     panel_index=idx,
                     ocr_monkeypatched=ocr_monkeypatched,
                     has_key=has_key,
+                    category_hint=category_hint,
                     budget=budget,
                 )
 
@@ -668,10 +694,12 @@ async def _extract_panels_vision_or_fallback(
         precomputed_ai_fields, ai_ms, status = await _run_ai_with_budget(
             ocr_text,
             existing_fields,
+            category_hint=category_hint,
             budget=budget,
         )
         elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
-        return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status, None, None
+        ai_structured = getattr(precomputed_ai_fields, "_structured_extraction", None)
+        return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status, ai_structured, None
 
     elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
     return ocr_text, AI_UNSET, elapsed_ms, True, "tesseract_regex", None, None
@@ -767,6 +795,7 @@ async def scan_label(
                 current_user=current_user,
                 scan_id=scan_id,
                 barcode=barcode,
+                category_hint=category,
                 budget=llm_budget,
             ),
             timeout=_SCAN_EXTRACT_TIMEOUT_SECONDS,
@@ -831,9 +860,19 @@ async def scan_label(
         field is not None and field.value and field.confidence in {"medium", "high"}
         for field in identity
     )
+    is_cosmetic_scan = (
+        merged_structured is not None and merged_structured.category.value == "cosmetic"
+    ) or (
+        category is not None and category.strip().casefold() in {"cosmetic", "cosmetics"}
+    )
+    required_scan_fields = (
+        ("ingredients", "category")
+        if is_cosmetic_scan
+        else ("ingredients", "nutrition_per_100g", "category", "allergens")
+    )
     important_missing = merged_structured is None or any(
         getattr(merged_structured, field).value is None
-        for field in ("ingredients", "nutrition_per_100g", "category", "allergens")
+        for field in required_scan_fields
     )
     if not important_missing:
         enrichment_status = "not_needed"

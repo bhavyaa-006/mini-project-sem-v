@@ -11,12 +11,23 @@ import time
 from typing import Any, Literal, Mapping, Optional, Sequence
 
 import httpx
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from safescan_engines.classifier import (
     detect_product_type,
     normalize_product_type,
     to_internal_category,
+)
+from safescan_engines.extraction_schema import (
+    COSMETIC_EXTRACTION_PROMPT,
+    DOMAIN_CLASSIFICATION_PROMPT,
+    FOOD_EXTRACTION_PROMPT,
+    CosmeticExtractionSchema,
+    FoodExtractionSchema,
+    detect_domain_from_inputs,
+    parse_domain_extraction_dict,
+    schema_to_product_extraction_result,
+    select_domain_prompt_and_schema,
 )
 from safescan_engines.llm_client import (
     CLOUDFLARE_PROVIDER,
@@ -111,6 +122,7 @@ class ParsedLegalMetrologyFields(BaseModel):
     consumer_care_details: Optional[str] = None
     country_of_origin: Optional[str] = None
     fssai_license_number: Optional[str] = None
+    _structured_extraction: Optional[ProductExtractionResult] = PrivateAttr(default=None)
 
     @field_validator(*_SCALAR_LEGAL_FIELDS, mode="before")
     @classmethod
@@ -322,10 +334,13 @@ def build_vision_cache_key(
     provider: str,
     model: str,
     prompt_version: Optional[str] = None,
+    domain_hint: Optional[str] = None,
 ) -> str:
-    """Namespace VisionExtractionCache keys by active provider:model and prompt version."""
+    """Namespace VisionExtractionCache keys by active provider:model, prompt version, and optional domain."""
     ver = prompt_version or _prompts_module.PROMPT_VERSION
-    return f"{image_hash}:{provider}:{model}:{ver}"
+    base = f"{image_hash}:{provider}:{model}:{ver}"
+    clean_domain = normalize_product_type(domain_hint) if domain_hint else None
+    return f"{base}:{clean_domain}" if clean_domain else base
 
 
 def _resolve_ocr_targets(
@@ -364,18 +379,124 @@ def _resolve_ocr_targets(
 def _build_ocr_structuring_messages(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
+    *,
+    domain: Optional[Literal["food", "cosmetics"]] = None,
 ) -> list[dict[str, Any]]:
     user_payload = build_ocr_structuring_user_payload(ocr_text, existing_fields)
+    if domain in {"food", "cosmetics"}:
+        system_prompt, _ = select_domain_prompt_and_schema(domain)
+    else:
+        system_prompt = OCR_TEXT_STRUCTURING_SYSTEM_PROMPT
     return [
-        {"role": "system", "content": OCR_TEXT_STRUCTURING_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_payload},
     ]
+
+
+def _schema_to_parsed_legal_fields(
+    schema_obj: FoodExtractionSchema | CosmeticExtractionSchema,
+    *,
+    raw_ocr_text: str,
+    model_used: Optional[str] = None,
+) -> ParsedLegalMetrologyFields:
+    structured = schema_to_product_extraction_result(
+        schema_obj,
+        source_prefix="ocr",
+        raw_ocr_text=raw_ocr_text,
+        model_used=model_used,
+    )
+    if isinstance(schema_obj, FoodExtractionSchema):
+        comp = schema_obj.food_compliance
+        parsed = ParsedLegalMetrologyFields(
+            mrp=comp.mrp,
+            net_quantity=comp.net_quantity,
+            manufacture_date=comp.manufacture_date,
+            expiry_date=comp.expiry_date,
+            batch_number=comp.batch_number,
+            manufacturer_name=comp.manufacturer_name,
+            manufacturer_address=comp.manufacturer_address,
+            consumer_care_details=comp.consumer_care,
+            country_of_origin=comp.country_of_origin,
+            fssai_license_number=comp.fssai_license,
+        )
+    else:
+        comp_c = schema_obj.cosmetic_compliance
+        parsed = ParsedLegalMetrologyFields(
+            mrp=comp_c.mrp,
+            net_quantity=comp_c.net_quantity,
+            manufacture_date=comp_c.manufacture_date,
+            expiry_date=comp_c.expiry_date,
+            batch_number=comp_c.batch_number,
+            manufacturer_name=comp_c.manufacturer_name,
+            manufacturer_address=comp_c.manufacturer_address,
+            consumer_care_details=comp_c.consumer_care,
+            country_of_origin=comp_c.country_of_origin,
+            fssai_license_number=None,
+        )
+    parsed._structured_extraction = structured
+    return parsed
+
+
+def _validate_ocr_domain_or_legacy(
+    raw_obj: Any,
+    *,
+    domain: Literal["food", "cosmetics"],
+    raw_ocr_text: str,
+    model_used: Optional[str] = None,
+) -> ParsedLegalMetrologyFields:
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("OCR structuring output must be a JSON object")
+    has_domain_envelope = any(
+        k in raw_obj
+        for k in (
+            "product_type",
+            "food_compliance",
+            "cosmetic_compliance",
+            "nutrition_per_100g",
+            "active_ingredients",
+            "cdsco_license",
+            "fssai_license",
+            "ingredients",
+        )
+    )
+    if has_domain_envelope:
+        schema_obj = parse_domain_extraction_dict(raw_obj, domain)
+        return _schema_to_parsed_legal_fields(
+            schema_obj,
+            raw_ocr_text=raw_ocr_text,
+            model_used=model_used,
+        )
+    return ParsedLegalMetrologyFields.model_validate(raw_obj)
+
+
+def _flipped_domain_from_parsed_ocr(
+    parsed: ParsedLegalMetrologyFields,
+    current_domain: Optional[Literal["food", "cosmetics"]],
+) -> Optional[Literal["food", "cosmetics"]]:
+    se = getattr(parsed, "_structured_extraction", None)
+    if se is None:
+        return None
+    detected = detect_product_type(
+        {
+            "product_name": se.product_name.value,
+            "brand": se.brand.value,
+            "ingredients": se.ingredients.value or [],
+            "raw_ocr_text": se.raw_ocr_text,
+            "cdsco_license_number": se.cdsco_license_number.value,
+            "fssai_license_number": se.fssai_license_number.value,
+            "nutrition_per_100g": se.nutrition_per_100g.value or {},
+        }
+    )
+    if detected is not None and detected != current_domain:
+        return detected
+    return None
 
 
 def parse_ocr_text_with_llm(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     *,
+    category_hint: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -391,7 +512,7 @@ def parse_ocr_text_with_llm(
     model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[ParsedLegalMetrologyFields]:
-    """Structure noisy Tesseract OCR text into Legal Metrology fields via Groq -> Cloudflare router."""
+    """Structure noisy Tesseract OCR text using domain-specific Food/Cosmetics prompt & schema."""
     if not ocr_text or not ocr_text.strip():
         return None
     targets = _resolve_ocr_targets(
@@ -411,21 +532,70 @@ def parse_ocr_text_with_llm(
     if not targets:
         return None
 
+    domain = detect_domain_from_inputs(category_hint=category_hint, raw_text=ocr_text)
+    if domain is None:
+        cls_res = post_chat_json_sync(
+            targets=targets,
+            messages=[
+                {"role": "system", "content": DOMAIN_CLASSIFICATION_PROMPT},
+                {"role": "user", "content": ocr_text},
+            ],
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            http_client_cls=httpx.Client,
+        )
+        if isinstance(cls_res.parsed, Mapping):
+            if any(k in cls_res.parsed for k in ("mrp", "net_quantity", "food_compliance", "cosmetic_compliance")):
+                return _validate_ocr_domain_or_legacy(
+                    cls_res.parsed,
+                    domain="food",
+                    raw_ocr_text=ocr_text,
+                    model_used=cls_res.model_used,
+                )
+            domain = normalize_product_type(cls_res.parsed.get("product_type")) or "food"
+        else:
+            domain = "food"
+
     res = post_chat_json_sync(
         targets=targets,
-        messages=_build_ocr_structuring_messages(ocr_text, existing_fields),
+        messages=_build_ocr_structuring_messages(ocr_text, existing_fields, domain=domain),
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        repair_validator=ParsedLegalMetrologyFields.model_validate,
+        repair_validator=lambda obj: _validate_ocr_domain_or_legacy(
+            obj,
+            domain=domain,
+            raw_ocr_text=ocr_text,
+            model_used=targets[0].model,
+        ),
         http_client_cls=httpx.Client,
     )
-    return res.parsed
+    parsed: Optional[ParsedLegalMetrologyFields] = res.parsed
+    if parsed is not None:
+        flipped = _flipped_domain_from_parsed_ocr(parsed, domain)
+        if flipped is not None:
+            re_res = post_chat_json_sync(
+                targets=targets,
+                messages=_build_ocr_structuring_messages(ocr_text, existing_fields, domain=flipped),
+                max_retries=max_retries,
+                backoff_base_seconds=backoff_base_seconds,
+                repair_validator=lambda obj: _validate_ocr_domain_or_legacy(
+                    obj,
+                    domain=flipped,
+                    raw_ocr_text=ocr_text,
+                    model_used=targets[0].model,
+                ),
+                http_client_cls=httpx.Client,
+            )
+            if re_res.parsed is not None:
+                return re_res.parsed
+    return parsed
 
 
 async def parse_ocr_text_with_llm_async(
     ocr_text: str,
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     *,
+    category_hint: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -441,7 +611,7 @@ async def parse_ocr_text_with_llm_async(
     model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[ParsedLegalMetrologyFields]:
-    """Async variant of parse_ocr_text_with_llm via Groq -> Cloudflare router."""
+    """Async variant of parse_ocr_text_with_llm using domain-specific Food/Cosmetics prompt & schema."""
     if not ocr_text or not ocr_text.strip():
         return None
     targets = _resolve_ocr_targets(
@@ -461,15 +631,63 @@ async def parse_ocr_text_with_llm_async(
     if not targets:
         return None
 
+    domain = detect_domain_from_inputs(category_hint=category_hint, raw_text=ocr_text)
+    if domain is None:
+        cls_res = await post_chat_json_async(
+            targets=targets,
+            messages=[
+                {"role": "system", "content": DOMAIN_CLASSIFICATION_PROMPT},
+                {"role": "user", "content": ocr_text},
+            ],
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            http_client_cls=httpx.AsyncClient,
+        )
+        if isinstance(cls_res.parsed, Mapping):
+            if any(k in cls_res.parsed for k in ("mrp", "net_quantity", "food_compliance", "cosmetic_compliance")):
+                return _validate_ocr_domain_or_legacy(
+                    cls_res.parsed,
+                    domain="food",
+                    raw_ocr_text=ocr_text,
+                    model_used=cls_res.model_used,
+                )
+            domain = normalize_product_type(cls_res.parsed.get("product_type")) or "food"
+        else:
+            domain = "food"
+
     res = await post_chat_json_async(
         targets=targets,
-        messages=_build_ocr_structuring_messages(ocr_text, existing_fields),
+        messages=_build_ocr_structuring_messages(ocr_text, existing_fields, domain=domain),
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        repair_validator=ParsedLegalMetrologyFields.model_validate,
+        repair_validator=lambda obj: _validate_ocr_domain_or_legacy(
+            obj,
+            domain=domain,
+            raw_ocr_text=ocr_text,
+            model_used=targets[0].model,
+        ),
         http_client_cls=httpx.AsyncClient,
     )
-    return res.parsed
+    parsed: Optional[ParsedLegalMetrologyFields] = res.parsed
+    if parsed is not None:
+        flipped = _flipped_domain_from_parsed_ocr(parsed, domain)
+        if flipped is not None:
+            re_res = await post_chat_json_async(
+                targets=targets,
+                messages=_build_ocr_structuring_messages(ocr_text, existing_fields, domain=flipped),
+                max_retries=max_retries,
+                backoff_base_seconds=backoff_base_seconds,
+                repair_validator=lambda obj: _validate_ocr_domain_or_legacy(
+                    obj,
+                    domain=flipped,
+                    raw_ocr_text=ocr_text,
+                    model_used=targets[0].model,
+                ),
+                http_client_cls=httpx.AsyncClient,
+            )
+            if re_res.parsed is not None:
+                return re_res.parsed
+    return parsed
 
 
 def parse_ocr_text_with_openrouter(
@@ -740,15 +958,24 @@ def merge_product_extractions(
         "sub_category",
         "variant",
         "serving_size",
+        "servings_per_pack",
+        "skin_or_hair_type",
+        "spf_or_pa_rating",
         "net_quantity",
         "mrp",
         "mrp_value",
+        "unit_sale_price",
         "batch_number",
         "manufacture_date",
         "expiry_date",
+        "pao_months",
+        "shelf_life",
         "manufacturer_name",
+        "importer_name",
         "manufacturer_address",
         "country_of_origin",
+        "storage_instructions",
+        "directions_for_use",
         "fssai_license_number",
         "isi_bis_number",
         "cdsco_license_number",
@@ -797,7 +1024,14 @@ def merge_product_extractions(
             )
 
     # Merge list fields cleanly.
-    for list_field in ("ingredients", "allergens", "claims", "warnings"):
+    for list_field in (
+        "ingredients",
+        "active_ingredients",
+        "fragrance_and_allergens",
+        "allergens",
+        "claims",
+        "warnings",
+    ):
         cand_fields: list[ExtractedField[list[str]]] = [
             getattr(item, list_field)
             for item in items
@@ -877,6 +1111,31 @@ def merge_product_extractions(
         dict.fromkeys(item.raw_ocr_text.strip() for item in items if item.raw_ocr_text and item.raw_ocr_text.strip())
     )
     updates["raw_ocr_text"] = "\n".join(merged_raw_parts) or None
+    raw_ing_parts = list(
+        dict.fromkeys(
+            item.ingredients_raw.strip()
+            for item in items
+            if item.ingredients_raw and item.ingredients_raw.strip()
+        )
+    )
+    updates["ingredients_raw"] = ", ".join(raw_ing_parts) or None
+    updates["extraction_notes"] = list(
+        dict.fromkeys(note.strip() for item in items for note in item.extraction_notes if note and note.strip())
+    )
+    merged_food_comp: dict[str, Any] = {}
+    for item in items:
+        if item.food_compliance:
+            for k, v in item.food_compliance.items():
+                if v is not None and k not in merged_food_comp:
+                    merged_food_comp[k] = v
+    merged_cos_comp: dict[str, Any] = {}
+    for item in items:
+        if item.cosmetic_compliance:
+            for k, v in item.cosmetic_compliance.items():
+                if v not in (None, []) and k not in merged_cos_comp:
+                    merged_cos_comp[k] = v
+    updates["food_compliance"] = merged_food_comp or None
+    updates["cosmetic_compliance"] = merged_cos_comp or None
     updates["conflicts"] = conflicts
     updates["field_sources"] = field_sources
     updates["image_hashes"] = list(dict.fromkeys(h for item in items for h in item.image_hashes))
@@ -885,7 +1144,27 @@ def merge_product_extractions(
         (item.raw_transcription for item in items if item.raw_transcription is not None),
         None,
     )
-    return validate_extraction(ProductExtractionResult(**updates))
+    merged = validate_extraction(ProductExtractionResult(**updates))
+    if merged.category.value == "cosmetic":
+        merged = merged.model_copy(
+            update={
+                "nutrition_per_100g": ExtractedField(),
+                "nutrition_per_serving": ExtractedField(),
+                "serving_size": ExtractedField(),
+                "servings_per_pack": ExtractedField(),
+                "fssai_license_number": ExtractedField(),
+                "veg_non_veg_mark": ExtractedField(),
+                "food_compliance": None,
+            }
+        )
+    elif merged.category.value == "food":
+        merged = merged.model_copy(
+            update={
+                "cdsco_license_number": ExtractedField(),
+                "cosmetic_compliance": None,
+            }
+        )
+    return merged
 
 
 def _coerce_extracted_field(
@@ -1141,6 +1420,57 @@ def _is_low_confidence_extraction(extraction: ProductExtractionResult) -> bool:
     return all(f.confidence == "low" for f in populated)
 
 
+def _is_legacy_wrapped_pass2_dict(raw_obj: Mapping[str, Any]) -> bool:
+    for key in ("product_name", "brand", "mrp", "net_quantity", "ingredients", "category"):
+        val = raw_obj.get(key)
+        if isinstance(val, Mapping) and ("value" in val or "confidence" in val or "region" in val):
+            return True
+    return False
+
+
+def _parse_domain_or_legacy_pass2(
+    raw_obj: Any,
+    *,
+    domain: Literal["food", "cosmetics"],
+    panel_index: int,
+    transcription: LabelRegionTranscription,
+    image_hash: str,
+    model_used: str,
+) -> ProductExtractionResult:
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("Pass 2 output must be a JSON object")
+    if _is_legacy_wrapped_pass2_dict(raw_obj):
+        result = _parse_pass2_dict(
+            raw_obj,
+            panel_index=panel_index,
+            transcription=transcription,
+            image_hash=image_hash,
+            model_used=model_used,
+        )
+        # Keep strict food vs cosmetic field isolation.
+        if result.category.value == "cosmetic":
+            result = result.model_copy(
+                update={
+                    "nutrition_per_100g": ExtractedField(),
+                    "nutrition_per_serving": ExtractedField(),
+                    "fssai_license_number": ExtractedField(),
+                    "veg_non_veg_mark": ExtractedField(),
+                    "food_compliance": None,
+                }
+            )
+        return result
+
+    schema_obj = parse_domain_extraction_dict(raw_obj, domain)
+    return schema_to_product_extraction_result(
+        schema_obj,
+        panel_index=panel_index,
+        transcription=transcription,
+        raw_ocr_text=_transcription_to_ocr_text(transcription) or None,
+        image_hashes=[image_hash],
+        model_used=model_used,
+    )
+
+
 async def _run_two_pass_single_target_sequence_async(
     *,
     targets: Sequence[LLMProviderTarget],
@@ -1149,6 +1479,7 @@ async def _run_two_pass_single_target_sequence_async(
     panel_index: int,
     max_retries: int,
     backoff_base_seconds: float,
+    domain_hint: Optional[str] = None,
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[
     Optional[ProductExtractionResult],
@@ -1159,7 +1490,7 @@ async def _run_two_pass_single_target_sequence_async(
     Optional[str],
     bool,
 ]:
-    """Run Pass 1 (transcription) then Pass 2 (structuring) with automatic provider failover."""
+    """Run Pass 1 (transcription + domain detection) then Pass 2 (domain-specific schema structuring)."""
     pass1_content: list[dict[str, Any]] = [
         {"type": "text", "text": PASS1_TRANSCRIPTION_USER_PROMPT}
     ]
@@ -1235,9 +1566,16 @@ async def _run_two_pass_single_target_sequence_async(
             break
     pass2_targets = list(targets[p2_start_idx:]) or list(targets)
 
+    # Step 1 domain resolution before Pass 2 structured extraction.
+    resolved_domain: Literal["food", "cosmetics"] = (
+        detect_domain_from_inputs(category_hint=domain_hint, transcription=transcription)
+        or "food"
+    )
+    pass2_system_prompt, _ = select_domain_prompt_and_schema(resolved_domain)
+
     transcription_json = transcription.model_dump_json(exclude_none=False)
     pass2_messages = [
-        {"role": "system", "content": PASS2_STRUCTURING_SYSTEM_PROMPT},
+        {"role": "system", "content": pass2_system_prompt},
         {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
     ]
 
@@ -1246,8 +1584,9 @@ async def _run_two_pass_single_target_sequence_async(
         messages=pass2_messages,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        repair_validator=lambda obj: _parse_pass2_dict(
+        repair_validator=lambda obj: _parse_domain_or_legacy_pass2(
             obj,
+            domain=resolved_domain,
             panel_index=panel_index,
             transcription=transcription,
             image_hash=image_hash,
@@ -1269,6 +1608,51 @@ async def _run_two_pass_single_target_sequence_async(
         )
 
     structured: ProductExtractionResult = p2_res.parsed
+
+    # If extracted content flips domain (e.g., initial guess was 'food' but INCI/title is 'cosmetics'),
+    # automatically re-extract using the matching domain's dedicated schema and prompt.
+    detected_after = detect_product_type(
+        {
+            "product_name": structured.product_name.value,
+            "brand": structured.brand.value,
+            "ingredients": structured.ingredients.value or [],
+            "raw_ocr_text": structured.raw_ocr_text,
+            "cdsco_license_number": structured.cdsco_license_number.value,
+            "fssai_license_number": structured.fssai_license_number.value,
+            "nutrition_facts": structured.nutrition_per_100g.value or {},
+        }
+    )
+    if detected_after is not None and detected_after != resolved_domain:
+        logger.info(
+            "[SCAN] step=vision_pass2 domain_flipped from=%s to=%s; re-extracting",
+            resolved_domain,
+            detected_after,
+        )
+        flipped_prompt, _ = select_domain_prompt_and_schema(detected_after)
+        re_messages = [
+            {"role": "system", "content": flipped_prompt},
+            {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
+        ]
+        re_res = await post_chat_json_async(
+            targets=pass2_targets,
+            messages=re_messages,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            repair_validator=lambda obj: _parse_domain_or_legacy_pass2(
+                obj,
+                domain=detected_after,
+                panel_index=panel_index,
+                transcription=transcription,
+                image_hash=image_hash,
+                model_used=pass2_targets[0].model,
+            ),
+            budget=budget,
+            http_client_cls=httpx.AsyncClient,
+        )
+        if re_res.parsed is not None:
+            p2_res = re_res
+            structured = re_res.parsed
+
     if p2_res.model_used and structured.model_used != p2_res.model_used:
         structured = structured.model_copy(update={"model_used": p2_res.model_used})
 
@@ -1319,6 +1703,7 @@ async def extract_label_with_vision_async(
     backoff_base_seconds: float = 0.75,
     require_provider_params: bool = False,
     panel_index: int = 0,
+    domain_hint: Optional[str] = None,
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,
@@ -1353,6 +1738,7 @@ async def extract_label_with_vision_async(
         image_hash,
         provider=primary_target.provider,
         model=primary_target.model,
+        domain_hint=domain_hint,
     )
 
     if use_cache:
@@ -1384,6 +1770,7 @@ async def extract_label_with_vision_async(
         panel_index=panel_index,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
+        domain_hint=domain_hint,
         budget=budget,
     )
 
@@ -1420,6 +1807,7 @@ async def extract_label_with_vision_async(
             panel_index=panel_index,
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
+            domain_hint=domain_hint,
             budget=budget,
         )
         if alt_retake is not None:
@@ -1445,6 +1833,7 @@ async def extract_label_with_vision_async(
                     image_hash,
                     provider=outcome.provider_used or targets[1].provider,
                     model=outcome.model_used or targets[1].model,
+                    domain_hint=domain_hint,
                 )
                 _VISION_CACHE.set(
                     store_key,
@@ -1472,6 +1861,7 @@ async def extract_label_with_vision_async(
                 image_hash,
                 provider=eff_provider,
                 model=eff_model,
+                domain_hint=domain_hint,
             )
             _VISION_CACHE.set(
                 store_key,
@@ -1508,6 +1898,7 @@ async def extract_panels_with_vision_async(
     fallback_timeout: float = 15.0,
     max_retries: int = 2,
     backoff_base_seconds: float = 0.75,
+    domain_hint: Optional[str] = None,
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,
@@ -1537,6 +1928,7 @@ async def extract_panels_with_vision_async(
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
             panel_index=0,
+            domain_hint=domain_hint,
             use_cache=use_cache,
             cache_ttl_seconds=cache_ttl_seconds,
             cache_max_size=cache_max_size,
@@ -1568,6 +1960,7 @@ async def extract_panels_with_vision_async(
         combined_hash,
         provider=primary_target.provider,
         model=primary_target.model,
+        domain_hint=domain_hint,
     )
     if use_cache:
         cached = _VISION_CACHE.get(lookup_key)
@@ -1619,6 +2012,7 @@ async def extract_panels_with_vision_async(
             panel_index=batch_panel_idx,
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
+            domain_hint=domain_hint,
             budget=budget,
         )
         if b_fb:
@@ -1678,6 +2072,7 @@ async def extract_panels_with_vision_async(
             combined_hash,
             provider=eff_provider,
             model=eff_model,
+            domain_hint=domain_hint,
         )
         _VISION_CACHE.set(
             store_key,
@@ -1701,6 +2096,7 @@ async def extract_label_with_openrouter_vision_async(
     backoff_base_seconds: float = 0.75,
     require_provider_params: bool = False,
     panel_index: int = 0,
+    domain_hint: Optional[str] = None,
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,

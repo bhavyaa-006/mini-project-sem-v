@@ -54,6 +54,12 @@ class LegalMetrology(BaseModel):
     isi_bis_number: Optional[str] = None
     cdsco_license_number: Optional[str] = None
     veg_non_veg_mark: Optional[str] = None
+    pao_months: Optional[str] = None
+    shelf_life: Optional[str] = None
+    unit_sale_price: Optional[str] = None
+    importer_name: Optional[str] = None
+    directions_for_use: Optional[str] = None
+    storage_instructions: Optional[str] = None
     product_expired: bool = False
     expiry_warning: Optional[str] = None
     missing_fields: List[str] = Field(default_factory=list)
@@ -150,9 +156,22 @@ class ProductAnalysisResponse(BaseModel):
     scanned_at: Optional[str] = None
     pack_verified: Optional[bool] = None
     nutrition_facts: Dict[str, float] = Field(default_factory=dict)
+    nutrition_per_100g: Optional[Dict[str, float]] = None
     nutrition_per_serving: Dict[str, float] = Field(default_factory=dict)
     serving_size: Optional[str] = None
     veg_non_veg_mark: Optional[str] = None
+    fssai_license: Optional[str] = None
+    cdsco_license: Optional[str] = None
+    active_ingredients: List[str] = Field(default_factory=list)
+    fragrance_and_allergens: List[str] = Field(default_factory=list)
+    skin_or_hair_type: Optional[str] = None
+    spf_or_pa_rating: Optional[str] = None
+    pao_months: Optional[str] = None
+    directions_for_use: Optional[str] = None
+    warnings_and_precautions: List[str] = Field(default_factory=list)
+    food_compliance: Optional[Dict[str, Any]] = None
+    cosmetic_compliance: Optional[Dict[str, Any]] = None
+    extraction_notes: List[str] = Field(default_factory=list)
     quantity: Optional[str] = None
     categories_tags: List[str] = Field(default_factory=list)
     labels_tags: List[str] = Field(default_factory=list)
