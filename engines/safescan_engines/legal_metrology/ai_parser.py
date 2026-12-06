@@ -32,6 +32,7 @@ from safescan_engines.extraction_schema import (
 from safescan_engines.llm_client import (
     CLOUDFLARE_PROVIDER,
     DEFAULT_CLOUDFLARE_MODEL,
+    DEFAULT_CLOUDFLARE_VISION_MODEL,
     DEFAULT_GROQ_BASE_URL,
     DEFAULT_GROQ_MODEL,
     GROQ_MAX_IMAGES_PER_REQUEST,
@@ -351,6 +352,7 @@ def _resolve_ocr_targets(
     cloudflare_account_id: Optional[str] = None,
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: Optional[str] = None,
+    cloudflare_vision_model: Optional[str] = None,
     cloudflare_base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
@@ -369,6 +371,7 @@ def _resolve_ocr_targets(
         cloudflare_account_id=cloudflare_account_id,
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model or DEFAULT_CLOUDFLARE_MODEL,
+        cloudflare_vision_model=cloudflare_vision_model,
         cloudflare_base_url=cloudflare_base_url,
         primary_timeout_seconds=primary_timeout,
         fallback_timeout_seconds=fallback_timeout,
@@ -1561,7 +1564,9 @@ async def _run_two_pass_single_target_sequence_async(
     # Start Pass 2 on the provider/model that succeeded Pass 1 so down primaries aren't retried twice.
     p2_start_idx = 0
     for idx, t in enumerate(targets):
-        if t.provider == p1_res.provider_used and t.model == p1_res.model_used:
+        if t.provider == p1_res.provider_used and (
+            t.model == p1_res.model_used or t.vision_model == p1_res.model_used
+        ):
             p2_start_idx = idx
             break
     pass2_targets = list(targets[p2_start_idx:]) or list(targets)
@@ -1692,13 +1697,14 @@ async def extract_label_with_vision_async(
     cloudflare_account_id: Optional[str] = None,
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_vision_model: str = DEFAULT_CLOUDFLARE_VISION_MODEL,
     cloudflare_base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
     primary_timeout: float = 18.0,
-    fallback_timeout: float = 15.0,
+    fallback_timeout: float = 10.0,
     max_retries: int = 2,
     backoff_base_seconds: float = 0.75,
     require_provider_params: bool = False,
@@ -1721,6 +1727,7 @@ async def extract_label_with_vision_async(
         cloudflare_account_id=cloudflare_account_id,
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model,
+        cloudflare_vision_model=cloudflare_vision_model,
         cloudflare_base_url=cloudflare_base_url,
         api_key=api_key,
         model=model,
@@ -1889,13 +1896,14 @@ async def extract_panels_with_vision_async(
     cloudflare_account_id: Optional[str] = None,
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_vision_model: str = DEFAULT_CLOUDFLARE_VISION_MODEL,
     cloudflare_base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
     primary_timeout: float = 18.0,
-    fallback_timeout: float = 15.0,
+    fallback_timeout: float = 10.0,
     max_retries: int = 2,
     backoff_base_seconds: float = 0.75,
     domain_hint: Optional[str] = None,
@@ -1918,6 +1926,7 @@ async def extract_panels_with_vision_async(
             cloudflare_account_id=cloudflare_account_id,
             cloudflare_api_token=cloudflare_api_token,
             cloudflare_model=cloudflare_model,
+            cloudflare_vision_model=cloudflare_vision_model,
             cloudflare_base_url=cloudflare_base_url,
             api_key=api_key,
             model=model,
@@ -1942,6 +1951,7 @@ async def extract_panels_with_vision_async(
         cloudflare_account_id=cloudflare_account_id,
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model,
+        cloudflare_vision_model=cloudflare_vision_model,
         cloudflare_base_url=cloudflare_base_url,
         api_key=api_key,
         model=model,

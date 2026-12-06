@@ -671,3 +671,120 @@ def test_web_extraction_to_off_payload_never_leaks_mrp_into_legal_metrology():
     assert "manufacturer_name" not in payload
     assert payload["listed_price"] == "₹499.00"
     assert "listed_price" in payload["_safescan_web_fields"]
+
+
+def test_name_search_cap3_caches_retrieval_across_candidate_and_skips_live_category_search(
+    client, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    name_search_user_limiter.reset()
+    get_name_search_cache().clear()
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
+
+    tavily_calls = {"n": 0}
+    live_cat_calls = {"n": 0}
+
+    async def fake_off_name(query: str, *, category: str = "auto", limit: int = 5):
+        return []
+
+    async def fake_live_cat(*args, **kwargs):
+        live_cat_calls["n"] += 1
+        return []
+
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            if "tavily.com" in url:
+                tavily_calls["n"] += 1
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "results": [
+                            {
+                                "title": "Dove Shampoo Variants",
+                                "url": "https://nykaa.com/dove-shampoo",
+                                "content": "Aqua, Sodium Laureth Sulfate, Cocamidopropyl Betaine",
+                            }
+                        ]
+                    },
+                )
+            user_text = json["messages"][1]["content"]
+            if "Dove Intense Repair" in user_text:
+                payload = {
+                    "resolution_status": "resolved",
+                    "match_confidence": "high",
+                    "listed_price": "₹340",
+                    "sources": ["https://nykaa.com/dove-shampoo"],
+                    "candidates": [],
+                    "extraction": {
+                        "product_name": {"value": "Dove Intense Repair Shampoo", "confidence": "high", "source": "web_search"},
+                        "brand": {"value": "Dove", "confidence": "high", "source": "web_search"},
+                        "category": {"value": "cosmetic", "confidence": "high", "source": "web_search"},
+                        "ingredients": {"value": ["Aqua", "Sodium Laureth Sulfate"], "confidence": "high", "source": "web_search"},
+                    },
+                }
+            else:
+                payload = {
+                    "resolution_status": "ambiguous",
+                    "match_confidence": "low",
+                    "sources": ["https://nykaa.com/dove-shampoo"],
+                    "candidates": [
+                        {
+                            "name": "Dove Intense Repair",
+                            "brand": "Dove",
+                            "variant": "Shampoo",
+                            "size": "340 ml",
+                            "confidence": "medium",
+                            "source_url": "https://nykaa.com/dove-shampoo",
+                        }
+                    ],
+                }
+            return httpx.Response(
+                200,
+                request=req,
+                json={"choices": [{"message": {"content": __import__("json").dumps(payload)}}]},
+            )
+
+    monkeypatch.setattr("app.services.name_search_service.search_products_by_name", fake_off_name)
+    monkeypatch.setattr("app.services.off_client.search_products_by_category", fake_live_cat)
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", FakeHttpClient)
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", FakeHttpClient)
+
+    seen_budgets: list[int] = []
+    from app.services import name_search_service as ns_mod
+    orig_budget_cls = ns_mod.ScanCallBudget
+
+    def _track_budget(max_calls: int = 12):
+        seen_budgets.append(max_calls)
+        return orig_budget_cls(max_calls=max_calls)
+
+    monkeypatch.setattr("app.services.name_search_service.ScanCallBudget", _track_budget)
+
+    headers, _ = _register_and_login(client, "s8cap3")
+    r1 = client.post("/api/v1/analyze/", headers=headers, json={"product_name": "Dove Shampoo"})
+    assert r1.status_code == 200, r1.text
+    cand = r1.json()["candidates"][0]
+    assert tavily_calls["n"] == 1
+
+    # Selecting candidate reuses cached retrieval without another Tavily round trip, skips live category search, and caps budget at 3
+    r2 = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"product_name": "Dove Shampoo", "candidate": cand},
+    )
+    assert r2.status_code == 200, r2.text
+    assert tavily_calls["n"] == 1
+    assert live_cat_calls["n"] == 0
+    assert seen_budgets and all(cap == 3 for cap in seen_budgets)
+    assert "has_ocr_text=False" not in caplog.text

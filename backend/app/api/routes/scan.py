@@ -378,6 +378,7 @@ async def _run_ai_with_budget(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
             )
         elif parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER:
@@ -399,6 +400,7 @@ async def _run_ai_with_budget(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -467,6 +469,7 @@ async def _extract_single_panel_raw(
                 cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
+                cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -554,6 +557,7 @@ async def _extract_panels_vision_or_fallback(
             cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
             cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
             cloudflare_model=settings.CLOUDFLARE_MODEL,
+            cloudflare_vision_model=settings.CLOUDFLARE_VISION_MODEL,
             cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
             primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
             fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,

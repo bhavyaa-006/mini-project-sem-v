@@ -1,12 +1,14 @@
 """Tier 2 open-web product search (Tavily -> Serper -> ddgs) and grounded OpenRouter extraction."""
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 import html
 from html.parser import HTMLParser
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Literal, Optional
 
@@ -70,9 +72,70 @@ _MAX_SNIPPETS_FOR_LLM = 4
 _MAX_SNIPPET_TITLE_CHARS = 160
 _MAX_SNIPPET_BODY_CHARS = 500
 _MAX_PAGE_BODY_CHARS = 12000
-_MAX_PAGE_WINDOW_CHARS = 2500
-_MAX_TOTAL_LLM_CONTEXT_CHARS = 6000
+_MAX_PAGE_WINDOW_CHARS = 1800
+_MAX_TOTAL_LLM_CONTEXT_CHARS = 4500
 _MAX_PAGES_TO_FETCH = 2
+_WEB_CACHE_MAX_SIZE = 512
+_WEB_CACHE_TTL_SECONDS = 3600.0
+
+
+class _WebLookupTTLCache:
+    """Bounded LRU + TTL cache (maxsize=512, ttl=3600s) for web search and LLM-resolved payloads."""
+
+    def __init__(
+        self,
+        *,
+        max_size: int = _WEB_CACHE_MAX_SIZE,
+        ttl_seconds: float = _WEB_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, ...], tuple[float, Any]] = OrderedDict()
+        self._max_size = max_size
+        self._ttl_seconds = ttl_seconds
+
+    def get(self, key: tuple[str, ...]) -> Optional[Any]:
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            expires_at, value = item
+            if now >= expires_at:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return value
+
+    def set(self, key: tuple[str, ...], value: Any, *, ttl_seconds: Optional[float] = None) -> None:
+        ttl = self._ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        expires_at = time.monotonic() + ttl
+        with self._lock:
+            if self._max_size > 0:
+                while len(self._entries) >= self._max_size and key not in self._entries:
+                    self._entries.popitem(last=False)
+            self._entries[key] = (expires_at, value)
+            self._entries.move_to_end(key)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_WEB_LOOKUP_CACHE = _WebLookupTTLCache()
+
+
+def get_web_lookup_cache() -> _WebLookupTTLCache:
+    """Return the shared in-memory TTL cache (maxsize=512, ttl=3600s) for web lookup results."""
+    return _WEB_LOOKUP_CACHE
+
+
+def clear_web_lookup_cache() -> None:
+    """Clear all entries in the web lookup TTL cache."""
+    _WEB_LOOKUP_CACHE.clear()
+
+
+def _norm_cache_token(val: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", (val or "").strip().casefold())
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -1264,6 +1327,7 @@ async def lookup_product_on_web_async(
     openrouter_api_key: Optional[str] = None,
     openrouter_model: Optional[str] = None,
     openrouter_base_url: Optional[str] = None,
+    use_cache: bool = False,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
     effective_groq_key = groq_api_key if groq_api_key is not None else openrouter_api_key
@@ -1280,6 +1344,20 @@ async def lookup_product_on_web_async(
     )
     if not targets:
         return None
+    cache_key: Optional[tuple[str, ...]] = None
+    if use_cache:
+        cache_key = (
+            "web_lookup",
+            _norm_cache_token(barcode),
+            _norm_cache_token(brand),
+            _norm_cache_token(product_name),
+            _norm_cache_token(category_hint),
+            targets[0].namespace,
+        )
+        cached_ext = _WEB_LOOKUP_CACHE.get(cache_key)
+        if cached_ext is not None:
+            logger.info("[SEARCH] step=web_lookup_cache_hit key=%s", cache_key[1] or cache_key[3])
+            return cached_ext
     pre_domain = detect_domain_from_inputs(
         category_hint=category_hint,
         brand=brand,
@@ -1341,6 +1419,8 @@ async def lookup_product_on_web_async(
             "_timings",
             {"web_search_ms": web_search_ms, "llm_ms": llm_ms},
         )
+        if use_cache and cache_key is not None:
+            _WEB_LOOKUP_CACHE.set(cache_key, extraction)
     return extraction
 
 
@@ -1759,16 +1839,22 @@ async def resolve_product_by_name_with_llm(
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
     require_provider_params: bool = False,
+    use_cache: bool = False,
 ) -> Optional[NameSearchResolution]:
     """Resolve and structure retrieved catalog/web data into NameSearchResolution via Groq -> Cloudflare."""
     del require_provider_params
+    compact_catalog = list(catalog_records or [])
+    while compact_catalog and len(json.dumps(compact_catalog, ensure_ascii=False)) > 2000:
+        compact_catalog.pop()
+    catalog_chars = len(json.dumps(compact_catalog, ensure_ascii=False)) if compact_catalog else 0
+    snippet_budget = max(1200, _MAX_TOTAL_LLM_CONTEXT_CHARS - catalog_chars)
     safe_snippets = sanitize_web_snippets(
         web_snippets,
         max_snippets=4,
         max_body_chars=_MAX_PAGE_WINDOW_CHARS,
-        max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
+        max_total_chars=snippet_budget,
     )
-    if not catalog_records and not safe_snippets:
+    if not compact_catalog and not safe_snippets:
         return NameSearchResolution(resolution_status="not_found", match_confidence="low")
 
     effective_groq_key = groq_api_key if groq_api_key is not None else api_key
@@ -1788,10 +1874,32 @@ async def resolve_product_by_name_with_llm(
     if not targets:
         return None
 
+    res_cache_key: Optional[tuple[str, ...]] = None
+    if use_cache:
+        cand_tok = (
+            f"{_norm_cache_token(str(selected_candidate.get('barcode') or ''))}|"
+            f"{_norm_cache_token(str(selected_candidate.get('name') or ''))}|"
+            f"{_norm_cache_token(str(selected_candidate.get('variant') or ''))}|"
+            f"{_norm_cache_token(str(selected_candidate.get('size') or ''))}"
+            if selected_candidate
+            else ""
+        )
+        res_cache_key = (
+            "name_resolve",
+            _norm_cache_token(query),
+            _norm_cache_token(category_hint),
+            cand_tok,
+            targets[0].namespace,
+        )
+        cached_res = _WEB_LOOKUP_CACHE.get(res_cache_key)
+        if cached_res is not None:
+            logger.info("[SEARCH] step=web_resolve_cache_hit query=%s", res_cache_key[1])
+            return cached_res
+
     retrieved_urls: list[str] = [
         str(s["url"]) for s in safe_snippets if s.get("url")
     ]
-    for rec in catalog_records:
+    for rec in compact_catalog:
         u = rec.get("url")
         if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in retrieved_urls:
             retrieved_urls.append(u)
@@ -1799,7 +1907,7 @@ async def resolve_product_by_name_with_llm(
     user_prompt = build_name_search_user_prompt(
         query=query,
         category_hint=category_hint,
-        catalog_records=catalog_records,
+        catalog_records=compact_catalog,
         web_snippets=safe_snippets,
         selected_candidate=selected_candidate,
     )
@@ -1808,7 +1916,7 @@ async def resolve_product_by_name_with_llm(
         return _validate_name_search_payload(
             obj,
             retrieved_urls=retrieved_urls,
-            has_catalog_records=bool(catalog_records),
+            has_catalog_records=bool(compact_catalog),
             selected_candidate=selected_candidate,
             model_used=targets[0].model,
         )
@@ -1817,7 +1925,7 @@ async def resolve_product_by_name_with_llm(
         category_hint=category_hint,
         query=query,
         product_name=(str(selected_candidate.get("name") or "") if selected_candidate else None),
-        catalog_records=catalog_records,
+        catalog_records=compact_catalog,
         snippets=safe_snippets,
     )
     passthrough_obj: Optional[dict[str, Any]] = None
@@ -1893,6 +2001,8 @@ async def resolve_product_by_name_with_llm(
         resolution = resolution.model_copy(
             update={"model_used": used_model, "extraction": ext}
         )
+    if use_cache and res_cache_key is not None and resolution.resolution_status in {"resolved", "ambiguous"}:
+        _WEB_LOOKUP_CACHE.set(res_cache_key, resolution)
     return resolution
 
 

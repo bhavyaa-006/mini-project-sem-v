@@ -220,6 +220,7 @@ async def _enrich_with_web_search(
                 cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                 cloudflare_model=settings.CLOUDFLARE_MODEL,
                 cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                use_cache=True,
             ),
             timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,
         )

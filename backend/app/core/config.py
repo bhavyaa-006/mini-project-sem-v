@@ -57,11 +57,12 @@ class Settings(BaseSettings):
     # Automatic fallback LLM & Vision provider (Cloudflare Workers AI)
     CLOUDFLARE_ACCOUNT_ID: Optional[str] = None
     CLOUDFLARE_API_TOKEN: Optional[str] = None
-    CLOUDFLARE_MODEL: str = "@cf/qwen/qwen3.8-27b"
+    CLOUDFLARE_MODEL: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    CLOUDFLARE_VISION_MODEL: str = "@cf/meta/llama-3.2-11b-vision-instruct"
 
     # Shared LLM / Vision timeouts & retry budget
     LLM_PRIMARY_TIMEOUT_SECONDS: float = 18.0
-    LLM_FALLBACK_TIMEOUT_SECONDS: float = 15.0
+    LLM_FALLBACK_TIMEOUT_SECONDS: float = 10.0
     LLM_MAX_RETRIES: int = 2
     LLM_BACKOFF_BASE_SECONDS: float = 0.75
     MAX_LLM_CALLS_PER_SCAN: int = 12

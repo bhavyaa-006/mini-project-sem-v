@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     # Automatic fallback LLM & Vision provider (Cloudflare Workers AI)
     cloudflare_account_id: str | None = None
     cloudflare_api_token: str | None = None
-    cloudflare_model: str = "@cf/qwen/qwen3.8-27b"
+    cloudflare_model: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    cloudflare_vision_model: str = "@cf/meta/llama-3.2-11b-vision-instruct"
 
     @property
     def cloudflare_ai_base_url(self) -> str | None:

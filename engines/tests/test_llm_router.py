@@ -3,6 +3,7 @@
 import asyncio
 from io import BytesIO
 import json
+import time
 
 import httpx
 from PIL import Image
@@ -14,6 +15,7 @@ from safescan_engines.legal_metrology.ai_parser import (
 )
 from safescan_engines.llm_client import (
     DEFAULT_CLOUDFLARE_MODEL,
+    DEFAULT_CLOUDFLARE_VISION_MODEL,
     DEFAULT_GROQ_MODEL,
     GROQ_MAX_IMAGES_PER_REQUEST,
     build_provider_targets,
@@ -63,7 +65,8 @@ def test_cloudflare_base_url_derivation(monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "cf-account-99")
     cfg = Settings()
     assert cfg.groq_model == "qwen/qwen3.8-27b"
-    assert cfg.cloudflare_model == "@cf/qwen/qwen3.8-27b"
+    assert cfg.cloudflare_model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    assert cfg.cloudflare_vision_model == "@cf/meta/llama-3.2-11b-vision-instruct"
     assert (
         cfg.cloudflare_ai_base_url
         == "https://api.cloudflare.com/client/v4/accounts/cf-account-99/ai/v1"
@@ -317,15 +320,17 @@ def test_groq_429_and_missing_key_failover_to_cloudflare_across_vision_ocr_and_w
 
             assert url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-42/ai/v1/chat/completions"
             assert headers["Authorization"] == "Bearer cf-token-secret"
-            assert json["model"] == DEFAULT_CLOUDFLARE_MODEL
+            assert json["max_tokens"] == 900
             assert "reasoning_effort" not in json
 
             sys_prompt = json["messages"][0]["content"]
             if "verbatim packaging label transcriber" in sys_prompt:
+                assert json["model"] == DEFAULT_CLOUDFLARE_VISION_MODEL
                 return _fake_chat_resp(
                     '<think>checking label</think>\n```json\n'
                     '{"front_panel": "Cloud Oat Milk", "legal_block": "MRP Rs 110.00", "image_quality_ok": true}\n```'
                 )
+            assert json["model"] == DEFAULT_CLOUDFLARE_MODEL
             if "strict structured-data converter" in sys_prompt:
                 return _fake_chat_resp(
                     '```json\n{"product_name": {"value": "Cloud Oat Milk", "confidence": "high", "region": "front_panel"}, '
@@ -359,10 +364,10 @@ def test_groq_429_and_missing_key_failover_to_cloudflare_across_vision_ocr_and_w
     )
     assert vision_out.error is None
     assert vision_out.provider_used == "cloudflare"
-    assert vision_out.model_used == "@cf/qwen/qwen3.8-27b"
+    assert vision_out.model_used == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert vision_out.retried_fallback_model is True
     assert vision_out.extraction.product_name == "Cloud Oat Milk"
-    assert any("api.groq.com" in u for u in called_urls)
+    assert len([u for u in called_urls if "api.groq.com" in u]) == 1
     assert any("api.cloudflare.com" in u for u in called_urls)
 
     # 2) Missing GROQ_API_KEY triggers Cloudflare directly for web_lookup + name search
@@ -395,7 +400,7 @@ def test_groq_429_and_missing_key_failover_to_cloudflare_across_vision_ocr_and_w
     )
     assert name_res is not None
     assert name_res.resolution_status == "resolved"
-    assert name_res.model_used == "@cf/qwen/qwen3.8-27b"
+    assert name_res.model_used == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
     # 3) Sync OCR parser failover on Groq 5xx
     class FailoverSyncClient:
@@ -431,10 +436,10 @@ def test_vision_cache_namespaces_by_provider_and_model(monkeypatch):
     get_vision_cache().clear()
     raw_bytes = _make_jpeg_bytes(320, 240, "mintcream")
     key_groq = build_vision_cache_key("abc123", provider="groq", model="qwen/qwen3.8-27b")
-    key_cf = build_vision_cache_key("abc123", provider="cloudflare", model="@cf/qwen/qwen3.8-27b")
+    key_cf = build_vision_cache_key("abc123", provider="cloudflare", model="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
     assert key_groq != key_cf
     assert ":groq:qwen/qwen3.8-27b:" in key_groq
-    assert ":cloudflare:@cf/qwen/qwen3.8-27b:" in key_cf
+    assert ":cloudflare:@cf/meta/llama-3.3-70b-instruct-fp8-fast:" in key_cf
 
     calls: list[str] = []
 
@@ -498,3 +503,161 @@ def test_vision_cache_namespaces_by_provider_and_model(monkeypatch):
     assert cf_res_cached.cache_hit is True
     assert cf_res_cached.extraction.product_name == "Cloudflare Oats"
     assert len(calls) == 4
+
+
+def test_groq_429_immediate_failover_and_cloudflare_zero_retry_strict_timeout(monkeypatch):
+    seen: list[tuple[str, str, float, int]] = []
+    sleeps: list[float] = []
+
+    async def track_sleep(sec):
+        sleeps.append(sec)
+
+    monkeypatch.setattr(asyncio, "sleep", track_sleep)
+
+    class ImmediateClient:
+        def __init__(self, *args, **kwargs):
+            timeout_arg = kwargs.get("timeout", 0.0)
+            self.timeout_val = float(getattr(timeout_arg, "read", timeout_arg) or 0.0)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen.append((url, json["model"], self.timeout_val, json.get("max_tokens")))
+            if "api.groq.com" in url:
+                req = httpx.Request("POST", url)
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            return _fake_chat_resp('{"ok": true}')
+
+    targets = build_provider_targets(
+        groq_api_key="gsk-key",
+        cloudflare_account_id="cf-acct",
+        cloudflare_api_token="cf-tok",
+        fallback_timeout_seconds=15.0,
+    )
+    assert targets[1].timeout_seconds == 10.0
+
+    t0 = time.perf_counter()
+    res = asyncio.run(
+        post_chat_json_async(
+            targets=targets,
+            messages=[{"role": "user", "content": "hello"}],
+            max_retries=2,
+            backoff_base_seconds=0.75,
+            http_client_cls=ImmediateClient,
+        )
+    )
+    elapsed = time.perf_counter() - t0
+    assert res.parsed == {"ok": True}
+    assert res.provider_used == "cloudflare"
+    assert res.model_used == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    assert res.used_fallback is True
+    assert sleeps == []
+    assert elapsed < 1.0
+    assert len(seen) == 2  # 1 Groq attempt + 1 Cloudflare attempt
+    assert "api.groq.com" in seen[0][0]
+    assert "api.cloudflare.com" in seen[1][0]
+    assert seen[1][1] == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    assert seen[1][2] == 10.0
+    assert seen[1][3] == 900
+
+    # Cloudflare TimeoutError / 5xx allows at most 1 attempt (0 retries even with max_retries=2)
+    cf_attempts = {"n": 0}
+
+    class SlowCloudflareClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            if "api.groq.com" in url:
+                req = httpx.Request("POST", url)
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            cf_attempts["n"] += 1
+            raise httpx.ReadTimeout("cloudflare timed out")
+
+    fail_res = asyncio.run(
+        post_chat_json_async(
+            targets=targets,
+            messages=[{"role": "user", "content": "hello"}],
+            max_retries=2,
+            backoff_base_seconds=0.75,
+            http_client_cls=SlowCloudflareClient,
+        )
+    )
+    assert fail_res.parsed is None
+    assert cf_attempts["n"] == 1
+    assert sleeps == []
+
+
+def test_web_prompt_context_capped_at_4500_chars_and_cached(monkeypatch):
+    from safescan_engines.web_lookup import clear_web_lookup_cache
+
+    clear_web_lookup_cache()
+    captured_prompts: list[str] = []
+
+    class CapClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured_prompts.append(json["messages"][1]["content"])
+            assert json["max_tokens"] == 900
+            return _fake_chat_resp(
+                '{"resolution_status": "resolved", "match_confidence": "high", '
+                '"sources": ["https://example.com/a"], '
+                '"extraction": {"product_name": {"value": "Cap Product", "confidence": "high", "source": "web_search"}, '
+                '"category": {"value": "food", "confidence": "high", "source": "web_search"}}}'
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", CapClient)
+    big_snippets = [
+        {
+            "title": "Result A " + ("T" * 120),
+            "url": "https://example.com/a",
+            "raw_content": "Ingredients: Oats, Sugar. Nutrition: Energy 400 kcal. " + ("X" * 5000),
+        },
+        {
+            "title": "Result B " + ("U" * 120),
+            "url": "https://example.com/b",
+            "raw_content": "More product details. " + ("Y" * 5000),
+        },
+    ]
+
+    r1 = asyncio.run(
+        resolve_product_by_name_with_llm(
+            query="Cap Product",
+            category_hint="food",
+            catalog_records=[],
+            web_snippets=big_snippets,
+            groq_api_key="gsk-test",
+            use_cache=True,
+        )
+    )
+    r2 = asyncio.run(
+        resolve_product_by_name_with_llm(
+            query="  cap   product ",
+            category_hint="food",
+            catalog_records=[],
+            web_snippets=big_snippets,
+            groq_api_key="gsk-test",
+            use_cache=True,
+        )
+    )
+    assert r1 is not None and r2 is not None
+    assert len(captured_prompts) == 1
+    assert len(captured_prompts[0]) <= 5000

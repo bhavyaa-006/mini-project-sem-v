@@ -1508,28 +1508,25 @@ def _apply_openrouter_enrichment(
     category_hint: Optional[str] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
+    metadata_text: Optional[str] = None,
 ) -> tuple[bool, list[str]]:
     if precomputed_ai_fields is not AI_UNSET:
         parsed = precomputed_ai_fields
     else:
-        if not raw_text.strip() or not settings.has_llm_configured:
-            logger.info(
-                "LLM enrichment skipped (has_ocr_text=%s, has_llm_key=%s)",
-                bool(raw_text.strip()),
-                settings.has_llm_configured,
-            )
+        effective_text = raw_text.strip() or (metadata_text or "").strip()
+        if not effective_text or not settings.has_llm_configured:
             return False, missing_fields
 
         active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
         logger.info(
-            "Calling OCR structuring LLM model=%s ocr_len=%d",
+            "Calling OCR structuring LLM model=%s text_len=%d",
             active_model,
-            len(raw_text),
+            len(effective_text),
         )
         ai_start = time.perf_counter()
         if parse_ocr_text_with_openrouter is not _DEFAULT_SYNC_PARSER:
             parsed = parse_ocr_text_with_openrouter(
-                raw_text,
+                effective_text,
                 existing_fields=legal_values,
                 api_key=settings.GROQ_API_KEY,
                 model=settings.GROQ_MODEL,
@@ -1537,7 +1534,7 @@ def _apply_openrouter_enrichment(
             )
         else:
             parsed = parse_ocr_text_with_llm(
-                raw_text,
+                effective_text,
                 existing_fields=legal_values,
                 category_hint=category_hint,
                 groq_api_key=settings.GROQ_API_KEY,
@@ -2246,6 +2243,16 @@ def _legal_metrology(
     compliance_score = ctx["compliance_score"]
     country_check = ctx["country_check"]
     notes = ctx["notes"]
+    is_name_search = ctx["is_name_search"]
+
+    metadata_text = None
+    if not raw_text.strip() and not is_name_search and filtered_missing:
+        fallback_raw = (
+            (structured_extraction.raw_ocr_text if structured_extraction else None)
+            or _off_text(product.off_data, "_safescan_raw_text")
+        )
+        if fallback_raw and fallback_raw.strip():
+            metadata_text = fallback_raw.strip()
 
     ai_updated, filtered_missing = _apply_openrouter_enrichment(
         raw_text,
@@ -2260,6 +2267,7 @@ def _legal_metrology(
         category_hint=domain.value,
         timings=timings,
         precomputed_ai_fields=precomputed_ai_fields,
+        metadata_text=metadata_text,
     )
     if ai_updated:
         verified_fields = list(
@@ -2490,6 +2498,7 @@ def _rank_and_map_alternatives(
     user_dietary_preferences: Sequence[str] = (),
     user_ingredient_preferences: Sequence[str] = (),
     max_results: int = 3,
+    allow_live_off_search: bool = True,
 ) -> tuple[
     list[AlternativeRecommendation],
     list[AlternativeProduct],
@@ -2758,7 +2767,8 @@ def _rank_and_map_alternatives(
 
     result_cap = max(1, min(int(max_results), 10))
     # Tier 1 search fallback via existing OFF/OBF/OPF client when local DB gave fewer than needed
-    if len(evaluated) < result_cap:
+    # (skipped for name_search / web_search analyze flows to avoid redundant slow live catalog scans).
+    if allow_live_off_search and len(evaluated) < result_cap:
         from app.services.off_client import search_products_by_category
 
         try:
@@ -3970,6 +3980,11 @@ class EngineAdapter:
             product_name=_product_name(product),
             category=_product_category(product),
         )
+        off_payload = _read_off_data(product.off_data)
+        is_web_or_name_search = bool(
+            off_payload.get("_safescan_name_search")
+            or str(off_payload.get("_safescan_source") or "").casefold() == "web_search"
+        )
         ranked_alternatives, alternatives, alternatives_status, alternatives_reason = _rank_and_map_alternatives(
             db,
             product,
@@ -3988,6 +4003,7 @@ class EngineAdapter:
             user_allergies=user_allergies or (),
             user_dietary_preferences=user_dietary_preferences or (),
             user_ingredient_preferences=user_ingredient_preferences or (),
+            allow_live_off_search=not is_web_or_name_search,
         )
 
         positive_points: List[str] = []

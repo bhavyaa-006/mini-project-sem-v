@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import re
@@ -25,7 +25,10 @@ CLOUDFLARE_PROVIDER = "cloudflare"
 
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
-DEFAULT_CLOUDFLARE_MODEL = "@cf/qwen/qwen3.8-27b"
+DEFAULT_CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+DEFAULT_CLOUDFLARE_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
+CLOUDFLARE_STRICT_TIMEOUT_SECONDS = 10.0
+DEFAULT_MAX_TOKENS = 900
 
 GROQ_MAX_IMAGES_PER_REQUEST = 3
 GROQ_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
@@ -76,6 +79,8 @@ class LLMProviderTarget:
     timeout_seconds: float = 18.0
     reasoning_effort: Optional[str] = None
     max_images_per_request: Optional[int] = None
+    vision_model: Optional[str] = None
+    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS
 
     @property
     def endpoint(self) -> str:
@@ -114,10 +119,12 @@ def build_provider_targets(
     cloudflare_account_id: Optional[str] = None,
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: Optional[str] = None,
+    cloudflare_vision_model: Optional[str] = None,
     cloudflare_base_url: Optional[str] = None,
     primary_timeout_seconds: float = 18.0,
-    fallback_timeout_seconds: float = 15.0,
+    fallback_timeout_seconds: float = 10.0,
     fallback_model: Optional[str] = None,
+    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS,
 ) -> list[LLMProviderTarget]:
     """Build ordered provider targets: Groq primary followed by Cloudflare Workers AI fallback."""
     targets: list[LLMProviderTarget] = []
@@ -136,6 +143,7 @@ def build_provider_targets(
                 timeout_seconds=primary_timeout_seconds,
                 reasoning_effort="none",
                 max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
+                max_tokens=max_tokens,
             )
         )
         clean_alt_model = (fallback_model or "").strip()
@@ -149,6 +157,7 @@ def build_provider_targets(
                     timeout_seconds=fallback_timeout_seconds,
                     reasoning_effort="none",
                     max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
+                    max_tokens=max_tokens,
                 )
             )
 
@@ -157,6 +166,14 @@ def build_provider_targets(
     )
     clean_cf_token = (cloudflare_api_token or "").strip()
     clean_cf_model = (cloudflare_model or DEFAULT_CLOUDFLARE_MODEL).strip() or DEFAULT_CLOUDFLARE_MODEL
+    clean_cf_vision_model = (
+        (cloudflare_vision_model or "").strip()
+        or (
+            DEFAULT_CLOUDFLARE_VISION_MODEL
+            if clean_cf_model == DEFAULT_CLOUDFLARE_MODEL
+            else clean_cf_model
+        )
+    )
     if cf_base and clean_cf_token:
         targets.append(
             LLMProviderTarget(
@@ -164,9 +181,14 @@ def build_provider_targets(
                 base_url=cf_base,
                 api_key=clean_cf_token,
                 model=clean_cf_model,
-                timeout_seconds=fallback_timeout_seconds,
+                timeout_seconds=min(
+                    max(0.1, float(fallback_timeout_seconds)),
+                    CLOUDFLARE_STRICT_TIMEOUT_SECONDS,
+                ),
                 reasoning_effort=None,
                 max_images_per_request=None,
+                vision_model=clean_cf_vision_model,
+                max_tokens=max_tokens,
             )
         )
 
@@ -223,6 +245,8 @@ def build_chat_completion_body(
         "response_format": {"type": "json_object"},
         "messages": messages,
     }
+    if target.max_tokens is not None:
+        body["max_tokens"] = target.max_tokens
     if target.reasoning_effort is not None:
         body["reasoning_effort"] = target.reasoning_effort
     return body
@@ -402,6 +426,16 @@ def _is_image_message(msgs: Sequence[Mapping[str, Any]]) -> bool:
     return count_message_images(msgs) > 0
 
 
+def target_for_messages(
+    target: LLMProviderTarget,
+    messages: Sequence[Mapping[str, Any]],
+) -> LLMProviderTarget:
+    """Resolve the effective text vs vision model on the target for the outgoing messages."""
+    if target.vision_model and target.vision_model != target.model and _is_image_message(messages):
+        return replace(target, model=target.vision_model)
+    return target
+
+
 async def _send_with_retry_async(
     *,
     target: LLMProviderTarget,
@@ -411,13 +445,16 @@ async def _send_with_retry_async(
     temperature: float,
     budget: Optional[ScanCallBudget],
     http_client_cls: Any,
+    has_cloudflare_fallback: bool = False,
 ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+    resolved_target = target_for_messages(target, messages)
     headers = {
-        "Authorization": f"Bearer {target.api_key}",
+        "Authorization": f"Bearer {resolved_target.api_key}",
         "Content-Type": "application/json",
     }
-    body = build_chat_completion_body(target, messages, temperature=temperature)
-    attempts = max(0, max_retries) + 1
+    body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
+    # Cloudflare fallback allows at most 1 attempt (zero retries); Groq fails over immediately on 429/TimeoutError.
+    attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
     last_error: Optional[str] = None
     last_retryable = False
     is_vision = _is_image_message(messages)
@@ -428,21 +465,21 @@ async def _send_with_retry_async(
         try:
             async with borrow_async_client(
                 http_client_cls or httpx.AsyncClient,
-                timeout=target.timeout_seconds,
+                timeout=resolved_target.timeout_seconds,
             ) as client:
                 response = await asyncio.wait_for(
                     client.post(
-                        target.endpoint,
+                        resolved_target.endpoint,
                         headers=headers,
                         json=body,
                     ),
-                    timeout=target.timeout_seconds,
+                    timeout=resolved_target.timeout_seconds,
                 )
                 response.raise_for_status()
                 logger.info(
                     "[LLM] provider=%s model=%s pipeline=%s status=%s",
-                    target.provider,
-                    target.model,
+                    resolved_target.provider,
+                    resolved_target.model,
                     "vision" if is_vision else "text",
                     getattr(response, "status_code", 200),
                 )
@@ -458,8 +495,8 @@ async def _send_with_retry_async(
             status = exc.response.status_code
             logger.info(
                 "[LLM] provider=%s model=%s status=%s error_class=%s",
-                target.provider,
-                target.model,
+                resolved_target.provider,
+                resolved_target.model,
                 status,
                 type(exc).__name__,
             )
@@ -467,36 +504,42 @@ async def _send_with_retry_async(
             last_retryable = status == 429 or status >= 500
             if not last_retryable:
                 return None, False, last_error
+            if status == 429 and resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                return None, True, last_error
         except asyncio.TimeoutError:
             logger.info(
                 "[LLM] provider=%s model=%s error_class=TimeoutError",
-                target.provider,
-                target.model,
+                resolved_target.provider,
+                resolved_target.model,
             )
             last_error = "timeout:TimeoutError"
             last_retryable = True
+            if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                return None, True, last_error
         except httpx.TimeoutException as exc:
             logger.info(
                 "[LLM] provider=%s model=%s error_class=%s",
-                target.provider,
-                target.model,
+                resolved_target.provider,
+                resolved_target.model,
                 type(exc).__name__,
             )
             last_error = f"timeout:{type(exc).__name__}"
             last_retryable = True
+            if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                return None, True, last_error
         except ValueError as exc:
             logger.info(
                 "[LLM] provider=%s model=%s error_class=%s",
-                target.provider,
-                target.model,
+                resolved_target.provider,
+                resolved_target.model,
                 type(exc).__name__,
             )
             return None, True, f"invalid_json:{type(exc).__name__}"
         except httpx.HTTPError as exc:
             logger.info(
                 "[LLM] provider=%s model=%s error_class=%s",
-                target.provider,
-                target.model,
+                resolved_target.provider,
+                resolved_target.model,
                 type(exc).__name__,
             )
             last_error = f"http_error:{type(exc).__name__}"
@@ -519,6 +562,7 @@ async def _run_target_batch_async(
     repair_validator: Optional[Callable[[Any], Any]],
     budget: Optional[ScanCallBudget],
     http_client_cls: Any,
+    has_cloudflare_fallback: bool = False,
 ) -> tuple[Optional[Any], bool, Optional[str]]:
     data, retryable, err = await _send_with_retry_async(
         target=target,
@@ -528,6 +572,7 @@ async def _run_target_batch_async(
         temperature=temperature,
         budget=budget,
         http_client_cls=http_client_cls,
+        has_cloudflare_fallback=has_cloudflare_fallback,
     )
     if data is None:
         return None, retryable, err
@@ -558,6 +603,7 @@ async def _run_target_batch_async(
             temperature=temperature,
             budget=budget,
             http_client_cls=http_client_cls,
+            has_cloudflare_fallback=has_cloudflare_fallback,
         )
         if repair_data is None:
             return None, True, rep_err or f"schema_validation:{type(first_exc).__name__}"
@@ -592,6 +638,9 @@ async def post_chat_json_async(
     last_retryable = False
 
     for idx, target in enumerate(targets):
+        has_cloudflare_fallback = any(
+            t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 1 :]
+        )
         image_batches = (
             split_messages_by_image_limit(messages, target.max_images_per_request)
             if target.max_images_per_request
@@ -599,6 +648,7 @@ async def post_chat_json_async(
         )
 
         if len(image_batches) == 1:
+            resolved_batch_target = target_for_messages(target, image_batches[0])
             parsed, retryable, err = await _run_target_batch_async(
                 target=target,
                 messages=image_batches[0],
@@ -608,12 +658,13 @@ async def post_chat_json_async(
                 repair_validator=repair_validator,
                 budget=budget,
                 http_client_cls=http_client_cls,
+                has_cloudflare_fallback=has_cloudflare_fallback,
             )
             if parsed is not None:
                 return LLMCallResult(
                     parsed=parsed,
-                    provider_used=target.provider,
-                    model_used=target.model,
+                    provider_used=resolved_batch_target.provider,
+                    model_used=resolved_batch_target.model,
                     used_fallback=(idx > 0),
                     retryable=False,
                     error=None,
@@ -623,6 +674,7 @@ async def post_chat_json_async(
             failed_batches: list[list[dict[str, Any]]] = []
             retryable = False
             err = None
+            resolved_primary_target = target_for_messages(target, image_batches[0])
             for batch_msgs in image_batches:
                 b_obj, b_retryable, b_err = await _run_target_batch_async(
                     target=target,
@@ -633,6 +685,7 @@ async def post_chat_json_async(
                     repair_validator=None,
                     budget=budget,
                     http_client_cls=http_client_cls,
+                    has_cloudflare_fallback=has_cloudflare_fallback,
                 )
                 if isinstance(b_obj, Mapping):
                     batch_objs.append(b_obj)
@@ -643,19 +696,23 @@ async def post_chat_json_async(
 
             # If some batches succeeded on primary and remaining hit retryable errors,
             # fail over only the failed batches to the next target so no panel data is lost.
-            active_provider = target.provider
-            active_model = target.model
+            active_provider = resolved_primary_target.provider
+            active_model = resolved_primary_target.model
             used_fb = idx > 0
             if failed_batches and idx < len(targets) - 1 and err != "budget_exhausted" and retryable:
                 next_target = targets[idx + 1]
+                next_has_cf = any(
+                    t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 2 :]
+                )
+                resolved_next = target_for_messages(next_target, failed_batches[0])
                 logger.warning(
                     "[LLM] provider=%s model=%s partial batch failed (%s); failing over %d batch(es) to provider=%s model=%s",
-                    target.provider,
-                    target.model,
+                    resolved_primary_target.provider,
+                    resolved_primary_target.model,
                     err,
                     len(failed_batches),
-                    next_target.provider,
-                    next_target.model,
+                    resolved_next.provider,
+                    resolved_next.model,
                 )
                 remaining_batches: list[list[dict[str, Any]]] = []
                 for fb_msgs in failed_batches:
@@ -666,6 +723,7 @@ async def post_chat_json_async(
                     )
                     remaining_batches.extend(sub_batches)
                 for rem_msgs in remaining_batches:
+                    fb_resolved = target_for_messages(next_target, rem_msgs)
                     fb_obj, fb_retryable, fb_err = await _run_target_batch_async(
                         target=next_target,
                         messages=rem_msgs,
@@ -675,11 +733,12 @@ async def post_chat_json_async(
                         repair_validator=None,
                         budget=budget,
                         http_client_cls=http_client_cls,
+                        has_cloudflare_fallback=next_has_cf,
                     )
                     if isinstance(fb_obj, Mapping):
                         batch_objs.append(fb_obj)
-                        active_provider = next_target.provider
-                        active_model = next_target.model
+                        active_provider = fb_resolved.provider
+                        active_model = fb_resolved.model
                         used_fb = True
                     else:
                         retryable = fb_retryable
@@ -749,12 +808,16 @@ def post_chat_json_sync(
     last_retryable = False
 
     for idx, target in enumerate(targets):
+        resolved_target = target_for_messages(target, messages)
+        has_cloudflare_fallback = any(
+            t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 1 :]
+        )
         headers = {
-            "Authorization": f"Bearer {target.api_key}",
+            "Authorization": f"Bearer {resolved_target.api_key}",
             "Content-Type": "application/json",
         }
-        body = build_chat_completion_body(target, messages, temperature=temperature)
-        attempts = max(0, max_retries) + 1
+        body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
+        attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
         data: Optional[dict[str, Any]] = None
         err: Optional[str] = None
         retryable = False
@@ -762,9 +825,9 @@ def post_chat_json_sync(
         for attempt in range(attempts):
             try:
                 client_factory = http_client_cls or httpx.Client
-                with client_factory(timeout=target.timeout_seconds) as client:
+                with client_factory(timeout=resolved_target.timeout_seconds) as client:
                     response = client.post(
-                        target.endpoint,
+                        resolved_target.endpoint,
                         headers=headers,
                         json=body,
                     )
@@ -786,9 +849,13 @@ def post_chat_json_sync(
                 retryable = status == 429 or status >= 500
                 if not retryable:
                     break
+                if status == 429 and resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                    break
             except httpx.TimeoutException as exc:
                 err = f"timeout:{type(exc).__name__}"
                 retryable = True
+                if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                    break
             except ValueError as exc:
                 err = f"invalid_json:{type(exc).__name__}"
                 retryable = True
@@ -812,8 +879,8 @@ def post_chat_json_sync(
                     )
                     return LLMCallResult(
                         parsed=final_obj,
-                        provider_used=target.provider,
-                        model_used=target.model,
+                        provider_used=resolved_target.provider,
+                        model_used=resolved_target.model,
                         used_fallback=(idx > 0),
                         retryable=False,
                         error=None,

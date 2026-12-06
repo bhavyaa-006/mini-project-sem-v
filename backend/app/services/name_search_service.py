@@ -113,6 +113,9 @@ class NameSearchCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+        from safescan_engines.web_lookup import clear_web_lookup_cache
+
+        clear_web_lookup_cache()
 
 
 _NAME_SEARCH_CACHE = NameSearchCache()
@@ -189,6 +192,7 @@ async def resolve_scan_photo_enrichment(
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             budget=budget,
+            use_cache=True,
         )
         if resolution is None:
             resolution = NameSearchResolution(resolution_status="not_found", match_confidence="low")
@@ -599,44 +603,54 @@ async def resolve_and_analyze_by_name(
                     extraction_path="name_search_llm_cache",
                 )
 
-    # Cache miss -> retrieve local DB + OFF/OBF + web search snippets, then run 1 grounded LLM call.
-    terms = [t for t in re.split(r"\W+", normalize_name_query(effective_query)) if len(t) >= 2]
-    local_records = _collect_local_catalog_matches(db, terms=terms, limit=4)
-    off_raw_records = await search_products_by_name(
-        effective_query,
-        category=norm_cat,
-        limit=5,
-    )
-    catalog_records = [*local_records, *[_compact_catalog_record(r) for r in off_raw_records]]
+    # Cache miss -> check raw retrieval cache (3600s TTL, maxsize=512) before running OFF/Tavily search.
+    from safescan_engines.web_lookup import get_web_lookup_cache
 
-    pre_domain = detect_domain_from_inputs(
-        category_hint=norm_cat,
-        query=effective_query,
-        catalog_records=catalog_records,
-    )
-    indian_query = is_indian_market_product(
-        brand=effective_query,
-        record={"product_name": effective_query},
-    ) or norm_cat in {"auto", "food", "cosmetic"}
-    web_queries = build_web_search_queries(
-        product_name=effective_query,
-        domain=pre_domain,
-        is_indian=indian_query,
-        include_site_scope=bool(pre_domain in {"food", "cosmetics"}),
-    )
-    max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
-    if max_tavily >= 2 and effective_query not in web_queries:
-        web_queries.append(effective_query)
+    retrieval_key = ("retrieval", norm_query, norm_cat)
+    web_cache = get_web_lookup_cache()
+    cached_retrieval = web_cache.get(retrieval_key)
+    if cached_retrieval is not None:
+        catalog_records, web_snippets = cached_retrieval
+    else:
+        terms = [t for t in re.split(r"\W+", normalize_name_query(effective_query)) if len(t) >= 2]
+        local_records = _collect_local_catalog_matches(db, terms=terms, limit=4)
+        off_raw_records = await search_products_by_name(
+            effective_query,
+            category=norm_cat,
+            limit=5,
+        )
+        catalog_records = [*local_records, *[_compact_catalog_record(r) for r in off_raw_records]]
 
-    web_snippets = await search_web_snippets(
-        web_queries,
-        tavily_api_key=settings.TAVILY_API_KEY,
-        serper_api_key=settings.SERPER_API_KEY,
-        max_results=6,
-        max_tavily_queries=max_tavily,
-    )
-    if web_snippets:
-        web_snippets = await enrich_snippets_with_full_pages(web_snippets)
+        pre_domain = detect_domain_from_inputs(
+            category_hint=norm_cat,
+            query=effective_query,
+            catalog_records=catalog_records,
+        )
+        indian_query = is_indian_market_product(
+            brand=effective_query,
+            record={"product_name": effective_query},
+        ) or norm_cat in {"auto", "food", "cosmetic"}
+        web_queries = build_web_search_queries(
+            product_name=effective_query,
+            domain=pre_domain,
+            is_indian=indian_query,
+            include_site_scope=bool(pre_domain in {"food", "cosmetics"}),
+        )
+        max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
+        if max_tavily >= 2 and effective_query not in web_queries:
+            web_queries.append(effective_query)
+
+        web_snippets = await search_web_snippets(
+            web_queries,
+            tavily_api_key=settings.TAVILY_API_KEY,
+            serper_api_key=settings.SERPER_API_KEY,
+            max_results=6,
+            max_tavily_queries=max_tavily,
+        )
+        if web_snippets:
+            web_snippets = await enrich_snippets_with_full_pages(web_snippets)
+        if catalog_records or web_snippets:
+            web_cache.set(retrieval_key, (catalog_records, web_snippets))
 
     extra_notes: list[str] = []
     if not web_snippets and catalog_records:
@@ -644,8 +658,9 @@ async def resolve_and_analyze_by_name(
             "Web search returned no results or was unavailable; analysis used retrieved catalog records."
         )
 
+    search_llm_cap = min(3, max(1, int(settings.MAX_LLM_CALLS_PER_SCAN)))
     if not catalog_records and not web_snippets:
-        logger.info("[SEARCH] step=llm_budget calls=0 cap=%d outcome=not_found", settings.MAX_LLM_CALLS_PER_SCAN)
+        logger.info("[SEARCH] step=llm_budget calls=0 cap=%d outcome=not_found", search_llm_cap)
         cache.set(
             cache_key,
             _CacheEntry(
@@ -656,7 +671,7 @@ async def resolve_and_analyze_by_name(
         )
         raise HTTPException(status_code=404, detail="No matching product found")
 
-    budget = ScanCallBudget(max_calls=settings.MAX_LLM_CALLS_PER_SCAN)
+    budget = ScanCallBudget(max_calls=search_llm_cap)
     cand_dict = candidate.model_dump() if candidate is not None else None
     resolution: Optional[NameSearchResolution] = None
     if settings.has_llm_configured:
@@ -678,6 +693,7 @@ async def resolve_and_analyze_by_name(
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             budget=budget,
+            use_cache=True,
         )
 
     logger.info(

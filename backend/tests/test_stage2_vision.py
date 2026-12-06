@@ -689,16 +689,17 @@ def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
     )
     groq_calls = [c for c in seen_calls if "api.groq.com" in c["url"]]
     cf_calls = [c for c in seen_calls if "api.cloudflare.com" in c["url"]]
-    assert len(groq_calls) == 2
+    assert len(groq_calls) == 1  # Immediate failover on first Groq HTTP 429
     assert groq_calls[0]["body"]["model"] == "qwen/qwen3.8-27b"
     assert groq_calls[0]["body"]["reasoning_effort"] == "none"
     assert groq_calls[0]["body"]["response_format"] == {"type": "json_object"}
     assert len(cf_calls) == 2
     assert cf_calls[0]["url"] == "https://api.cloudflare.com/client/v4/accounts/cf-acct-123/ai/v1/chat/completions"
-    assert cf_calls[0]["body"]["model"] == "@cf/qwen/qwen3.8-27b"
+    assert cf_calls[0]["body"]["model"] == "@cf/meta/llama-3.2-11b-vision-instruct"
+    assert cf_calls[1]["body"]["model"] == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert outcome.error is None
     assert outcome.provider_used == "cloudflare"
-    assert outcome.model_used == "@cf/qwen/qwen3.8-27b"
+    assert outcome.model_used == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     assert outcome.retried_fallback_model is True
     assert outcome.structured_extraction.product_name.value == "Herbal Tea"
     assert outcome.structured_extraction.mrp.value == "₹120.00"
@@ -982,7 +983,7 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
     assert b1["legal_metrology"]["fssai_license_number"] == "10012011000777"
     assert all("api.groq.com" in url and model == "qwen/qwen3.8-27b" for url, model in seen_models)
 
-    # 2) Groq returns HTTP 429 -> automatically fails over to Cloudflare (@cf/qwen/qwen3.8-27b)
+    # 2) Groq returns HTTP 429 -> immediately fails over to Cloudflare (@cf/meta/llama-3.2-11b-vision-instruct -> @cf/meta/llama-3.3-70b-instruct-fp8-fast)
     get_vision_cache().clear()
     image_counts.clear()
     seen_models.clear()
@@ -996,6 +997,11 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
     assert any("api.groq.com" in url for url, _ in seen_models)
     assert any(
         url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"
-        and model == "@cf/qwen/qwen3.8-27b"
+        and model == "@cf/meta/llama-3.2-11b-vision-instruct"
+        for url, model in seen_models
+    )
+    assert any(
+        url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"
+        and model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
         for url, model in seen_models
     )
