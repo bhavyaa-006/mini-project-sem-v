@@ -8,6 +8,7 @@ from safescan_engines.schemas import (
     ProductExtractionResult,
     ScoreFactor,
     ScoreStatus,
+    SearchCandidate,
     TriStateCheckStatus,
 )
 
@@ -124,6 +125,7 @@ class ProductAnalysisResponse(BaseModel):
     nutri_score: Optional[str] = None
     safety_score: Optional[float] = None
     score_status: ScoreStatus = "insufficient_data"
+    score_source: Optional[str] = None
     score_confidence: Optional[ConfidenceLevel] = None
     score_reason: Optional[str] = None
     missing_score_fields: List[str] = Field(default_factory=list)
@@ -160,14 +162,36 @@ class ProductAnalysisResponse(BaseModel):
     extraction: Optional[ProductExtractionResult] = None
     extraction_conflicts: List[ExtractionConflict] = Field(default_factory=list)
     field_sources: Dict[str, str] = Field(default_factory=dict)
+    field_confidences: Dict[str, ConfidenceLevel] = Field(default_factory=dict)
+    resolution_status: Literal["resolved", "ambiguous"] = "resolved"
+    candidates: List[SearchCandidate] = Field(default_factory=list)
+    data_source: Optional[str] = None
+    sources: List[str] = Field(default_factory=list)
+    listed_price: Optional[str] = None
+    listed_price_label: Optional[str] = None
+    is_unverified_web_result: bool = False
+    unverified_banner: Optional[str] = None
+    extraction_path: Optional[str] = None
 
     @model_validator(mode="after")
     def _sync_additive_statuses(self) -> "ProductAnalysisResponse":
-        if "score_status" not in self.model_fields_set:
+        if "score_status" not in self.model_fields_set and self.resolution_status == "resolved":
             if self.score is not None or self.safety_score is not None:
                 self.score_status = "ok"
             else:
                 self.score_status = "insufficient_data"
         if "alternatives_status" not in self.model_fields_set and self.alternatives:
             self.alternatives_status = "ok"
+        if not self.data_source and self.source:
+            self.data_source = self.source
+        elif not self.source and self.data_source:
+            self.source = self.data_source
+        if not self.sources and self.source_urls:
+            self.sources = list(self.source_urls)
+        elif not self.source_urls and self.sources:
+            self.source_urls = list(self.sources)
+        if self.listed_price and not self.listed_price_label:
+            self.listed_price_label = "listed price (unverified)"
+        if self.is_unverified_web_result and not self.unverified_banner:
+            self.unverified_banner = "unverified, from web sources"
         return self

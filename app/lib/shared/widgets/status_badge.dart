@@ -6,7 +6,16 @@ import '../../core/theme/app_sizing.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_typography.dart';
 
-enum AppStatus { safe, needsAttention, flagged, compliant, nonCompliant, informationMissing, unableToVerify }
+enum AppStatus {
+  safe,
+  needsAttention,
+  flagged,
+  compliant,
+  nonCompliant,
+  informationMissing,
+  unableToVerify,
+  needsVerification,
+}
 
 class StatusBadge extends StatelessWidget {
   const StatusBadge({required this.status, super.key});
@@ -21,6 +30,7 @@ class StatusBadge extends StatelessWidget {
     AppStatus.nonCompliant: 'Non-compliant',
     AppStatus.informationMissing: 'Information missing',
     AppStatus.unableToVerify: 'Unable to verify',
+    AppStatus.needsVerification: 'Needs Verification',
   };
 
   @override
@@ -43,10 +53,16 @@ class StatusBadge extends StatelessWidget {
       case AppStatus.unableToVerify:
         icon = Icons.help_outline;
         color = AppColors.secondaryText;
+      case AppStatus.needsVerification:
+        icon = Icons.help_outline;
+        color = AppColors.warning;
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.sm,
+        vertical: AppSpacing.xs,
+      ),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(AppRadius.pill),

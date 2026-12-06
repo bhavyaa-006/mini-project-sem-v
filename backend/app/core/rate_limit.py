@@ -37,3 +37,4 @@ class SlidingWindowUserLimiter:
 
 scan_user_limiter = SlidingWindowUserLimiter()
 alternatives_user_limiter = SlidingWindowUserLimiter()
+name_search_user_limiter = SlidingWindowUserLimiter()

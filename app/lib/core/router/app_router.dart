@@ -12,6 +12,7 @@ import '../../features/alternatives/presentation/alternatives_comparison_screen.
 import '../../features/alternatives/presentation/alternatives_screen.dart';
 import '../../features/history/presentation/history_screen.dart';
 import '../../features/result/presentation/result_screen.dart';
+import '../../features/result/data/models/scan_result.dart';
 import '../../features/scan/presentation/barcode_scanner_screen.dart';
 import '../../features/scan/presentation/label_capture_screen.dart';
 import '../../features/scan/presentation/scan_processing_screen.dart';
@@ -120,7 +121,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         pageBuilder: (context, state) => _transition(
           context,
           state,
-          ResultScreen(id: state.pathParameters['id'] ?? ''),
+          ResultScreen(
+            id: state.pathParameters['id'] ?? '',
+            initialResult: state.extra is ScanResult
+                ? state.extra! as ScanResult
+                : null,
+          ),
         ),
       ),
       GoRoute(

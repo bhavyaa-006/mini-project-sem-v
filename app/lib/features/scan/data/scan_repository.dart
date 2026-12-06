@@ -11,6 +11,11 @@ import 'label_image_helper.dart';
 
 abstract interface class ProductLookupRepository {
   Future<ScanResult?> lookupByBarcode(String barcode);
+  Future<ScanResult> analyseByName(
+    String name, {
+    String category = 'auto',
+    Map<String, dynamic>? candidate,
+  });
   Future<ScanResult> analyseLabel(String labelImagePath);
   Future<ScanResult> analyseLabels(
     List<String> labelImagePaths, {
@@ -32,6 +37,23 @@ class RealProductLookupRepository implements ProductLookupRepository {
   const RealProductLookupRepository(this._dio);
 
   final Dio _dio;
+
+  @override
+  Future<ScanResult> analyseByName(
+    String name, {
+    String category = 'auto',
+    Map<String, dynamic>? candidate,
+  }) => apiCall(() async {
+    final response = await _dio.post<Map<String, dynamic>>(
+      ApiEndpoints.analyze,
+      data: <String, dynamic>{
+        'product_name': name.trim(),
+        'category': category,
+        if (candidate != null) 'candidate': candidate,
+      },
+    );
+    return ScanResult.fromJson(response.data ?? <String, dynamic>{});
+  });
 
   @override
   Future<ScanResult?> lookupByBarcode(String barcode) => apiCall(() async {

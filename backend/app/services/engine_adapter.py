@@ -974,7 +974,30 @@ def _append_unique_declaration(text: str, label: str, value: str | None) -> str:
     return f"{text.rstrip()}\n{addition}" if text.strip() else addition
 
 
+def _product_legal_web_guard(product: Product) -> tuple[bool, bool, set[str]]:
+    """Return (is_name_search, is_pure_web, web_fields) to keep web data out of legal metrology."""
+    off_data = _read_off_data(product.off_data)
+    is_name_search = bool(off_data.get("_safescan_name_search"))
+    web_fields = {str(x) for x in _off_list(product.off_data, "_safescan_web_fields")}
+    src = _off_text(product.off_data, "_safescan_source")
+    is_pure_web = bool(off_data.get("_safescan_unverified_web")) or (
+        src == "web_search" and not off_data.get("_safescan_has_off_base")
+    )
+    return is_name_search, is_pure_web, web_fields
+
+
+def _off_verified_metadata_value(product: Product, web_fields: set[str], *keys: str) -> Optional[str]:
+    filtered_keys = tuple(k for k in keys if k not in web_fields)
+    if not filtered_keys:
+        return None
+    return _off_metadata_value(product.off_data, *filtered_keys)
+
+
 def _legal_evidence_text(raw_text: str, product: Product) -> str:
+    is_name_search, is_pure_web, web_fields = _product_legal_web_guard(product)
+    if (is_name_search or is_pure_web) and not (raw_text or "").strip():
+        return ""
+
     raw_mrp = parse_mrp(raw_text)
     raw_quantity = parse_net_quantity(raw_text)
     raw_dates = parse_dates(raw_text)
@@ -1046,22 +1069,24 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
         off_declaration_text,
         re.IGNORECASE,
     )
-    metadata_manufacturer = _off_metadata_value(
-        product.off_data,
+    metadata_manufacturer = _off_verified_metadata_value(
+        product,
+        web_fields,
         "manufacturer",
         "manufacturer_name",
         "manufactured_by",
         "manufacturing_company",
         "brand_owner",
     )
-    metadata_manufacturer_fallback = _off_metadata_value(
-        product.off_data,
+    metadata_manufacturer_fallback = _off_verified_metadata_value(
+        product,
+        web_fields,
         "manufacturing_places",
         "brands",
         "brands_tags",
     )
-    manufacturer_address = _off_metadata_value(
-        product.off_data, "manufacturer_address"
+    manufacturer_address = _off_verified_metadata_value(
+        product, web_fields, "manufacturer_address"
     )
     manufacturer_declaration = None
     if not raw_manufacturer.has_entity_declaration:
@@ -1073,14 +1098,14 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
     metadata = (
         (
             "Net quantity",
-            _off_metadata_value(product.off_data, "quantity", "product_quantity")
+            _off_verified_metadata_value(product, web_fields, "quantity", "product_quantity")
             if not raw_quantity.found and not extracted.net_quantity_text
             else None,
         ),
         (
             "MRP",
-            _off_metadata_value(
-                product.off_data, "mrp", "mrp_display", "max_retail_price"
+            _off_verified_metadata_value(
+                product, web_fields, "mrp", "mrp_display", "max_retail_price"
             )
             if not raw_mrp.found
             else None,
@@ -1088,7 +1113,7 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
         ("Manufactured by", manufacturer_declaration),
         (
             "Consumer care",
-            _off_metadata_value(product.off_data, "consumer_care", "consumer_care_details")
+            _off_verified_metadata_value(product, web_fields, "consumer_care", "consumer_care_details")
             or (off_consumer.group(0) if off_consumer else None)
             if not (
                 raw_manufacturer.consumer_care_phone
@@ -1098,23 +1123,23 @@ def _legal_evidence_text(raw_text: str, product: Product) -> str:
         ),
         (
             "Country of origin",
-            _off_metadata_value(
-                product.off_data, "country_of_origin", "origins"
+            _off_verified_metadata_value(
+                product, web_fields, "country_of_origin", "origins"
             )
             if not raw_manufacturer.country_of_origin
             else None,
         ),
         (
             "MFD",
-            _off_metadata_value(
-                product.off_data, "manufacturing_date", "manufacture_date"
+            _off_verified_metadata_value(
+                product, web_fields, "manufacturing_date", "manufacture_date"
             )
             if not raw_dates.mfg_date_raw
             else None,
         ),
         (
             "EXP",
-            _off_metadata_value(product.off_data, "expiration_date", "expiry_date")
+            _off_verified_metadata_value(product, web_fields, "expiration_date", "expiry_date")
             if not raw_dates.expiry_raw
             else None,
         ),
@@ -1619,25 +1644,31 @@ def _build_product_legal_context(
     *,
     structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> dict[str, Any]:
+    is_name_search, is_pure_web, web_fields = _product_legal_web_guard(product)
     evidence_text = _legal_evidence_text(raw_text, product)
     result = evaluate_legal_metrology(
         evidence_text,
         domain=domain,
-        product_name=_product_name(product),
+        product_name=None if (is_name_search and not (raw_text or "").strip()) else _product_name(product),
         extraction=structured_extraction,
     )
     manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
     manufacturer = parse_manufacturer_and_contact(evidence_text)
-    metadata_manufacturer = _off_metadata_value(
-        product.off_data,
+    metadata_manufacturer = _off_verified_metadata_value(
+        product,
+        web_fields,
         "manufacturer",
         "manufacturer_name",
         "manufactured_by",
         "manufacturing_company",
         "brand_owner",
     )
-    metadata_manufacturer_fallback = _off_metadata_value(
-        product.off_data, "manufacturing_places", "brands", "brands_tags"
+    metadata_manufacturer_fallback = _off_verified_metadata_value(
+        product,
+        web_fields,
+        "manufacturing_places",
+        "brands",
+        "brands_tags",
     )
     mrp = parse_mrp(evidence_text)
     labelled_mrp_matches = [
@@ -1861,7 +1892,7 @@ def _build_product_legal_context(
     off_manufacturer_name = (
         metadata_manufacturer
         or metadata_manufacturer_fallback
-        or product.brand
+        or (product.brand if not is_pure_web and not is_name_search and "brands" not in web_fields else None)
     )
     legal_values = {
         "mrp": (
@@ -1953,42 +1984,49 @@ def _build_product_legal_context(
         ):
             ef = getattr(structured_extraction, f_name, None)
             ext_field_present[f_name] = bool(ef is not None and ef.value is not None)
-    off_candidates = {
-        "mrp": _off_metadata_value(
-            product.off_data, "mrp", "mrp_display", "max_retail_price"
-        ),
-        "net_quantity": _off_metadata_value(
-            product.off_data, "quantity", "product_quantity"
-        ),
-        "manufacture_date": _off_metadata_value(
-            product.off_data, "manufacturing_date", "manufacture_date"
-        ),
-        "expiry_date": _off_metadata_value(
-            product.off_data, "expiration_date", "expiry_date"
-        ),
-        "batch_number": _off_metadata_value(
-            product.off_data, "batch_number", "lot_number"
-        ),
-        "manufacturer_name": _off_metadata_value(
-            product.off_data,
-            "manufacturer",
-            "manufactured_by",
-            "manufacturing_company",
-            "brand_owner",
-            "manufacturing_places",
-            "brands",
-            "brands_tags",
-        )
-        or product.brand,
-        "manufacturer_address": off_manufacturer_address,
-        "country_of_origin": off_country,
-        "consumer_care_details": off_consumer_care
-        or (off_consumer_match.group(0) if off_consumer_match else None),
-        "fssai_license_number": _off_metadata_value(
-            product.off_data, "fssai_license_number"
-        )
-        or off_license_value,
-    }
+    if (is_name_search or is_pure_web) and not (raw_text or "").strip():
+        off_candidates = {}
+    else:
+        off_candidates = {
+            "mrp": _off_verified_metadata_value(
+                product, web_fields, "mrp", "mrp_display", "max_retail_price"
+            ),
+            "net_quantity": _off_verified_metadata_value(
+                product, web_fields, "quantity", "product_quantity"
+            ),
+            "manufacture_date": _off_verified_metadata_value(
+                product, web_fields, "manufacturing_date", "manufacture_date"
+            ),
+            "expiry_date": _off_verified_metadata_value(
+                product, web_fields, "expiration_date", "expiry_date"
+            ),
+            "batch_number": _off_verified_metadata_value(
+                product, web_fields, "batch_number", "lot_number"
+            ),
+            "manufacturer_name": _off_verified_metadata_value(
+                product,
+                web_fields,
+                "manufacturer",
+                "manufactured_by",
+                "manufacturing_company",
+                "brand_owner",
+                "manufacturing_places",
+                "brands",
+                "brands_tags",
+            )
+            or (None if "brands" in web_fields else product.brand),
+            "manufacturer_address": None if "manufacturer_address" in web_fields else off_manufacturer_address,
+            "country_of_origin": None if ("country_of_origin" in web_fields or "origins" in web_fields) else off_country,
+            "consumer_care_details": (
+                None
+                if ("consumer_care" in web_fields or "consumer_care_details" in web_fields)
+                else (off_consumer_care or (off_consumer_match.group(0) if off_consumer_match else None))
+            ),
+            "fssai_license_number": _off_verified_metadata_value(
+                product, web_fields, "fssai_license_number"
+            )
+            or off_license_value,
+        }
     ocr_field_present = {
         "mrp": ocr_mrp.found or ext_field_present.get("mrp", False),
         "net_quantity": ocr_quantity.found or ext_field_present.get("net_quantity", False),
@@ -2108,6 +2146,34 @@ def _build_product_legal_context(
         if field not in off_verified_fields
     ]
     field_confidences, field_sources = _structured_confidences_and_sources(structured_extraction)
+    if (is_name_search or is_pure_web) and not (raw_text or "").strip():
+        legal_values = {k: None for k in legal_values}
+        verified_fields = []
+        off_verified_fields = {}
+        for k in list(display_fields.keys()):
+            label = display_fields[k]
+            field_statuses[label] = "missing"
+        for idx, chk in enumerate(checks):
+            checks[idx] = chk.model_copy(
+                update={
+                    "status": "insufficient_data",
+                    "check_status": "insufficient_data",
+                    "extracted_value": None,
+                    "source": "web_search" if is_pure_web else None,
+                    "reason": "Label declarations (MRP, dates, batch number, manufacturer details) are only verifiable from a photo of the pack.",
+                }
+            )
+        filtered_missing = list(display_fields.keys())
+        notes = [
+            "Label declarations (MRP, dates, batch number, manufacturer details) are only verifiable from a photo of the pack."
+        ]
+    elif is_pure_web or web_fields:
+        for wf in web_fields:
+            if wf in legal_values and wf in ("mrp", "manufacturer_name", "manufacturer_address", "manufacture_date", "expiry_date", "batch_number", "country_of_origin", "consumer_care_details", "fssai_license_number"):
+                legal_values[wf] = None
+        if "listed_price" in web_fields or is_pure_web:
+            legal_values["mrp"] = legal_values["mrp"] if (raw_text or "").strip() and parse_mrp(raw_text).found else None
+
     return {
         "result": result,
         "legal_values": legal_values,
@@ -2123,6 +2189,7 @@ def _build_product_legal_context(
         "compliance_score": compliance_score,
         "country_check": country_check,
         "notes": notes,
+        "is_name_search": is_name_search,
     }
 
 
@@ -2225,7 +2292,9 @@ def _legal_metrology(
                 [
                     "Barcode lookup — scan back-of-pack label photo to verify printed MRP, batch, and expiry date"
                 ]
-                if not raw_text.strip() and structured_extraction is None
+                if not raw_text.strip()
+                and structured_extraction is None
+                and not ctx.get("is_name_search")
                 else []
             )
         ),
@@ -2833,6 +2902,26 @@ def _apply_structured_extraction_fields(
                 if check.source:
                     field_sources[check.field] = check.source
 
+    field_confidences: dict[str, ConfidenceLevel] = dict(response.field_confidences or {})
+    for attr_name in (
+        "product_name",
+        "brand",
+        "category",
+        "sub_category",
+        "variant",
+        "ingredients",
+        "nutrition_per_100g",
+        "nutrition_per_serving",
+        "serving_size",
+        "allergens",
+        "net_quantity",
+        "barcode",
+        "veg_non_veg_mark",
+    ):
+        ef = getattr(structured, attr_name, None)
+        if ef is not None and ef.value is not None and ef.confidence in {"high", "medium", "low"}:
+            field_confidences.setdefault(attr_name, ef.confidence)
+
     return response.model_copy(
         update={
             "barcode": response.barcode or structured.barcode.value,
@@ -2851,6 +2940,7 @@ def _apply_structured_extraction_fields(
             "extraction": structured,
             "extraction_conflicts": list(structured.conflicts),
             "field_sources": field_sources,
+            "field_confidences": field_confidences,
         }
     )
 
@@ -3346,6 +3436,7 @@ class EngineAdapter:
 
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
+            extraction_path="label_ocr",
             id=None,
             barcode=structured_extraction.barcode.value if structured_extraction else None,
             name=vision.product_name if vision is not None else None,
@@ -3669,6 +3760,21 @@ class EngineAdapter:
             has_vision=vision_input is not None,
             fvl_resolution=fvl_resolution,
         )
+        web_score_fields = {
+            str(value)
+            for value in _off_list(product.off_data, "_safescan_web_fields")
+        }
+        web_score_inputs = bool(
+            (ingredient_list and web_score_fields.intersection({"ingredients", "ingredients_text"}))
+            or (nutrition_facts and web_score_fields.intersection({"nutriments", "nutrition_per_100g"}))
+        )
+        score_source = "web_enriched" if web_score_inputs else None
+        if web_score_inputs:
+            assumption = "Required nutrition or ingredients include unverified web data."
+            if assumption not in score_assumptions:
+                score_assumptions.append(assumption)
+            if score_confidence == "high":
+                score_confidence = "medium"
 
         effective_health = health
         if score_available and effective_score is not None and effective_score >= 75:
@@ -3719,8 +3825,32 @@ class EngineAdapter:
             if legal_metrology.product_expired and legal_metrology.expiry_warning
             else []
         )
+        off_data_map = _read_off_data(product.off_data)
+        off_sources_map = off_data_map.get("_safescan_field_sources")
+        off_conf_map = off_data_map.get("_safescan_field_confidences")
+        merged_field_sources = {
+            **(off_sources_map if isinstance(off_sources_map, Mapping) else {}),
+            **(legal_metrology.field_sources or {}),
+        }
+        merged_field_confidences = {
+            **{
+                k: v
+                for k, v in (off_conf_map.items() if isinstance(off_conf_map, Mapping) else ())
+                if v in {"high", "medium", "low"}
+            },
+            **(legal_metrology.field_confidences or {}),
+        }
+        listed_price_val = _off_text(product.off_data, "listed_price", "_safescan_listed_price")
+        is_unverified_web = bool(
+            off_data_map.get("_safescan_unverified_web")
+            or off_data_map.get("_safescan_name_search")
+            or _off_text(product.off_data, "_safescan_source") == "web_search"
+        )
+        source_val = _off_text(product.off_data, "_safescan_source")
+        source_urls_val = _off_list(product.off_data, "_safescan_source_urls")
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
+            extraction_path="barcode_analysis",
             id=str(product.id),
             barcode=product.barcode,
             name=_product_name(product),
@@ -3734,6 +3864,7 @@ class EngineAdapter:
             nutri_score=effective_nutri_score,
             safety_score=round(safety_score, 1) if safety_score is not None else None,
             score_status=score_status,
+            score_source=score_source,
             score_confidence=score_confidence,
             score_reason=score_reason,
             missing_score_fields=missing_score_fields,
@@ -3760,8 +3891,16 @@ class EngineAdapter:
             categories_tags=_off_list(product.off_data, "categories_tags"),
             labels_tags=_off_list(product.off_data, "labels_tags"),
             nova_group=_off_int(product.off_data, "nova_group"),
-            source=_off_text(product.off_data, "_safescan_source"),
-            source_urls=_off_list(product.off_data, "_safescan_source_urls"),
+            source=source_val,
+            data_source=source_val,
+            source_urls=source_urls_val,
+            sources=source_urls_val,
+            field_sources=merged_field_sources,
+            field_confidences=merged_field_confidences,
+            listed_price=listed_price_val,
+            listed_price_label="listed price (unverified)" if listed_price_val else None,
+            is_unverified_web_result=is_unverified_web,
+            unverified_banner="unverified, from web sources" if is_unverified_web else None,
         )
         return _apply_structured_extraction_fields(resp, structured_extraction, product)
 

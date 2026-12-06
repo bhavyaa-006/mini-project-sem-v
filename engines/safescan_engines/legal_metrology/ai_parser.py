@@ -1110,6 +1110,7 @@ async def _post_openrouter_json_with_retry_async(
     require_provider_params: bool,
     repair_validator=None,
     budget: Optional[ScanCallBudget] = None,
+    http_client_cls: Any = None,
 ) -> tuple[Optional[Any], bool, Optional[str]]:
     """Call OpenRouter chat completions with exponential backoff on 429/5xx, parameter fallback, and 1 JSON repair retry."""
     headers = {
@@ -1130,8 +1131,10 @@ async def _post_openrouter_json_with_retry_async(
             body["provider"] = {"require_parameters": True}
         return body
 
-    async def _send_once(msgs: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
-        attempts = max(0, max_retries) + 1
+    async def _send_once(
+        msgs: list[dict[str, Any]], *, retry_count: Optional[int] = None
+    ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+        attempts = max(0, max_retries if retry_count is None else retry_count) + 1
         last_error: Optional[str] = None
         last_retryable = False
         use_provider_params = require_provider_params
@@ -1142,7 +1145,8 @@ async def _post_openrouter_json_with_retry_async(
             if budget is not None and not budget.try_consume():
                 return None, False, "budget_exhausted"
             try:
-                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                client_factory = http_client_cls or httpx.AsyncClient
+                async with client_factory(timeout=timeout_seconds) as client:
                     response = await client.post(
                         endpoint,
                         headers=headers,
@@ -1211,7 +1215,9 @@ async def _post_openrouter_json_with_retry_async(
                 "content": build_json_repair_user_prompt(raw_content, str(first_exc)),
             },
         ]
-        repair_data, rep_retryable, rep_err = await _send_once(repair_msgs)
+        # JSON repair is a single bounded retry. Transient retries belong to the
+        # original extraction call and must not multiply repair calls.
+        repair_data, rep_retryable, rep_err = await _send_once(repair_msgs, retry_count=0)
         if repair_data is None:
             return None, True, rep_err or f"schema_validation:{first_exc}"
         repair_content = _extract_message_text(repair_data)

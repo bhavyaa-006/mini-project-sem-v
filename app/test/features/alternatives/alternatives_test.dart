@@ -43,7 +43,7 @@ void main() {
       food.every((item) => item.product.category == ProductCategory.food),
       isTrue,
     );
-    expect(food.every((item) => item.safetyScore >= 90), isTrue);
+    expect(food.every((item) => item.safetyScore! >= 90), isTrue);
 
     expect(
       filterAlternatives(
@@ -57,7 +57,7 @@ void main() {
       items,
       const AlternativeFilters(sort: AlternativeSort.scoreAsc),
     );
-    expect(ascending.first.safetyScore <= ascending.last.safetyScore, isTrue);
+    expect(ascending.first.safetyScore! <= ascending.last.safetyScore!, isTrue);
   });
 
   test(

@@ -225,24 +225,26 @@ def merge_product_records(
     if existing_nutriments or incoming_nutriments:
         merged["nutriments"] = {**incoming_nutriments, **existing_nutriments}
 
-    # Merge provenance URL lists cleanly.
-    existing_urls = existing.get("_safescan_source_urls")
-    incoming_urls = incoming.get("_safescan_source_urls")
-    if isinstance(existing_urls, list) or isinstance(incoming_urls, list):
-        merged["_safescan_source_urls"] = list(
-            dict.fromkeys(
-                [
-                    *(existing_urls if isinstance(existing_urls, list) else []),
-                    *(incoming_urls if isinstance(incoming_urls, list) else []),
-                ]
+    # Merge provenance URL & web-field lists cleanly.
+    for list_key in ("_safescan_source_urls", "_safescan_web_fields"):
+        existing_list = existing.get(list_key)
+        incoming_list = incoming.get(list_key)
+        if isinstance(existing_list, list) or isinstance(incoming_list, list):
+            merged[list_key] = list(
+                dict.fromkeys(
+                    [
+                        *(existing_list if isinstance(existing_list, list) else []),
+                        *(incoming_list if isinstance(incoming_list, list) else []),
+                    ]
+                )
             )
-        )
 
     skip_keys = {
         "ingredients_text",
         "ingredients_text_en",
         "nutriments",
         "_safescan_source_urls",
+        "_safescan_web_fields",
         "_safescan_source",
     }
     for key, value in incoming.items():

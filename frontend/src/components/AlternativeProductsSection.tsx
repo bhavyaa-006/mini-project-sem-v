@@ -5,14 +5,18 @@ import { Sparkles, ArrowRight, Check } from 'lucide-react';
 interface AlternativeProductsSectionProps {
   alternatives: AlternativeProduct[];
   category?: 'food' | 'cosmetic';
+  status?: 'ok' | 'insufficient_data' | 'none_found';
+  reason?: string;
 }
 
 export const AlternativeProductsSection: React.FC<AlternativeProductsSectionProps> = ({
   alternatives,
   category = 'food',
+  status = 'insufficient_data',
+  reason,
 }) => {
   if (!alternatives || alternatives.length === 0) {
-    return null;
+    return <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-4 text-sm text-neutral-700"><strong>{status === 'none_found' ? 'No alternatives found' : 'Insufficient data for alternatives'}</strong>{reason && <p className="mt-1 text-xs">{reason}</p>}</div>;
   }
 
   return (
@@ -32,7 +36,7 @@ export const AlternativeProductsSection: React.FC<AlternativeProductsSectionProp
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {alternatives.map((alt) => {
-          const scoreColor = RATING_COLORS[alt.ratingTier] || '#27AE60';
+          const scoreColor = alt.ratingTier ? RATING_COLORS[alt.ratingTier] : '#9CA3AF';
 
           return (
             <div
@@ -74,10 +78,19 @@ export const AlternativeProductsSection: React.FC<AlternativeProductsSectionProp
                       borderColor: scoreColor,
                     }}
                   >
-                    <span>{alt.score}</span>
-                    <span className="text-[9px] font-medium opacity-90 leading-none">/ 100</span>
+                    <span>{alt.score ?? '—'}</span>
+                    <span className="text-[9px] font-medium opacity-90 leading-none">{alt.score === null ? 'No score' : '/ 100'}</span>
                   </div>
                 </div>
+                {((alt.whyBetter?.length ?? 0) > 0 || (alt.tradeOffs?.length ?? 0) > 0 || (alt.unverifiedFields?.length ?? 0) > 0 || alt.pricePerUnit != null) && <div className="mt-3 space-y-1 text-xs text-neutral-600">
+                  {(alt.whyBetter ?? []).map((item) => <p key={`why-${item}`}>Why better: {item}</p>)}
+                  {(alt.tradeOffs ?? []).map((item) => <p key={`trade-${item}`}>Trade-off: {item}</p>)}
+                  {(alt.unverifiedFields ?? []).length > 0 && <p>Unverified: {alt.unverifiedFields?.join(', ')}</p>}
+                  {alt.pricePerUnit != null && <p>Price per unit: {alt.pricePerUnit} {alt.priceUnit ?? ''}</p>}
+                  {alt.subCategory && <p>Sub-category: {alt.subCategory}</p>}
+                  {alt.dataSource && <p>Source: {alt.dataSource}</p>}
+                  {alt.complianceStatus && <p>Compliance: {alt.complianceStatus.replace('_', ' ')}</p>}
+                </div>}
 
                 {/* Highlight Reason Badge */}
                 <div className="p-2.5 rounded-xl bg-white border border-neutral-200/70 text-xs text-neutral-700 leading-relaxed flex items-start gap-2">

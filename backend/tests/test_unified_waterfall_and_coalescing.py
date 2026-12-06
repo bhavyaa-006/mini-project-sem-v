@@ -111,6 +111,9 @@ def test_web_lookup_ddgs_fallback_and_confidence_guard(monkeypatch):
     fake_ddgs_mod = ModuleType("ddgs")
 
     class FakeDDGS:
+        def __init__(self, *, timeout: float):
+            assert timeout > 0
+
         def __enter__(self):
             return self
 
@@ -851,8 +854,12 @@ def test_partial_off_hit_triggers_web_enrichment_and_returns_complete_scored_pay
         "Sugar",
         "Salt",
     ]
-    assert body["legal_metrology"]["mrp"] is not None
-    assert body["legal_metrology"]["net_quantity"] is not None
-    assert body["legal_metrology"]["manufacturer_name"] == "PepsiCo India Holdings Pvt Ltd"
+    # Web price must appear strictly as listed_price (unverified), NEVER feeding legal_metrology.mrp!
+    assert body["listed_price"] == "₹20.00"
+    assert body["listed_price_label"] == "listed price (unverified)"
+    assert body["is_unverified_web_result"] is True
+    assert body["unverified_banner"] == "unverified, from web sources"
+    assert body["legal_metrology"]["mrp"] is None
+    assert body["legal_metrology"]["manufacturer_name"] is None
     assert body["source"] == "web_search"
     assert body["source_urls"] == ["https://www.bigbasket.com/pd/lays-magic-masala-50g"]

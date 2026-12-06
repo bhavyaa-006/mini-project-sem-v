@@ -124,7 +124,7 @@ def test_robots_check_allows_and_blocks(monkeypatch):
         def set_url(self, url):
             pass
 
-        def read(self):
+        def parse(self, lines):
             pass
 
         def can_fetch(self, user_agent, url):
@@ -132,7 +132,28 @@ def test_robots_check_allows_and_blocks(monkeypatch):
 
     from safescan_engines.data_sources import robots_check
 
-    monkeypatch.setattr(robots_check, "RobotFileParser", lambda url: MockParser())
+    class MockResponse:
+        text = "User-agent: *\\nAllow: /"
+
+        def raise_for_status(self):
+            pass
+
+    class MockClient:
+        def __init__(self, *, timeout):
+            assert timeout > 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            assert url.endswith("/robots.txt")
+            return MockResponse()
+
+    monkeypatch.setattr(robots_check, "RobotFileParser", lambda: MockParser())
+    monkeypatch.setattr(robots_check.httpx, "Client", MockClient)
     robots_check._robots_cache.clear()
     assert can_fetch_url("https://example.test/public") is True
     assert can_fetch_url("https://example.test/private/item") is False

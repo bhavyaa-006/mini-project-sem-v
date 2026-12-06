@@ -2,9 +2,9 @@ import React from 'react';
 import { type RatingTier, RATING_COLORS, getRatingLabel, getRatingTier } from '../types/api';
 
 interface ScoreGaugeProps {
-  score: number;
-  tier?: RatingTier;
-  label?: string;
+  score: number | null;
+  tier?: RatingTier | null;
+  label?: string | null;
   nutriScore?: 'A' | 'B' | 'C' | 'D' | 'E';
   size?: 'sm' | 'md' | 'lg';
   showNutriScore?: boolean;
@@ -18,16 +18,16 @@ export const ScoreGauge: React.FC<ScoreGaugeProps> = ({
   size = 'md',
   showNutriScore = true,
 }) => {
-  const tier = propTier || getRatingTier(score);
-  const label = propLabel || getRatingLabel(tier);
-  const color = RATING_COLORS[tier];
+  const tier = propTier ?? (score === null ? null : getRatingTier(score));
+  const label = propLabel || (tier ? getRatingLabel(tier) : 'Insufficient data');
+  const color = tier ? RATING_COLORS[tier] : '#9CA3AF';
 
   // SVG circular gauge calculations
   const dimensions = size === 'lg' ? 140 : size === 'md' ? 110 : 80;
   const strokeWidth = size === 'lg' ? 10 : size === 'md' ? 8 : 6;
   const radius = (dimensions - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (score / 100) * circumference;
+  const strokeDashoffset = circumference - ((score ?? 0) / 100) * circumference;
 
   return (
     <div className="flex flex-col items-center text-center">
@@ -73,10 +73,10 @@ export const ScoreGauge: React.FC<ScoreGaugeProps> = ({
             }`}
             style={{ color }}
           >
-            {score}
+            {score ?? '—'}
           </span>
           <span className="text-[10px] uppercase font-bold text-neutral-400 mt-0.5">
-            / 100
+            {score === null ? 'Insufficient data' : '/ 100'}
           </span>
         </div>
       </div>

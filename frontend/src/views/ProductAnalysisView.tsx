@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import type { ProductAnalysis, UserProfile } from '../types/api';
 import {
   getProductAnalysis,
+  analyzePackageImage,
   downloadAuditReport,
   getUserProfile,
   isAuthenticated,
@@ -94,6 +95,9 @@ export const ProductAnalysisView: React.FC = () => {
   const [hasSearched, setHasSearched] = useState(false);
   const [notFound, setNotFound] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const [ambiguousCandidates, setAmbiguousCandidates] = useState<NonNullable<ProductAnalysis['candidates']>>([]);
+  const [uploadError, setUploadError] = useState<{ reason: string; guidance: string; canRetake: boolean } | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
 
   // General interaction state
   const [bookmarked, setBookmarked] = useState(false);
@@ -133,7 +137,7 @@ export const ProductAnalysisView: React.FC = () => {
   // Search submission
   // -------------------------------------------------------------------------
 
-  const handleSearch = async (overrideQuery?: string, overrideCategory?: CategoryFilter) => {
+  const handleSearch = async (overrideQuery?: string, overrideCategory?: CategoryFilter, candidate?: NonNullable<ProductAnalysis['candidates']>[number]) => {
     const query = (overrideQuery ?? searchInput).trim();
     const cat = overrideCategory ?? categoryFilter;
 
@@ -151,22 +155,32 @@ export const ProductAnalysisView: React.FC = () => {
     setSearchError(null);
     setNotFound(false);
     setNetworkError(null);
+    setAmbiguousCandidates([]);
     setIsSearching(true);
     setHasSearched(true);
 
     const apiCategory = cat === 'all' ? 'auto' : cat;
 
     try {
-      const result = await getProductAnalysis(query, apiCategory);
+      const result = await getProductAnalysis(query, apiCategory, candidate);
+      if (result.resolutionStatus === 'ambiguous') {
+        setCurrentProduct(null);
+        setAmbiguousCandidates(result.candidates ?? []);
+        return;
+      }
       setCurrentProduct(result);
       notify(`Loaded analysis for "${result.name}"`);
     } catch (err: unknown) {
       const axiosErr = err as {
-        response?: { status?: number; data?: { detail?: string } };
+        response?: { status?: number; data?: { detail?: string; code?: string; reason?: string; guidance?: string } };
         code?: string;
       };
-      if (axiosErr?.response?.status === 404) {
+      if (axiosErr?.response?.status === 404 && axiosErr?.response?.data?.code === 'not_found') {
         setNotFound(true);
+      } else if (axiosErr?.response?.status === 429) {
+        setNetworkError('Too many searches. Please wait a minute and try again.');
+      } else if (axiosErr?.response?.status === 422 && /^\d+$/.test(query) && !/^\d{8,14}$/.test(query)) {
+        setSearchError('Barcode must contain 8 to 14 digits.');
       } else if (axiosErr?.response?.status === 401) {
         setSearchError('Session expired. Please sign in again.');
       } else if (axiosErr?.code === 'ECONNABORTED' || !axiosErr?.response) {
@@ -183,6 +197,28 @@ export const ProductAnalysisView: React.FC = () => {
     } finally {
       setIsSearching(false);
     }
+  };
+
+  const handlePhotoUpload = async (file?: File) => {
+    if (!file) return;
+    if (!isAuthenticated()) { setUploadError({ reason: 'Sign in to inspect a package photo.', guidance: '', canRetake: false }); return; }
+    setIsSearching(true); setUploadError(null); setSearchError(null);
+    try {
+      const result = await analyzePackageImage(file, { category: categoryFilter === 'all' ? 'auto' : categoryFilter });
+      setCurrentProduct(result); setHasSearched(true);
+    } catch (err: unknown) {
+      const response = (err as { response?: { status?: number; data?: { code?: string; detail?: string; reason?: string; guidance?: string } } }).response;
+      if (response?.status === 422 && response.data?.code === 'retake_photo') {
+        const reason = response.data.reason ?? response.data.detail ?? 'unreadable';
+        setUploadError({ reason, guidance: response.data.guidance ?? 'Retake a clear, well-lit photo with the full label visible.', canRetake: true });
+      } else if (response?.status === 429) {
+        setUploadError({ reason: 'Too many uploads. Please wait a minute and try again.', guidance: '', canRetake: false });
+      } else if (response?.status === 422) {
+        setUploadError({ reason: response.data?.detail ?? 'The photo could not be processed.', guidance: '', canRetake: true });
+      } else {
+        setUploadError({ reason: response?.data?.detail ?? 'Photo upload failed. Please try again.', guidance: '', canRetake: true });
+      }
+    } finally { setIsSearching(false); }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -386,6 +422,12 @@ export const ProductAnalysisView: React.FC = () => {
                   </button>
                 </form>
 
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <input ref={uploadInputRef} type="file" accept="image/*" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; event.currentTarget.value = ''; void handlePhotoUpload(file); }} />
+                  <button type="button" disabled={isSearching} onClick={() => uploadInputRef.current?.click()} className="rounded-xl border border-neutral-200 bg-[#F9FAF8] px-3 py-2 font-semibold text-neutral-700 disabled:opacity-50">Upload label photo</button>
+                  {uploadError && <div role="alert" className="flex flex-wrap items-center gap-2 text-rose-800"><span><strong>{uploadError.reason}</strong>{uploadError.guidance && ` — ${uploadError.guidance}`}</span>{uploadError.canRetake && <button type="button" onClick={() => uploadInputRef.current?.click()} className="underline font-bold">Retake photo</button>}</div>}
+                </div>
+
                 {/* Validation error */}
                 {searchError && (
                   <p className="text-xs text-rose-600 font-medium flex items-center gap-1.5 animate-in fade-in">
@@ -459,6 +501,8 @@ export const ProductAnalysisView: React.FC = () => {
         </div>
       )}
 
+      {!isSearching && ambiguousCandidates.length > 0 && <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 rounded-2xl border border-amber-200 bg-amber-50 p-5"><h2 className="font-bold text-amber-950">Did you mean?</h2><div className="mt-3 grid gap-2">{ambiguousCandidates.map((candidate, index) => <button key={`${candidate.name}-${index}`} type="button" onClick={() => handleSearch(searchInput, categoryFilter, candidate)} className="rounded-xl border border-amber-200 bg-white p-3 text-left text-sm hover:border-emerald-400"><strong>{candidate.name}</strong>{[candidate.brand, candidate.variant, candidate.size].filter(Boolean).join(' · ') && <span className="ml-2 text-neutral-600">{[candidate.brand, candidate.variant, candidate.size].filter(Boolean).join(' · ')}</span>}</button>)}</div></section>}
+
       {/* ------------------------------------------------------------------ */}
       {/* SEARCHING SKELETON                                                   */}
       {/* ------------------------------------------------------------------ */}
@@ -515,6 +559,7 @@ export const ProductAnalysisView: React.FC = () => {
       {/* ------------------------------------------------------------------ */}
       {!isSearching && !notFound && !networkError && currentProduct && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+          {(currentProduct.isUnverifiedWebResult || Object.values(currentProduct.fieldSources ?? {}).some((source) => ['web_search', 'off'].includes(source.toLowerCase()))) && <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"><strong>Unverified, from web sources</strong>{currentProduct.listedPrice && <p className="mt-1">Listed price (unverified): {currentProduct.listedPrice}</p>}{(currentProduct.sources ?? []).length > 0 && <div className="mt-2">Sources: {(currentProduct.sources ?? []).map((url) => <a key={url} href={url} target="_blank" rel="noopener noreferrer" className="mr-3 underline">{(() => { try { return new URL(url).hostname; } catch { return url; } })()}</a>)}</div>}</div>}
           {/* Personalized allergen alert banner */}
           {personalAlerts.length > 0 && (
             <div className="rounded-2xl bg-rose-50 border-2 border-rose-300 p-4 sm:p-5 text-rose-950 shadow-xs animate-in slide-in-from-top-2 duration-300">
@@ -668,6 +713,8 @@ export const ProductAnalysisView: React.FC = () => {
                     nutriScore={currentProduct.nutriScore}
                     size="lg"
                   />
+                  {(currentProduct.scoreStatus ?? (currentProduct.score === null ? 'insufficient_data' : 'ok')) === 'insufficient_data' && <div className="mt-3 w-full rounded-xl bg-amber-50 p-3 text-left text-xs text-amber-950"><strong>Insufficient data</strong><p>{currentProduct.scoreReason ?? 'Required information is not available.'}</p>{(currentProduct.missingScoreFields ?? []).length > 0 && <p className="mt-1">Missing: {(currentProduct.missingScoreFields ?? []).join(', ')}</p>}</div>}
+                  <div className="mt-3 w-full text-left text-xs text-neutral-600"><p>Status: {currentProduct.scoreStatus ?? 'insufficient_data'} · Confidence: {currentProduct.scoreConfidence ?? 'not available'} · Source: {currentProduct.scoreSource === 'web_enriched' ? 'Based on web-sourced data' : currentProduct.scoreSource ?? 'not available'}</p>{(currentProduct.scoreAssumptions ?? []).map((item) => <p key={item}>Assumption: {item}</p>)}{(currentProduct.scoreFactors ?? []).map((factor, index) => <p key={`${factor.factor}-${index}`}>{factor.factor} ({factor.impact}): {factor.detail}{factor.points != null && ` · ${factor.points} points`}{factor.source && ` · ${factor.source}`}</p>)}</div>
                 </div>
 
                 <p className="mt-4 text-xs text-neutral-600 leading-relaxed bg-[#F9FAF8] p-3.5 rounded-2xl border border-neutral-200/60 text-left">
@@ -695,7 +742,7 @@ export const ProductAnalysisView: React.FC = () => {
                 </div>
                 <div className="flex items-center justify-between text-neutral-600">
                   <span className="font-semibold">Data Confidence:</span>
-                  <span className="font-bold text-[#1E8449]">99.4% Verified</span>
+                  <span className="font-bold text-neutral-700">{currentProduct.scoreConfidence ?? 'Not available'}</span>
                 </div>
               </div>
             </div>
@@ -726,6 +773,7 @@ export const ProductAnalysisView: React.FC = () => {
                     <p className="text-xs text-neutral-600 leading-relaxed bg-[#F9FAF8] p-3 rounded-xl border border-neutral-200/60 font-mono">
                       {currentProduct.ingredientsText}
                     </p>
+                    {currentProduct.fieldSources?.ingredients_text && <span className="mt-1 inline-block text-[10px] font-semibold text-amber-700">from {currentProduct.fieldSources.ingredients_text}</span>}
                   </div>
                 )}
               </section>
@@ -734,6 +782,8 @@ export const ProductAnalysisView: React.FC = () => {
                 <AlternativeProductsSection
                   alternatives={currentProduct.alternatives}
                   category={currentProduct.category}
+                  status={currentProduct.alternativesStatus}
+                  reason={currentProduct.alternativesReason}
                 />
               </section>
             </div>

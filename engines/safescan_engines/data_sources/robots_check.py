@@ -1,6 +1,8 @@
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
 
+import httpx
+
 from safescan_engines.config import settings
 
 
@@ -14,9 +16,13 @@ def can_fetch_url(url: str, user_agent: str = settings.off_user_agent) -> bool:
     origin = f"{parsed.scheme}://{parsed.netloc}"
     robots = _robots_cache.get(origin)
     if robots is None:
-        robots = RobotFileParser(f"{origin}/robots.txt")
+        robots = RobotFileParser()
+        robots.set_url(f"{origin}/robots.txt")
         try:
-            robots.read()
+            with httpx.Client(timeout=settings.http_timeout_seconds) as client:
+                response = client.get(f"{origin}/robots.txt")
+                response.raise_for_status()
+            robots.parse(response.text.splitlines())
         except Exception:
             _robots_cache[origin] = robots
             return False

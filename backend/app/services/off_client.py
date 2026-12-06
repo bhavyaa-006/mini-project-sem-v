@@ -124,6 +124,7 @@ def _combine_waterfall_candidates(
     merged[SOURCE_KEY] = primary_source
     merged["product_type"] = resolved_type
     merged[INFERRED_CATEGORY_KEY] = to_internal_category(resolved_type) or "food"
+    merged["_safescan_has_off_base"] = True
     return merged
 
 
@@ -353,3 +354,69 @@ async def search_products_by_category(
                 _SEARCH_CACHE.pop(oldest_key, None)
             _SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in capped])
     return capped
+
+
+async def search_products_by_name(
+    query: str,
+    *,
+    category: str = "auto",
+    limit: int = 5,
+    timeout_seconds: float = 3.0,
+) -> list[dict]:
+    """Query OFF (and/or OBF+OPF) /api/v2/search by product name with clean timeouts."""
+    cleaned = str(query or "").strip()
+    if not cleaned:
+        return []
+    capped_limit = max(1, min(int(limit), 12))
+    norm_cat = normalize_category_value(category) or "auto"
+    if norm_cat == "food":
+        targets = [(OFF_SEARCH_URL, "off", "https://world.openfoodfacts.org/product")]
+    elif norm_cat == "cosmetic":
+        targets = [
+            (OBF_SEARCH_URL, "obf", "https://world.openbeautyfacts.org/product"),
+            (OPF_SEARCH_URL, "opf", "https://world.openproductsfacts.org/product"),
+        ]
+    else:
+        targets = [
+            (OFF_SEARCH_URL, "off", "https://world.openfoodfacts.org/product"),
+            (OBF_SEARCH_URL, "obf", "https://world.openbeautyfacts.org/product"),
+        ]
+
+    results: list[dict] = []
+    seen_codes: set[str] = set()
+    try:
+        async with httpx.AsyncClient(timeout=timeout_seconds, headers=HEADERS) as client:
+            for url, src, prod_base in targets:
+                try:
+                    resp = await client.get(
+                        url,
+                        params={
+                            "search_terms": cleaned,
+                            "page_size": capped_limit,
+                            "fields": _SEARCH_FIELDS,
+                        },
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                    products = data.get("products") if isinstance(data, dict) else None
+                    if not isinstance(products, list):
+                        continue
+                    for item in products:
+                        if not isinstance(item, dict):
+                            continue
+                        code = str(item.get("code") or "").strip()
+                        if code and code in seen_codes:
+                            continue
+                        if code:
+                            seen_codes.add(code)
+                        enriched = dict(item)
+                        enriched.setdefault(SOURCE_KEY, src)
+                        if code and not enriched.get("url"):
+                            enriched["url"] = f"{prod_base}/{code}"
+                        results.append(enriched)
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    return results[:capped_limit]

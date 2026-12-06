@@ -75,6 +75,12 @@ class Settings(BaseSettings):
     ALTERNATIVES_MAX_RESULTS: int = 3
     HISTORY_DEFAULT_LIMIT: int = 20
     HISTORY_MAX_LIMIT: int = 100
+    NAME_SEARCH_CACHE_TTL_SECONDS: int = 1800
+    NAME_SEARCH_NEGATIVE_CACHE_TTL_SECONDS: int = 300
+    NAME_SEARCH_CACHE_MAX_SIZE: int = 256
+    NAME_SEARCH_USER_RATE_LIMIT_PER_MINUTE: int = 20
+    NAME_SEARCH_MAX_TAVILY_QUERIES: int = 1
+    NAME_SEARCH_LLM_TIMEOUT_SECONDS: float = 15.0
 
     # Optional Web Search Providers (Tier 2 fallback before zero-key ddgs)
     TAVILY_API_KEY: Optional[str] = None
