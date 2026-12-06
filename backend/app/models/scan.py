@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, ForeignKey, DateTime, func, Uuid
+from sqlalchemy import Column, String, Text, ForeignKey, DateTime, func, Uuid
 from sqlalchemy.orm import relationship
 
 from app.db.base import Base
@@ -12,8 +12,10 @@ class Scan(Base):
     user_id = Column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     product_id = Column(Uuid, ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
 
-    # For OCR scans — uploaded image path
+    # For OCR scans — uploaded image paths and scan-time product snapshot
     image_path = Column(String(500), nullable=True)
+    image_paths_json = Column(Text, nullable=True)
+    product_snapshot_json = Column(Text, nullable=True)
     barcode = Column(String(50), nullable=True)
 
     scanned_at = Column(DateTime(timezone=True), server_default=func.now())

@@ -60,6 +60,92 @@ def get_latest_product_analysis(
     return ProductAnalysisResponse.model_validate_json(scan.result.report_json)
 
 
+def _merge_scan_image_paths(
+    existing_json: Optional[str],
+    existing_primary: Optional[str],
+    new_paths: Optional[list[str]],
+    fallback_path: Optional[str],
+) -> Optional[str]:
+    paths: list[str] = []
+    if existing_json:
+        try:
+            parsed = json.loads(existing_json)
+            if isinstance(parsed, list):
+                paths.extend(str(p) for p in parsed if p)
+        except (TypeError, ValueError):
+            pass
+    if existing_primary:
+        paths.append(existing_primary)
+    if new_paths:
+        paths.extend(str(p) for p in new_paths if p)
+    elif fallback_path:
+        paths.append(fallback_path)
+    deduped = list(dict.fromkeys(paths))
+    return json.dumps(deduped) if deduped else None
+
+
+def _build_product_snapshot(
+    response: ProductAnalysisResponse,
+    product: Optional[Product],
+    *,
+    barcode: Optional[str] = None,
+) -> str:
+    payload = {
+        "product_id": str(product.id) if product is not None and product.id is not None else None,
+        "name": response.name,
+        "brand": response.brand,
+        "category": response.category,
+        "sub_category": response.sub_category,
+        "variant": response.variant,
+        "barcode": response.barcode or barcode,
+        "image_url": response.image_url,
+        "source": response.source,
+    }
+    return json.dumps(payload)
+
+
+def _build_extraction_snapshot(response: ProductAnalysisResponse) -> str:
+    payload = {
+        "ingredients_text": response.ingredients_text,
+        "ingredients_list": response.ingredients_list,
+        "nutrition_facts": response.nutrition_facts,
+        "flagged_ingredients": [
+            item.model_dump() if hasattr(item, "model_dump") else item
+            for item in response.flagged_ingredients
+        ],
+        "score_factors": [
+            item.model_dump() if hasattr(item, "model_dump") else item
+            for item in response.score_factors
+        ],
+        "legal_metrology": response.legal_metrology.model_dump(),
+        "raw_ocr_text": response.legal_metrology.raw_ocr_text,
+    }
+    return json.dumps(payload)
+
+
+def _populate_result_snapshot(result: Result, response: ProductAnalysisResponse) -> None:
+    overall_status = response.legal_metrology.overall_status
+    result.health_score = response.score
+    result.rating_tier = response.rating_tier
+    result.nutri_score = response.nutri_score
+    result.safety_score = response.safety_score
+    result.score_status = response.score_status
+    result.score_confidence = response.score_confidence
+    result.score_assumptions_json = json.dumps(response.score_assumptions or [])
+    result.is_compliant = overall_status == "compliant"
+    result.overall_status = overall_status
+    result.compliance_score = response.legal_metrology.compliance_score
+    result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
+    result.alternatives_status = response.alternatives_status
+    result.alternatives_reason = response.alternatives_reason
+    result.alternatives_count = len(response.alternatives or [])
+    result.extraction_snapshot_json = _build_extraction_snapshot(response)
+    result.alternatives_snapshot_json = json.dumps(
+        [alt.model_dump() for alt in (response.alternatives or [])]
+    )
+    result.report_json = response.model_dump_json()
+
+
 def refresh_latest_product_analysis(
     db: Session,
     user: User,
@@ -80,6 +166,7 @@ def refresh_latest_product_analysis(
             scan_id=str(scan.id),
             ocr_text=previous.legal_metrology.raw_ocr_text if previous else None,
             user_allergies=user.allergies,
+            user_dietary_preferences=user.dietary_preferences,
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
             timings=timings,
@@ -96,14 +183,10 @@ def refresh_latest_product_analysis(
         result = scan.result
         if result is None:
             return None
-        result.health_score = response.score
-        result.rating_tier = response.rating_tier
-        result.nutri_score = response.nutri_score
-        result.safety_score = response.safety_score
-        result.is_compliant = response.legal_metrology.compliant
-        result.compliance_score = response.legal_metrology.compliance_score
-        result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
-        result.report_json = response.model_dump_json()
+        scan.product_snapshot_json = _build_product_snapshot(
+            response, product, barcode=scan.barcode or product.barcode
+        )
+        _populate_result_snapshot(result, response)
         db.commit()
         if timings is not None:
             total_ms = (time.perf_counter() - started) * 1000
@@ -121,6 +204,7 @@ def persist_analysis(
     *,
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
+    image_paths: Optional[list[str]] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
     structured_extraction: Optional[ProductExtractionResult] = None,
@@ -136,7 +220,8 @@ def persist_analysis(
         user_id=user.id,
         product_id=product.id,
         barcode=product.barcode,
-        image_path=image_path,
+        image_path=image_path or (image_paths[0] if image_paths else None),
+        image_paths_json=_merge_scan_image_paths(None, None, image_paths, image_path),
     )
     db.add(scan)
     try:
@@ -147,6 +232,7 @@ def persist_analysis(
             scan_id=str(scan.id),
             ocr_text=ocr_text,
             user_allergies=user.allergies,
+            user_dietary_preferences=user.dietary_preferences,
             user_ingredient_preferences=user.ingredient_preferences,
             user_skin_type=user.skin_type,
             timings=timings,
@@ -156,17 +242,11 @@ def persist_analysis(
         product.health_score = response.score
         product.nutri_score = response.nutri_score
         product.safety_score = response.safety_score
-        result = Result(
-            scan_id=scan.id,
-            health_score=response.score,
-            rating_tier=response.rating_tier,
-            nutri_score=response.nutri_score,
-            safety_score=response.safety_score,
-            is_compliant=response.legal_metrology.compliant,
-            compliance_score=response.legal_metrology.compliance_score,
-            missing_fields=json.dumps(response.legal_metrology.missing_fields),
-            report_json=response.model_dump_json(),
+        scan.product_snapshot_json = _build_product_snapshot(
+            response, product, barcode=scan.barcode or product.barcode
         )
+        result = Result(scan_id=scan.id)
+        _populate_result_snapshot(result, response)
         db.add(result)
         db.commit()
         if timings is not None:
@@ -184,6 +264,7 @@ def persist_unidentified_analysis(
     *,
     ocr_text: Optional[str] = None,
     image_path: Optional[str] = None,
+    image_paths: Optional[list[str]] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
     structured_extraction: Optional[ProductExtractionResult] = None,
@@ -196,7 +277,8 @@ def persist_unidentified_analysis(
         user_id=user.id,
         product_id=None,
         barcode=detected_barcode,
-        image_path=image_path,
+        image_path=image_path or (image_paths[0] if image_paths else None),
+        image_paths_json=_merge_scan_image_paths(None, None, image_paths, image_path),
     )
     db.add(scan)
     try:
@@ -209,20 +291,16 @@ def persist_unidentified_analysis(
             structured_extraction=structured_extraction,
             db=db,
             category_hint=category_hint,
+            user_allergies=user.allergies,
+            user_dietary_preferences=user.dietary_preferences,
+            user_ingredient_preferences=user.ingredient_preferences,
         )
-        db.add(
-            Result(
-                scan_id=scan.id,
-                health_score=response.score,
-                rating_tier=response.rating_tier,
-                nutri_score=response.nutri_score,
-                safety_score=response.safety_score,
-                is_compliant=response.legal_metrology.compliant,
-                compliance_score=response.legal_metrology.compliance_score,
-                missing_fields=json.dumps(response.legal_metrology.missing_fields),
-                report_json=response.model_dump_json(),
-            )
+        scan.product_snapshot_json = _build_product_snapshot(
+            response, None, barcode=scan.barcode
         )
+        result = Result(scan_id=scan.id)
+        _populate_result_snapshot(result, response)
+        db.add(result)
         db.commit()
         if timings is not None:
             total_ms = (time.perf_counter() - started) * 1000
@@ -534,6 +612,7 @@ def update_existing_scan_analysis(
     *,
     ocr_text: Optional[str],
     image_path: Optional[str] = None,
+    image_paths: Optional[list[str]] = None,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
     structured_extraction: Optional[ProductExtractionResult] = None,
@@ -570,6 +649,9 @@ def update_existing_scan_analysis(
                 precomputed_ai_fields=precomputed_ai_fields,
                 structured_extraction=structured_extraction,
                 db=db,
+                user_allergies=user.allergies,
+                user_dietary_preferences=user.dietary_preferences,
+                user_ingredient_preferences=user.ingredient_preferences,
             )
 
         if scan.product is not None:
@@ -607,6 +689,7 @@ def update_existing_scan_analysis(
                 merged_score_reason = response.score_reason
                 merged_missing_score_fields = response.missing_score_fields
                 merged_score_factors = response.score_factors
+                merged_score_assumptions = response.score_assumptions
             elif previous.score is not None:
                 merged_score = previous.score
                 merged_rating_tier = previous.rating_tier
@@ -616,6 +699,7 @@ def update_existing_scan_analysis(
                 merged_score_reason = previous.score_reason
                 merged_missing_score_fields = previous.missing_score_fields
                 merged_score_factors = previous.score_factors
+                merged_score_assumptions = previous.score_assumptions
             else:
                 merged_score = response.score
                 merged_rating_tier = response.rating_tier
@@ -625,6 +709,7 @@ def update_existing_scan_analysis(
                 merged_score_reason = response.score_reason
                 merged_missing_score_fields = response.missing_score_fields
                 merged_score_factors = response.score_factors
+                merged_score_assumptions = response.score_assumptions
             merged_category = previous.category or response.category
             if merged_category == "cosmetic":
                 merged_nutri_score = None
@@ -671,6 +756,7 @@ def update_existing_scan_analysis(
                     "name": previous.name or response.name,
                     "brand": previous.brand or response.brand,
                     "category": merged_category,
+                    "sub_category": response.sub_category or previous.sub_category,
                     "product_type": normalize_product_type(merged_category),
                     "image_url": previous.image_url or response.image_url,
                     "quantity": previous.quantity or response.quantity,
@@ -691,6 +777,7 @@ def update_existing_scan_analysis(
                     "score_reason": merged_score_reason,
                     "missing_score_fields": merged_missing_score_fields,
                     "score_factors": merged_score_factors,
+                    "score_assumptions": merged_score_assumptions,
                     "product_expired": merged_expired,
                     "expiry_warning": merged_expiry_warning,
                     "warnings": list(dict.fromkeys([*(previous.warnings or []), *(response.warnings or [])])),
@@ -707,24 +794,39 @@ def update_existing_scan_analysis(
                     "positive_points": pos_points,
                     "negative_points": neg_points,
                     "legal_metrology": merged_legal,
+                    "alternatives": response.alternatives or previous.alternatives,
+                    "alternatives_status": (
+                        response.alternatives_status
+                        if response.alternatives
+                        else previous.alternatives_status
+                        if previous.alternatives
+                        else response.alternatives_status
+                    ),
+                    "alternatives_reason": (
+                        response.alternatives_reason
+                        if not (response.alternatives or previous.alternatives)
+                        else None
+                    ),
                     "pack_verified": merged_legal.compliant,
                 }
             )
 
+        scan.image_paths_json = _merge_scan_image_paths(
+            scan.image_paths_json,
+            scan.image_path,
+            image_paths,
+            image_path,
+        )
         scan.image_path = image_path or scan.image_path
+        scan.product_snapshot_json = _build_product_snapshot(
+            response, scan.product, barcode=scan.barcode
+        )
         if scan.result is None:
             result = Result(scan_id=scan.id)
             db.add(result)
         else:
             result = scan.result
-        result.health_score = response.score
-        result.rating_tier = response.rating_tier
-        result.nutri_score = response.nutri_score
-        result.safety_score = response.safety_score
-        result.is_compliant = response.legal_metrology.compliant
-        result.compliance_score = response.legal_metrology.compliance_score
-        result.missing_fields = json.dumps(response.legal_metrology.missing_fields)
-        result.report_json = response.model_dump_json()
+        _populate_result_snapshot(result, response)
         db.commit()
         if timings is not None:
             total_ms = (time.perf_counter() - started) * 1000
@@ -901,10 +1003,7 @@ def confirm_legal_metrology_field(
     try:
         if scan.result is None:
             raise ValueError("Analysis result not found")
-        scan.result.is_compliant = updated_legal.compliant
-        scan.result.compliance_score = updated_legal.compliance_score
-        scan.result.report_json = updated_analysis.model_dump_json()
-        scan.result.missing_fields = json.dumps(updated_legal.missing_fields)
+        _populate_result_snapshot(scan.result, updated_analysis)
         db.commit()
         return updated_analysis
     except Exception:

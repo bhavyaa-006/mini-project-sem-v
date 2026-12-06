@@ -1,4 +1,6 @@
 """Replaceable boundary around the processing engines and Neon-backed catalog."""
+import asyncio
+import concurrent.futures
 import json
 import logging
 import math
@@ -10,12 +12,20 @@ from typing import Any, List, Literal, Optional
 
 from sqlalchemy.orm import Session
 
+from safescan_engines.alternatives.reasoning import (
+    build_alternative_reasoning,
+    candidate_conflicts_with_user,
+    compliance_rank,
+    hazard_summary_tuple,
+    parse_price_and_unit_price,
+)
 from safescan_engines.alternatives.recommender import (
     AlternativeRecommendation,
     rank_and_explain_alternatives,
 )
 from safescan_engines.classifier import (
     detect_product_type,
+    infer_sub_category,
     normalize_product_type,
     to_internal_category,
 )
@@ -26,6 +36,7 @@ from safescan_engines.health.ingredient_matcher import (
     match_ingredients,
     split_ingredients,
 )
+from safescan_engines.health.fvl import FvlResolution, resolve_fvl_percent
 from safescan_engines.health.nutri_score import (
     calculate_nutri_score,
     score_fvl_percent,
@@ -98,6 +109,7 @@ from app.schemas.analysis import (
     LegalMetrologyCheck,
     ProductAnalysisResponse,
 )
+from app.schemas.alternatives import AlternativesResponse
 
 logger = logging.getLogger(__name__)
 
@@ -793,6 +805,24 @@ def _build_cosmetic_score_factors(health: HealthResult) -> list[ScoreFactor]:
     return factors
 
 
+def _resolve_food_ingredients_confidence(
+    *,
+    structured_extraction: Optional[ProductExtractionResult],
+    vision: Optional[VisionLabelExtraction],
+    ingredients_list: Sequence[str],
+    data_source: Optional[str] = None,
+) -> tuple[bool, Optional[ConfidenceLevel]]:
+    if not ingredients_list:
+        return False, None
+    if structured_extraction is not None and structured_extraction.ingredients.value:
+        return True, (structured_extraction.ingredients.confidence or "medium")
+    if vision is not None and vision.ingredients:
+        return True, "medium"
+    if data_source == "web_search":
+        return True, "medium"
+    return True, "high"
+
+
 def _compute_score_confidence(
     *,
     domain: ProductDomain,
@@ -802,6 +832,7 @@ def _compute_score_confidence(
     structured_extraction: Optional[ProductExtractionResult] = None,
     data_source: Optional[str] = None,
     has_vision: bool = False,
+    fvl_resolution: Optional[FvlResolution] = None,
 ) -> Optional[ConfidenceLevel]:
     """Deterministically compute score confidence from contributing field confidences and hazard-DB coverage.
 
@@ -873,6 +904,9 @@ def _compute_score_confidence(
         if len(ingredients_list) < 2 or (len(ingredients_list) < 3 and exact_matches == 0):
             if rank[base] > rank["medium"]:
                 base = "medium"
+    if fvl_resolution is not None and fvl_resolution.cap_confidence_medium:
+        if rank[base] > rank["medium"]:
+            base = "medium"
 
     return base
 
@@ -2265,14 +2299,103 @@ def _normalized_signature(product: NormalizedProduct) -> tuple[object, ...]:
     )
 
 
+def _run_coro_sync(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result(timeout=5.0)
+
+
+def _evaluate_candidate_compliance_status(
+    raw_off_data: object,
+    domain: ProductDomain,
+    product_name: Optional[str],
+) -> LegalMetrologyOverallStatus:
+    data = _read_off_data(raw_off_data)
+    text_parts = [
+        str(data.get(k)).strip()
+        for k in (
+            "raw_ocr_text",
+            "packaging_text",
+            "mrp",
+            "quantity",
+            "product_quantity",
+            "manufacturer",
+            "manufacturer_address",
+            "consumer_care",
+            "consumer_care_details",
+            "origins",
+        )
+        if isinstance(data.get(k), str) and str(data.get(k)).strip()
+    ]
+    if not text_parts:
+        return "insufficient_data"
+    eval_res = evaluate_legal_metrology(
+        "\n".join(text_parts),
+        domain=domain,
+        product_name=product_name,
+    )
+    if eval_res.overall_status == ComplianceStatus.PASS:
+        return "compliant"
+    if eval_res.overall_status == ComplianceStatus.FAIL:
+        return "non_compliant"
+    return "insufficient_data"
+
+
+def _candidate_from_search_dict(raw: Mapping[str, object], domain: ProductDomain) -> Product:
+    code = str(raw.get("code") or "").strip() or None
+    name = str(raw.get("product_name") or raw.get("product_name_en") or "").strip() or "Unknown Product"
+    brand = str(raw.get("brands") or raw.get("brand") or "").strip() or None
+    ing = str(raw.get("ingredients_text") or raw.get("ingredients_text_en") or "").strip() or None
+    img = str(raw.get("image_url") or raw.get("image_front_url") or "").strip() or None
+    nutri = str(raw.get("nutriscore_grade") or "").strip().upper() or None
+    return Product(
+        id=None,
+        barcode=code,
+        name=name,
+        brand=brand,
+        category=domain.value,
+        ingredients_text=ing,
+        image_url=img,
+        nutri_score=nutri if domain == ProductDomain.FOOD else None,
+        off_data=json.dumps(dict(raw)),
+    )
+
+
+def _source_label(raw_off_data: object, *, is_local: bool) -> str:
+    src = _off_text(raw_off_data, "_safescan_source")
+    if src == "off":
+        return "open_food_facts"
+    if src == "obf":
+        return "open_beauty_facts"
+    if src == "opf":
+        return "open_products_facts"
+    if src:
+        return src
+    return "local_db" if is_local else "open_food_facts"
+
+
 def _rank_and_map_alternatives(
-    db: Session,
-    product: Product,
+    db: Optional[Session],
+    product: Optional[Product],
     target: NormalizedProduct,
     target_health: HealthResult,
     target_score: Optional[float],
     catalog: Sequence[HazardEntry],
     exact_only_catalog: Sequence[HazardEntry],
+    *,
+    target_sub_category: Optional[str] = None,
+    target_compliance_status: Optional[LegalMetrologyOverallStatus] = None,
+    target_hits: Sequence[IngredientHit] = (),
+    target_mrp: Optional[str] = None,
+    target_quantity: Optional[str] = None,
+    target_category_tags: Sequence[str] = (),
+    user_allergies: Sequence[str] = (),
+    user_dietary_preferences: Sequence[str] = (),
+    user_ingredient_preferences: Sequence[str] = (),
+    max_results: int = 3,
 ) -> tuple[
     list[AlternativeRecommendation],
     list[AlternativeProduct],
@@ -2284,86 +2407,304 @@ def _rank_and_map_alternatives(
             [],
             [],
             "insufficient_data",
-            "Cannot suggest better alternatives because the target product's safety/health score could not be computed.",
+            "The scanned product has no safety/health score; cannot rank better alternatives.",
         )
 
-    rows = (
-        db.query(Product)
-        .filter(
-            Product.category == _product_category(product),
-            Product.id != product.id,
-        )
-        .all()
+    effective_sub = target_sub_category or infer_sub_category(
+        categories_tags=target_category_tags,
+        product_name=target.name,
+        category=target.category,
     )
-    candidates = [_normalized_product(row) for row in rows]
-    recommendations = rank_and_explain_alternatives(
-        target,
-        target_health,
-        candidates,
-        catalog=catalog,
-        limit=max(3, len(candidates)),
-        exact_only_catalog=exact_only_catalog,
-    )
-    rows_by_signature: dict[tuple[object, ...], list[Product]] = {}
-    for row, candidate in zip(rows, candidates):
-        rows_by_signature.setdefault(_normalized_signature(candidate), []).append(row)
-
-    alternatives: list[AlternativeProduct] = []
-    selected_recommendations: list[AlternativeRecommendation] = []
-    for recommendation in recommendations:
-        signature = _normalized_signature(recommendation.product)
-        matching_rows = rows_by_signature.get(signature, [])
-        if not matching_rows:
-            continue
-        candidate_row = matching_rows.pop(0)
-        candidate_hits = _ingredient_hits(
-            recommendation.product.ingredients_list,
-            catalog,
-            exact_only_catalog,
-            recommendation.product.domain,
-        )
-        candidate_score, _, _, score_available = _api_score(
-            recommendation.health,
-            recommendation.product.domain,
-            [hit.severity.value for hit in candidate_hits],
-        )
-        if not score_available or candidate_score is None or candidate_score <= target_score:
-            continue
-        alternatives.append(
-            AlternativeProduct(
-                id=str(candidate_row.id),
-                name=_product_name(candidate_row) or "",
-                brand=_product_brand(candidate_row) or "",
-                category=_product_category(candidate_row) or "",
-                score=round(candidate_score, 1),
-                rating_tier=_rating_tier(candidate_score),
-                highlight_reason="; ".join(recommendation.why_reasons)
-                or "Higher health score",
-                mrp=_off_label_value(
-                    candidate_row.off_data,
-                    "mrp",
-                    "mrp_display",
-                    "max_retail_price",
-                    "price",
-                ),
-                net_quantity=_off_label_value(
-                    candidate_row.off_data,
-                    "quantity",
-                    "product_quantity",
-                ),
-                image_url=_product_image_url(candidate_row),
-            )
-        )
-        selected_recommendations.append(recommendation)
-        if len(alternatives) == 3:
-            break
-    if not alternatives:
+    if not effective_sub:
         return (
             [],
             [],
-            "none_found",
-            "No higher-scoring alternatives were found in the catalog.",
+            "insufficient_data",
+            "Product sub-category is unknown; cannot match same-category alternatives.",
         )
+
+    if db is None:
+        return (
+            [],
+            [],
+            "insufficient_data",
+            "Catalog database unavailable for alternatives lookup.",
+        )
+
+    target_domain = target.domain
+    query = db.query(Product).filter(Product.category == target_domain.value)
+    if product is not None and product.id is not None:
+        query = query.filter(Product.id != product.id)
+    local_rows = query.all()
+
+    local_entries: list[tuple[Product, bool]] = [(row, True) for row in local_rows]
+
+    # Collect target attributes for comparison
+    target_hazard_weight, target_high, _, _ = hazard_summary_tuple(target_hits)
+    _, target_price_per_unit, target_price_unit = parse_price_and_unit_price(
+        target_mrp, target_quantity
+    )
+    target_nutri_grade = (
+        target_health.nutri_grade.value if target_health.nutri_grade is not None else None
+    )
+    min_margin = float(settings.ALTERNATIVES_MIN_SCORE_MARGIN)
+
+    seen_barcodes: set[str] = set()
+    if target.barcode:
+        seen_barcodes.add(target.barcode)
+
+    scored_subcat_candidates = 0
+    excluded_margin = 0
+    excluded_other = 0
+    evaluated: list[tuple[tuple, AlternativeRecommendation, AlternativeProduct]] = []
+
+    def _evaluate_pool(pool: list[tuple[Product, bool]]) -> None:
+        nonlocal scored_subcat_candidates, excluded_margin, excluded_other
+        for row, is_local in pool:
+            if row.barcode and row.barcode in seen_barcodes:
+                continue
+            cand_tags = _off_list(row.off_data, "categories_tags")
+            cand_name = _product_name(row)
+            cand_brand = _product_brand(row)
+            if (
+                cand_name
+                and target.name
+                and cand_name.strip().casefold() == target.name.strip().casefold()
+                and (cand_brand or "").strip().casefold() == (target.brand or "").strip().casefold()
+            ):
+                continue
+
+            cand_sub = infer_sub_category(
+                sub_category=_off_text(row.off_data, "sub_category"),
+                categories_tags=cand_tags,
+                product_name=cand_name,
+                category=_product_category(row),
+            )
+            if cand_sub != effective_sub:
+                continue
+
+            if row.barcode:
+                seen_barcodes.add(row.barcode)
+
+            cand_norm = _normalized_product(row)
+            cand_ing_raw = row.ingredients_text or _off_text(
+                row.off_data, "ingredients_text", "ingredients_text_en"
+            ) or ""
+            cand_ing_list = cand_norm.ingredients_list or split_ingredients(cand_ing_raw)
+            cand_labels_tags = _off_list(row.off_data, "labels_tags")
+            cand_allergens_tags = _off_list(row.off_data, "allergens_tags")
+            cand_src = _off_text(row.off_data, "_safescan_source")
+            cand_ing_conf = (
+                _off_text(row.off_data, "ingredients_confidence", "_safescan_ingredients_confidence")
+                or ("medium" if cand_src == "web_search" else ("high" if cand_ing_list else "low"))
+            )
+
+            # Profile conflict exclusions (allergies, dietary, ingredient_preferences)
+            profile_conflicts = candidate_conflicts_with_user(
+                candidate_name=cand_name,
+                ingredients_list=cand_ing_list,
+                ingredients_raw=cand_ing_raw,
+                labels_tags=cand_labels_tags,
+                allergens_tags=cand_allergens_tags,
+                ingredients_confidence=cand_ing_conf,
+                veg_non_veg_mark=_off_text(row.off_data, "veg_non_veg_mark"),
+                nutrients=cand_norm.nutrients,
+                allergies=user_allergies,
+                dietary_preferences=user_dietary_preferences,
+                ingredient_preferences=user_ingredient_preferences,
+            )
+            if profile_conflicts:
+                excluded_other += 1
+                continue
+
+            cand_hits = _ingredient_hits(
+                cand_ing_list,
+                catalog,
+                exact_only_catalog,
+                target_domain,
+            )
+
+            # Resolve FVL deterministically on candidate foods too
+            cand_fvl_derived = False
+            if target_domain == ProductDomain.FOOD:
+                printed_cand_fvl = (
+                    cand_norm.nutrients.fvl_percent
+                    if cand_norm.nutrients is not None
+                    else None
+                )
+                cand_fvl_res = resolve_fvl_percent(
+                    printed_cand_fvl,
+                    ingredients_list=cand_ing_list,
+                    ingredients_raw=cand_ing_raw,
+                    ingredients_confidence=cand_ing_conf,
+                    ingredients_read=bool(cand_ing_list),
+                )
+                if cand_fvl_res.fvl_percent is not None and cand_norm.nutrients is not None:
+                    cand_norm = cand_norm.model_copy(
+                        update={
+                            "nutrients": cand_norm.nutrients.model_copy(
+                                update={"fvl_percent": cand_fvl_res.fvl_percent}
+                            )
+                        }
+                    )
+                    cand_fvl_derived = cand_fvl_res.mode != "printed"
+
+            cand_health = _health_result(cand_norm, catalog, exact_only_catalog)
+            cand_score, cand_grade, _, cand_ok = _api_score(
+                cand_health,
+                target_domain,
+                [h.severity.value for h in cand_hits],
+            )
+            if not cand_ok or cand_score is None:
+                continue
+
+            scored_subcat_candidates += 1
+            if cand_score < target_score + min_margin:
+                excluded_margin += 1
+                continue
+
+            # Hazard check: never worse in high count or weighted hazard severity
+            cand_hazard_weight, cand_high, _, _ = hazard_summary_tuple(cand_hits)
+            if cand_high > target_high or cand_hazard_weight > target_hazard_weight:
+                excluded_other += 1
+                continue
+
+            # Compliance check: never non_compliant when target is not non_compliant
+            cand_comp = _evaluate_candidate_compliance_status(
+                row.off_data, target_domain, cand_name
+            )
+            if compliance_rank(cand_comp) == 0 and compliance_rank(target_compliance_status) > 0:
+                excluded_other += 1
+                continue
+
+            cand_mrp = _off_label_value(
+                row.off_data,
+                "mrp",
+                "mrp_display",
+                "max_retail_price",
+                "price",
+            )
+            cand_qty = _off_label_value(
+                row.off_data,
+                "quantity",
+                "product_quantity",
+            )
+            _, cand_price_per_unit, cand_price_unit = parse_price_and_unit_price(
+                cand_mrp, cand_qty
+            )
+            cand_flagged = _map_hazard_hits(cand_hits, {}) if False else None
+            _ = cand_flagged
+            highlight, why_better, trade_offs, unverified = build_alternative_reasoning(
+                domain=target_domain,
+                target_score=target_score,
+                candidate_score=cand_score,
+                target_nutri_grade=target_nutri_grade,
+                candidate_nutri_grade=cand_grade,
+                target_nutrients=target.nutrients,
+                candidate_nutrients=cand_norm.nutrients,
+                target_hits=target_hits,
+                candidate_hits=cand_hits,
+                target_compliance_status=target_compliance_status,
+                candidate_compliance_status=cand_comp,
+                target_mrp=target_mrp,
+                target_quantity=target_quantity,
+                candidate_mrp=cand_mrp,
+                candidate_quantity=cand_qty,
+                candidate_price_per_unit=cand_price_per_unit,
+                candidate_price_unit=cand_price_unit,
+                target_price_per_unit=target_price_per_unit,
+                target_price_unit=target_price_unit,
+                candidate_has_ingredients=bool(cand_ing_list),
+                candidate_fvl_derived=cand_fvl_derived,
+            )
+
+            alt_id = str(row.id) if row.id is not None else (row.barcode or cand_name or "alt")
+            alt_obj = AlternativeProduct(
+                id=alt_id,
+                name=cand_name or "",
+                brand=cand_brand or "",
+                category=_product_category(row) or target_domain.value,
+                sub_category=cand_sub,
+                score=round(cand_score, 1),
+                safety_score=round(cand_score, 1) if target_domain == ProductDomain.COSMETIC else None,
+                rating_tier=_rating_tier(cand_score),
+                compliance_status=cand_comp,
+                highlight_reason=highlight,
+                why_better=why_better,
+                trade_offs=trade_offs,
+                unverified_fields=unverified,
+                mrp=cand_mrp,
+                net_quantity=cand_qty,
+                price_per_unit=cand_price_per_unit,
+                price_unit=cand_price_unit,
+                image_url=_product_image_url(row),
+                data_source=_source_label(row.off_data, is_local=is_local),
+            )
+            rec = AlternativeRecommendation(
+                product=cand_norm,
+                health=cand_health,
+                why_reasons=why_better,
+            )
+            raw_tie = (
+                cand_health.nutri_raw_score
+                if target_domain == ProductDomain.FOOD and cand_health.nutri_raw_score is not None
+                else 0
+            )
+            rank_key = (
+                -compliance_rank(cand_comp),
+                cand_hazard_weight,
+                -round(cand_score, 2),
+                raw_tie,
+                cand_price_per_unit if cand_price_per_unit is not None else 1e9,
+                cand_name or "",
+            )
+            evaluated.append((rank_key, rec, alt_obj))
+
+    _evaluate_pool(local_entries)
+
+    result_cap = max(1, min(int(max_results), 10))
+    # Tier 1 search fallback via existing OFF/OBF/OPF client when local DB gave fewer than needed
+    if len(evaluated) < result_cap:
+        from app.services.off_client import search_products_by_category
+
+        try:
+            live_dicts = _run_coro_sync(
+                search_products_by_category(
+                    target_domain.value,
+                    sub_category=effective_sub,
+                    category_tags=target_category_tags,
+                    limit=settings.ALTERNATIVES_OFF_SEARCH_LIMIT,
+                )
+            )
+        except Exception:
+            live_dicts = []
+        if live_dicts:
+            live_pool = [
+                (_candidate_from_search_dict(raw_item, target_domain), False)
+                for raw_item in live_dicts
+            ]
+            _evaluate_pool(live_pool)
+
+    evaluated.sort(key=lambda item: item[0])
+    top = evaluated[:result_cap]
+    selected_recommendations = [item[1] for item in top]
+    alternatives = [item[2] for item in top]
+
+    if not alternatives:
+        if scored_subcat_candidates == 0:
+            reason = f"No scored products found in sub-category '{effective_sub}'."
+        elif excluded_other > 0 and excluded_margin == 0:
+            reason = (
+                f"All scored candidates in sub-category '{effective_sub}' conflicted with "
+                "your profile preferences or hazard/compliance requirements."
+            )
+        else:
+            reason = (
+                f"No eligible alternatives in sub-category '{effective_sub}' scored at least "
+                f"{min_margin:g} points higher than this product."
+            )
+        return [], [], "none_found", reason
+
     return selected_recommendations, alternatives, "ok", None
 
 
@@ -2495,7 +2836,7 @@ def _apply_structured_extraction_fields(
     return response.model_copy(
         update={
             "barcode": response.barcode or structured.barcode.value,
-            "sub_category": structured.sub_category.value,
+            "sub_category": structured.sub_category.value or response.sub_category,
             "variant": structured.variant.value,
             "allergens": list(structured.allergens.value or []),
             "claims": list(structured.claims.value or []),
@@ -2526,6 +2867,9 @@ class EngineAdapter:
         structured_extraction: Optional[ProductExtractionResult] = None,
         db: Optional[Session] = None,
         category_hint: Optional[str] = None,
+        user_allergies: Optional[List[str]] = None,
+        user_dietary_preferences: Optional[List[str]] = None,
+        user_ingredient_preferences: Optional[List[str]] = None,
     ) -> ProductAnalysisResponse:
         text = ocr_text or ""
         evidence_text = _legal_evidence_text(text, product) if product else text
@@ -2742,6 +3086,8 @@ class EngineAdapter:
         )
         flagged: list[FlaggedIngredient] = []
         hits: list[IngredientHit] = []
+        catalog: Sequence[HazardEntry] = ()
+        exact_only_catalog: Sequence[HazardEntry] = ()
         cosmetic_health: Optional[HealthResult] = None
         cosmetic_safety_score: Optional[float] = None
         low_conf_cosmetic_ingredients = bool(
@@ -2783,11 +3129,13 @@ class EngineAdapter:
                         cosmetic_safety_score = cosmetic_health.cosmetic_score
 
         score_factors: list[ScoreFactor] = []
+        score_assumptions: list[str] = []
         missing_score_fields: list[str] = []
         score_reason: Optional[str] = None
         score_confidence: Optional[ConfidenceLevel] = None
         food_health: Optional[HealthResult] = None
         food_profile: Optional[NutrientProfile] = None
+        fvl_resolution: Optional[FvlResolution] = None
 
         if effective_category == "cosmetic":
             vision_nutrition, vision_nutri_grade, vision_score = {}, None, None
@@ -2818,9 +3166,29 @@ class EngineAdapter:
             vision_nutri_grade = None
             vision_score = None
             if effective_category == "food":
-                food_profile = _nutrient_profile_from_facts(merged_nutrition)
+                ing_read, ing_conf = _resolve_food_ingredients_confidence(
+                    structured_extraction=structured_extraction,
+                    vision=vision,
+                    ingredients_list=ingredients_list,
+                    data_source=(
+                        _off_text(product.off_data, "_safescan_source")
+                        if product is not None
+                        else None
+                    ),
+                )
+                fvl_resolution = resolve_fvl_percent(
+                    merged_nutrition.get("fvl_percent"),
+                    ingredients_list=ingredients_list,
+                    ingredients_raw=ingredients_text,
+                    ingredients_confidence=ing_conf,
+                    ingredients_read=ing_read,
+                )
+                profile_facts = dict(merged_nutrition)
+                if fvl_resolution.fvl_percent is not None:
+                    profile_facts["fvl_percent"] = fvl_resolution.fvl_percent
+                food_profile = _nutrient_profile_from_facts(profile_facts)
                 missing_score_fields = _missing_food_score_fields(
-                    food_profile, merged_nutrition
+                    food_profile, profile_facts
                 )
                 if not missing_score_fields:
                     food_health = calculate_nutri_score(food_profile)
@@ -2840,6 +3208,10 @@ class EngineAdapter:
                                 else "open_food_facts"
                             ),
                         )
+                        if fvl_resolution.factor is not None:
+                            score_factors.append(fvl_resolution.factor)
+                        if fvl_resolution.assumption:
+                            score_assumptions.append(fvl_resolution.assumption)
                 if vision_score is None:
                     score_reason = (
                         "Nutri-Score unavailable: missing required nutrients ("
@@ -2861,6 +3233,7 @@ class EngineAdapter:
                 hits=hits,
                 structured_extraction=structured_extraction,
                 has_vision=vision is not None,
+                fvl_resolution=fvl_resolution,
             )
 
         negative_points: list[str] = []
@@ -2903,14 +3276,65 @@ class EngineAdapter:
         resp_warnings = (
             [legal.expiry_warning] if legal.product_expired and legal.expiry_warning else []
         )
-        alt_reason = (
-            "Cannot suggest better alternatives because the target product's safety/health score could not be computed."
-            if effective_score is None
-            else "No higher-scoring alternatives were found for this label scan."
+        target_name = (
+            (structured_extraction.product_name.value if structured_extraction else None)
+            or (vision.product_name if vision is not None else None)
+            or (product.name if product is not None else None)
         )
-        alt_status: Literal["ok", "insufficient_data", "none_found"] = (
-            "insufficient_data" if effective_score is None else "none_found"
+        target_sub = infer_sub_category(
+            sub_category=(structured_extraction.sub_category.value if structured_extraction else None),
+            categories_tags=(_off_list(product.off_data, "categories_tags") if product is not None else []),
+            product_name=target_name,
+            category=effective_category,
         )
+        alternatives: list[AlternativeProduct] = []
+        if effective_category in {"food", "cosmetic"}:
+            target_domain_for_alt = ProductDomain(effective_category)
+            target_health_for_alt = (
+                cosmetic_health
+                if effective_category == "cosmetic" and cosmetic_health is not None
+                else food_health
+                if effective_category == "food" and food_health is not None
+                else HealthResult(status=DataStatus.INSUFFICIENT_DATA, domain=target_domain_for_alt)
+            )
+            target_norm_for_alt = NormalizedProduct(
+                barcode=(structured_extraction.barcode.value if structured_extraction else None)
+                or (product.barcode if product is not None else None),
+                name=target_name,
+                brand=vision.brand if vision is not None else None,
+                domain=target_domain_for_alt,
+                category=target_sub or effective_category,
+                ingredients_raw=ingredients_text,
+                ingredients_list=ingredients_list,
+                nutrients=food_profile,
+                source="ocr",
+            )
+            _, alternatives, alt_status, alt_reason = _rank_and_map_alternatives(
+                db,
+                product,
+                target_norm_for_alt,
+                target_health_for_alt,
+                round(effective_score, 1) if effective_score is not None else None,
+                catalog,
+                exact_only_catalog,
+                target_sub_category=target_sub,
+                target_compliance_status=legal.overall_status,
+                target_hits=hits,
+                target_mrp=legal.mrp,
+                target_quantity=legal.net_quantity,
+                target_category_tags=(
+                    _off_list(product.off_data, "categories_tags") if product is not None else ()
+                ),
+                user_allergies=user_allergies or (),
+                user_dietary_preferences=user_dietary_preferences or (),
+                user_ingredient_preferences=user_ingredient_preferences or (),
+            )
+        else:
+            alt_status = "insufficient_data"
+            alt_reason = (
+                "Product category could not be identified; cannot suggest category alternatives."
+            )
+
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
@@ -2918,6 +3342,7 @@ class EngineAdapter:
             name=vision.product_name if vision is not None else None,
             brand=vision.brand if vision is not None else None,
             category=effective_category,
+            sub_category=target_sub,
             product_type=normalize_product_type(effective_category),
             score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
@@ -2931,6 +3356,7 @@ class EngineAdapter:
             score_reason=score_reason,
             missing_score_fields=missing_score_fields,
             score_factors=score_factors,
+            score_assumptions=score_assumptions,
             warnings=resp_warnings,
             product_expired=legal.product_expired,
             expiry_warning=legal.expiry_warning,
@@ -2951,7 +3377,7 @@ class EngineAdapter:
             positive_points=positive_points,
             negative_points=negative_points,
             legal_metrology=legal,
-            alternatives=[],
+            alternatives=alternatives,
             alternatives_status=alt_status,
             alternatives_reason=alt_reason,
             scanned_at=datetime.now(timezone.utc).isoformat(),
@@ -2968,6 +3394,7 @@ class EngineAdapter:
         scan_id: str,
         ocr_text: Optional[str] = None,
         user_allergies: Optional[List[str]] = None,
+        user_dietary_preferences: Optional[List[str]] = None,
         user_ingredient_preferences: Optional[List[str]] = None,
         user_skin_type: Optional[str] = None,
         timings: Optional[dict[str, float]] = None,
@@ -2985,6 +3412,9 @@ class EngineAdapter:
                 timings=timings,
                 precomputed_ai_fields=precomputed_ai_fields,
                 structured_extraction=structured_extraction,
+                user_allergies=user_allergies,
+                user_dietary_preferences=user_dietary_preferences,
+                user_ingredient_preferences=user_ingredient_preferences,
             ).model_copy(update={
                 "id": str(product.id),
                 "name": _product_name(product),
@@ -3073,8 +3503,8 @@ class EngineAdapter:
             user_ingredient_preferences,
         )
         normalized_product = _normalized_product(product, ingredients_text)
-        normalized_product = _normalized_product(product, ingredients_text)
-        if domain == ProductDomain.FOOD and nutrition_facts:
+        fvl_resolution: Optional[FvlResolution] = None
+        if domain == ProductDomain.FOOD:
             existing_nutrients = normalized_product.nutrients
             merged_facts = {
                 **nutrition_facts,
@@ -3087,9 +3517,27 @@ class EngineAdapter:
                     }
                 ),
             }
+            ing_read, ing_conf = _resolve_food_ingredients_confidence(
+                structured_extraction=structured_extraction,
+                vision=vision_input,
+                ingredients_list=ingredient_list,
+                data_source=_off_text(product.off_data, "_safescan_source"),
+            )
+            fvl_resolution = resolve_fvl_percent(
+                merged_facts.get("fvl_percent"),
+                ingredients_list=ingredient_list,
+                ingredients_raw=ingredients_text,
+                ingredients_confidence=ing_conf,
+                ingredients_read=ing_read,
+            )
+            if fvl_resolution.fvl_percent is not None:
+                merged_facts["fvl_percent"] = fvl_resolution.fvl_percent
             normalized_product = normalized_product.model_copy(
                 update={"nutrients": _nutrient_profile_from_facts(merged_facts)}
             )
+            # Never expose derived/assumed fvl_percent in printed nutrition_facts.
+            if fvl_resolution.mode != "printed":
+                nutrition_facts.pop("fvl_percent", None)
         health = _health_result(
             normalized_product,
             catalog,
@@ -3145,6 +3593,15 @@ class EngineAdapter:
             structured_extraction=structured_extraction,
         )
         effective_compliance = build_effective_compliance(legal_metrology)
+        target_sub = infer_sub_category(
+            sub_category=(
+                (structured_extraction.sub_category.value if structured_extraction else None)
+                or _off_text(product.off_data, "sub_category")
+            ),
+            categories_tags=_off_list(product.off_data, "categories_tags"),
+            product_name=_product_name(product),
+            category=_product_category(product),
+        )
         ranked_alternatives, alternatives, alternatives_status, alternatives_reason = _rank_and_map_alternatives(
             db,
             product,
@@ -3153,6 +3610,16 @@ class EngineAdapter:
             score,
             catalog,
             exact_only_catalog,
+            target_sub_category=target_sub,
+            target_compliance_status=legal_metrology.overall_status,
+            target_hits=hits,
+            target_mrp=legal_metrology.mrp,
+            target_quantity=legal_metrology.net_quantity
+            or _off_text(product.off_data, "quantity", "product_quantity"),
+            target_category_tags=_off_list(product.off_data, "categories_tags"),
+            user_allergies=user_allergies or (),
+            user_dietary_preferences=user_dietary_preferences or (),
+            user_ingredient_preferences=user_ingredient_preferences or (),
         )
 
         positive_points: List[str] = []
@@ -3166,6 +3633,7 @@ class EngineAdapter:
         score_status: ScoreStatus = "ok" if score_available and effective_score is not None else "insufficient_data"
         score_reason = unavailable_message if score_status == "insufficient_data" else None
         score_factors: list[ScoreFactor] = []
+        score_assumptions: list[str] = []
         if score_status == "ok":
             if domain == ProductDomain.FOOD:
                 score_factors = _build_food_score_factors(
@@ -3174,6 +3642,11 @@ class EngineAdapter:
                     flagged,
                     source=_off_text(product.off_data, "_safescan_source") or "nutri_score",
                 )
+                if fvl_resolution is not None:
+                    if fvl_resolution.factor is not None:
+                        score_factors.append(fvl_resolution.factor)
+                    if fvl_resolution.assumption:
+                        score_assumptions.append(fvl_resolution.assumption)
             else:
                 score_factors = _build_cosmetic_score_factors(health)
 
@@ -3185,6 +3658,7 @@ class EngineAdapter:
             structured_extraction=structured_extraction,
             data_source=_off_text(product.off_data, "_safescan_source"),
             has_vision=vision_input is not None,
+            fvl_resolution=fvl_resolution,
         )
 
         effective_health = health
@@ -3243,6 +3717,7 @@ class EngineAdapter:
             name=_product_name(product),
             brand=_product_brand(product),
             category=resolved_category,
+            sub_category=target_sub,
             product_type=normalize_product_type(resolved_category),
             score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
@@ -3254,6 +3729,7 @@ class EngineAdapter:
             score_reason=score_reason,
             missing_score_fields=missing_score_fields,
             score_factors=score_factors,
+            score_assumptions=score_assumptions,
             warnings=resp_warnings,
             product_expired=legal_metrology.product_expired,
             expiry_warning=legal_metrology.expiry_warning,
@@ -3304,10 +3780,21 @@ def _rating_label(tier: Optional[str]) -> Optional[str]:
     }.get(tier, "Unknown")
 
 
-def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
+def get_alternatives_with_status(
+    db: Session,
+    product: Product,
+    *,
+    user: Optional[Any] = None,
+    limit: int = 3,
+) -> AlternativesResponse:
     domain = _product_domain(product)
     if domain is None:
-        return []
+        return AlternativesResponse(
+            alternatives=[],
+            total=0,
+            status="insufficient_data",
+            reason="Product category could not be identified; cannot match alternatives.",
+        )
     hazard_records = (
         db.query(HazardIngredient)
         .filter(HazardIngredient.category == domain.value)
@@ -3316,8 +3803,26 @@ def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
     )
     catalog, exact_only_catalog, _ = _hazard_catalog(hazard_records, domain)
     normalized_product = _normalized_product(product)
+    ing_list = normalized_product.ingredients_list
+    if domain == ProductDomain.FOOD and normalized_product.nutrients is not None:
+        printed_fvl = normalized_product.nutrients.fvl_percent
+        fvl_res = resolve_fvl_percent(
+            printed_fvl,
+            ingredients_list=ing_list,
+            ingredients_raw=normalized_product.ingredients_raw,
+            ingredients_confidence="medium" if _off_text(product.off_data, "_safescan_source") == "web_search" else "high",
+            ingredients_read=bool(ing_list),
+        )
+        if fvl_res.fvl_percent is not None:
+            normalized_product = normalized_product.model_copy(
+                update={
+                    "nutrients": normalized_product.nutrients.model_copy(
+                        update={"fvl_percent": fvl_res.fvl_percent}
+                    )
+                }
+            )
     hits = _ingredient_hits(
-        normalized_product.ingredients_list,
+        ing_list,
         catalog,
         exact_only_catalog,
         domain,
@@ -3332,7 +3837,20 @@ def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
         domain,
         [hit.severity.value for hit in hits],
     )
-    _, alternatives, _, _ = _rank_and_map_alternatives(
+    target_sub = infer_sub_category(
+        sub_category=_off_text(product.off_data, "sub_category"),
+        categories_tags=_off_list(product.off_data, "categories_tags"),
+        product_name=_product_name(product),
+        category=_product_category(product),
+    )
+    target_comp = _evaluate_candidate_compliance_status(
+        product.off_data, domain, _product_name(product)
+    )
+    target_mrp = _off_label_value(
+        product.off_data, "mrp", "mrp_display", "max_retail_price", "price"
+    )
+    target_qty = _off_label_value(product.off_data, "quantity", "product_quantity")
+    _, alternatives, status_val, reason_val = _rank_and_map_alternatives(
         db,
         product,
         normalized_product,
@@ -3340,5 +3858,24 @@ def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
         score,
         catalog,
         exact_only_catalog,
+        target_sub_category=target_sub,
+        target_compliance_status=target_comp,
+        target_hits=hits,
+        target_mrp=target_mrp,
+        target_quantity=target_qty,
+        target_category_tags=_off_list(product.off_data, "categories_tags"),
+        user_allergies=getattr(user, "allergies", None) or (),
+        user_dietary_preferences=getattr(user, "dietary_preferences", None) or (),
+        user_ingredient_preferences=getattr(user, "ingredient_preferences", None) or (),
+        max_results=limit,
     )
-    return alternatives
+    return AlternativesResponse(
+        alternatives=alternatives,
+        total=len(alternatives),
+        status=status_val,
+        reason=reason_val,
+    )
+
+
+def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
+    return get_alternatives_with_status(db, product).alternatives

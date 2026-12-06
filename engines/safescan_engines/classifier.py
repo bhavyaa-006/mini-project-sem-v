@@ -222,3 +222,84 @@ def classify_product_type(record: Mapping[str, Any]) -> Literal["food", "cosmeti
         or record.get("requested_category")
     )
     return explicit or "food"
+
+
+_SUB_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("potato_chips", re.compile(r"\b(?:potato[\s\-_]*chips|crisps|chips|namkeen)\b", re.I)),
+    ("noodles", re.compile(r"\b(?:instant[\s\-_]*noodles|noodles|ramen|vermicelli|pasta)\b", re.I)),
+    ("cereals_oats", re.compile(r"\b(?:breakfast[\s\-_]*cereals?|oatmeal|rolled[\s\-_]*oats|oats|muesli|granola|cereals?)\b", re.I)),
+    ("biscuits_cookies", re.compile(r"\b(?:biscuits?|cookies?|crackers?|wafers?)\b", re.I)),
+    ("nut_butter", re.compile(r"\b(?:peanut[\s\-_]*butter|almond[\s\-_]*butter|nut[\s\-_]*butter|spread)\b", re.I)),
+    ("chocolate", re.compile(r"\b(?:dark[\s\-_]*chocolate|milk[\s\-_]*chocolate|chocolate[\s\-_]*bars?|chocolate)\b", re.I)),
+    ("beverage_juice", re.compile(r"\b(?:fruit[\s\-_]*juice|juice|nectar)\b", re.I)),
+    ("beverage_soda", re.compile(r"\b(?:soda|soft[\s\-_]*drinks?|cola|carbonated[\s\-_]*drinks?|energy[\s\-_]*drinks?)\b", re.I)),
+    ("dairy_yogurt", re.compile(r"\b(?:yogurt|yoghurt|curd|dahi)\b", re.I)),
+    ("shampoo", re.compile(r"\b(?:shampoos?)\b", re.I)),
+    ("conditioner", re.compile(r"\b(?:hair[\s\-_]*conditioners?|conditioners?)\b", re.I)),
+    ("face_wash_cleanser", re.compile(r"\b(?:face[\s\-_]*wash(?:es)?|facial[\s\-_]*cleansers?|cleansers?)\b", re.I)),
+    ("serum", re.compile(r"\b(?:face[\s\-_]*serums?|serums?)\b", re.I)),
+    ("sunscreen", re.compile(r"\b(?:sunscreens?|sunblocks?|spf[\s\-_]*creams?)\b", re.I)),
+    ("moisturizer_cream", re.compile(r"\b(?:moisturi[sz]ers?|lotions?|face[\s\-_]*creams?|barrier[\s\-_]*creams?|day[\s\-_]*creams?|night[\s\-_]*creams?|skin[\s\-_]*creams?|creams?)\b", re.I)),
+    ("body_wash_soap", re.compile(r"\b(?:body[\s\-_]*wash(?:es)?|shower[\s\-_]*gels?|soaps?|hand[\s\-_]*wash(?:es)?)\b", re.I)),
+    ("toothpaste", re.compile(r"\b(?:toothpastes?|dental[\s\-_]*gels?)\b", re.I)),
+    ("deodorant", re.compile(r"\b(?:deodorants?|antiperspirants?)\b", re.I)),
+)
+
+_GENERIC_CATEGORIES = {
+    "",
+    "food",
+    "foods",
+    "cosmetic",
+    "cosmetics",
+    "snack",
+    "snacks",
+    "groceries",
+    "plant-based-foods",
+    "plant-based-foods-and-beverages",
+    "personal-care",
+    "personal care",
+    "skincare",
+    "skin-care",
+    "haircare",
+    "hair-care",
+    "beauty",
+    "beverages",
+    "unknown",
+    "other",
+}
+
+
+def infer_sub_category(
+    *,
+    sub_category: Optional[str] = None,
+    categories_tags: Sequence[str] = (),
+    product_name: Optional[str] = None,
+    category: Optional[str] = None,
+) -> Optional[str]:
+    """Deterministically normalize or infer a canonical product sub_category."""
+    if sub_category and sub_category.strip():
+        cleaned = re.sub(r"[\s\-]+", "_", sub_category.strip().lower()).strip("_")
+        for canonical, pattern in _SUB_CATEGORY_PATTERNS:
+            if pattern.search(sub_category):
+                return canonical
+        if cleaned and cleaned not in _GENERIC_CATEGORIES:
+            return cleaned
+
+    tags = [
+        str(tag).split(":", 1)[-1].replace("-", " ").strip()
+        for tag in categories_tags
+        if tag
+    ]
+    for candidate_text in [*reversed(tags), product_name or "", category or ""]:
+        if not candidate_text or candidate_text.strip().lower() in _GENERIC_CATEGORIES:
+            continue
+        for canonical, pattern in _SUB_CATEGORY_PATTERNS:
+            if pattern.search(candidate_text):
+                return canonical
+
+    for tag in reversed(tags):
+        norm = re.sub(r"[\s\-]+", "_", tag.lower()).strip("_")
+        if norm and norm not in _GENERIC_CATEGORIES:
+            return norm
+
+    return None

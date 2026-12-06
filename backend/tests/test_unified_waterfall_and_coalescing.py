@@ -371,7 +371,6 @@ def test_post_merge_rescoring_after_tier3_ocr_upload(client, monkeypatch, tmp_pa
                     "sugars_g": 6.0,
                     "saturated_fat_g": 1.2,
                     "sodium_g": 0.12,
-                    "fvl_percent": 0.0,
                 },
                 raw_ocr_text="Ingredients: Rolled Oats, Ragi Flakes, Pumpkin Seeds\nMRP: ₹399.00",
             ),
@@ -808,7 +807,6 @@ def test_partial_off_hit_triggers_web_enrichment_and_returns_complete_scored_pay
                                             "sugars_g": 3.2,
                                             "sodium_mg": 690.0,
                                             "fiber_g": 4.2,
-                                            "fvl_percent": 0.0,
                                         },
                                         "source_urls": [
                                             "https://www.bigbasket.com/pd/lays-magic-masala-50g"

@@ -4,10 +4,14 @@ Fetches product data by barcode and caches it in PostgreSQL.
 """
 import asyncio
 import json
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import httpx
+
+from app.core.config import settings
 
 from safescan_engines.classifier import (
     classify_product_type,
@@ -22,6 +26,9 @@ from safescan_engines.data_sources.normalizer import (
 OFF_BASE = "https://world.openfoodfacts.org/api/v2/product"
 OBF_BASE = "https://world.openbeautyfacts.org/api/v2/product"
 OPF_BASE = "https://world.openproductsfacts.org/api/v2/product"
+OFF_SEARCH_URL = "https://world.openfoodfacts.org/api/v2/search"
+OBF_SEARCH_URL = "https://world.openbeautyfacts.org/api/v2/search"
+OPF_SEARCH_URL = "https://world.openproductsfacts.org/api/v2/search"
 OFF_CHECKED_AT = "_safescan_last_live_check"
 SOURCE_KEY = "_safescan_source"
 SOURCE_URLS_KEY = "_safescan_source_urls"
@@ -240,3 +247,109 @@ def merge_product_data(
         fetched,
         prefer_existing_scalars=prefer_existing,
     )
+
+
+_SEARCH_FIELDS = (
+    "code,product_name,brands,categories_tags,ingredients_text,nutriments,"
+    "quantity,nutriscore_grade,image_url,image_front_url,labels_tags,"
+    "allergens_tags,origins,manufacturing_places,packaging_text"
+)
+
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_SEARCH_CACHE_MAX_ENTRIES = 128
+
+
+def clear_search_cache() -> None:
+    """Clear the in-process OFF/OBF/OPF search TTL cache (intended for test isolation)."""
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_CACHE.clear()
+
+
+async def search_products_by_category(
+    domain: str,
+    *,
+    sub_category: Optional[str] = None,
+    category_tags: Sequence[str] = (),
+    limit: int = 12,
+    timeout_seconds: Optional[float] = None,
+) -> list[dict]:
+    """Search OFF (food) or OBF+OPF (cosmetic) with short TTL cache keyed by domain + sub-category."""
+    capped_limit = max(1, min(int(limit), 24))
+    query_terms: list[str] = []
+    for tag in reversed(list(category_tags)):
+        cleaned = str(tag).split(":", 1)[-1].replace("-", " ").strip()
+        if cleaned and cleaned.lower() not in {"food", "foods", "snacks", "cosmetics", "personal care"}:
+            query_terms.append(cleaned)
+            break
+    if sub_category:
+        query_terms.append(sub_category.replace("_", " "))
+    query = " ".join(dict.fromkeys(term for term in query_terms if term)).strip()
+    if not query:
+        return []
+
+    sub_key = (sub_category or query).strip().lower()
+    cache_key = (domain, sub_key)
+    ttl_seconds = max(0, int(settings.ALTERNATIVES_SEARCH_CACHE_TTL_SECONDS))
+    now = time.monotonic()
+    if ttl_seconds > 0:
+        with _SEARCH_CACHE_LOCK:
+            cached = _SEARCH_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < ttl_seconds:
+                return [dict(item) for item in cached[1][:capped_limit]]
+
+    targets = (
+        [(OFF_SEARCH_URL, "off")]
+        if domain == "food"
+        else [(OBF_SEARCH_URL, "obf"), (OPF_SEARCH_URL, "opf")]
+    )
+    req_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(settings.ALTERNATIVES_SEARCH_TIMEOUT_SECONDS)
+    )
+    results: list[dict] = []
+    seen_codes: set[str] = set()
+    try:
+        async with httpx.AsyncClient(timeout=req_timeout, headers=HEADERS) as client:
+            for url, src in targets:
+                try:
+                    resp = await client.get(
+                        url,
+                        params={
+                            "categories_tags_en": sub_category.replace("_", "-") if sub_category else query,
+                            "search_terms": query,
+                            "page_size": capped_limit,
+                            "fields": _SEARCH_FIELDS,
+                        },
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                    products = data.get("products") if isinstance(data, dict) else None
+                    if not isinstance(products, list):
+                        continue
+                    for item in products:
+                        if not isinstance(item, dict):
+                            continue
+                        code = str(item.get("code") or "").strip()
+                        if code and code in seen_codes:
+                            continue
+                        if code:
+                            seen_codes.add(code)
+                        enriched = dict(item)
+                        enriched.setdefault(SOURCE_KEY, src)
+                        results.append(enriched)
+                except Exception:
+                    continue
+    except Exception:
+        return []
+
+    capped = results[:capped_limit]
+    if ttl_seconds > 0 and capped:
+        with _SEARCH_CACHE_LOCK:
+            if len(_SEARCH_CACHE) >= _SEARCH_CACHE_MAX_ENTRIES:
+                oldest_key = min(_SEARCH_CACHE.items(), key=lambda entry: entry[1][0])[0]
+                _SEARCH_CACHE.pop(oldest_key, None)
+            _SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in capped])
+    return capped

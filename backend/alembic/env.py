@@ -22,9 +22,10 @@ from app.models.result import Result  # noqa: F401, E402
 
 target_metadata = Base.metadata
 
-# Override sqlalchemy.url with DATABASE_URL env variable if set
+# Override sqlalchemy.url with explicit attribute / DATABASE_URL env / settings.DATABASE_URL
 from app.core.config import settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
+_db_url = config.attributes.get("sqlalchemy_url") or os.getenv("DATABASE_URL") or settings.DATABASE_URL
+config.set_main_option("sqlalchemy.url", str(_db_url).replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:

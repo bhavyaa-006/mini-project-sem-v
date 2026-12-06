@@ -50,6 +50,27 @@ def get_current_user(
     return user
 
 
+def get_optional_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> Optional[User]:
+    """Return authenticated active User when a valid Bearer token is provided, else None."""
+    if credentials is None:
+        return None
+    payload = decode_token(credentials.credentials)
+    if not payload:
+        return None
+    sub = payload.get("sub")
+    try:
+        user_uuid = uuid.UUID(sub) if isinstance(sub, str) else sub
+    except (ValueError, TypeError):
+        return None
+    user = db.query(User).filter(User.id == user_uuid).first()
+    if not user or not user.is_active:
+        return None
+    return user
+
+
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
     if (
         not current_user.is_admin

@@ -52,15 +52,40 @@ def generate_pdf_report(scan: Scan) -> str:
             if isinstance(parsed, dict):
                 analysis = parsed
 
-        if product:
+        snap = {}
+        raw_snap = getattr(scan, "product_snapshot_json", None)
+        if raw_snap:
+            try:
+                parsed_snap = json.loads(raw_snap)
+                if isinstance(parsed_snap, dict):
+                    snap = parsed_snap
+            except json.JSONDecodeError:
+                snap = {}
+
+        prod_name = analysis.get("name") or snap.get("name") or getattr(product, "name", None)
+        prod_brand = analysis.get("brand") or snap.get("brand") or getattr(product, "brand", None)
+        prod_category = analysis.get("category") or snap.get("category") or getattr(product, "category", None)
+        prod_barcode = (
+            analysis.get("barcode")
+            or snap.get("barcode")
+            or getattr(scan, "barcode", None)
+            or getattr(product, "barcode", None)
+        )
+        prod_nutri = (
+            analysis.get("nutri_score")
+            or getattr(result, "nutri_score", None)
+            or getattr(product, "nutri_score", None)
+        )
+
+        if any((prod_name, prod_brand, prod_category, prod_barcode, prod_nutri)):
             story.append(Paragraph("Product Information", heading_style))
             data = [
                 [_paragraph("Field", body_style), _paragraph("Value", body_style)],
-                [_paragraph("Product Name", body_style), _paragraph(product.name or "—", body_style)],
-                [_paragraph("Brand", body_style), _paragraph(product.brand or "—", body_style)],
-                [_paragraph("Category", body_style), _paragraph(product.category or "—", body_style)],
-                [_paragraph("Barcode", body_style), _paragraph(product.barcode or "—", body_style)],
-                [_paragraph("Nutri-Score", body_style), _paragraph(product.nutri_score or "—", body_style)],
+                [_paragraph("Product Name", body_style), _paragraph(prod_name or "—", body_style)],
+                [_paragraph("Brand", body_style), _paragraph(prod_brand or "—", body_style)],
+                [_paragraph("Category", body_style), _paragraph(prod_category or "—", body_style)],
+                [_paragraph("Barcode", body_style), _paragraph(prod_barcode or "—", body_style)],
+                [_paragraph("Nutri-Score", body_style), _paragraph(prod_nutri or "—", body_style)],
             ]
             t = Table(data, colWidths=[6*cm, 11*cm])
             t.setStyle(TableStyle([

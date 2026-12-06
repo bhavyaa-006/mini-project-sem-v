@@ -724,7 +724,7 @@ def test_neon_style_food_products_rank_and_explain_alternatives(db_session):
     )
     target.barcode = "8900000000001"
     better = _product(
-        "Oats & Millet Mix",
+        "Oats & Millet Noodles",
         "food",
         "Oats, millet",
         {
@@ -755,7 +755,7 @@ def test_neon_style_food_products_rank_and_explain_alternatives(db_session):
     assert response.alternatives
     alternative = response.alternatives[0]
     assert alternative.id == str(better.id)
-    assert alternative.name == "Oats & Millet Mix"
+    assert alternative.name == "Oats & Millet Noodles"
     assert alternative.brand == "Indian Harvest"
     assert alternative.category == "food"
     assert alternative.score > response.score

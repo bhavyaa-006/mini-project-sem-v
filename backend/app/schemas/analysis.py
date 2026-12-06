@@ -128,6 +128,7 @@ class ProductAnalysisResponse(BaseModel):
     score_reason: Optional[str] = None
     missing_score_fields: List[str] = Field(default_factory=list)
     score_factors: List[ScoreFactor] = Field(default_factory=list)
+    score_assumptions: List[str] = Field(default_factory=list)
     summary: str
     image_url: Optional[str] = None
     ingredients_text: Optional[str] = None

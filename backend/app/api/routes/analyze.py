@@ -14,7 +14,6 @@ from app.services.product_service import get_or_fetch_product
 from app.services.analysis_service import (
     get_latest_product_analysis,
     persist_analysis,
-    refresh_latest_product_analysis,
 )
 from app.models.product import Product
 from app.models.user import User
@@ -75,19 +74,10 @@ async def analyze(
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
 
     timings: dict[str, float] = {"ai_ms": 0.0, "db_ms": 0.0}
-    existing = await asyncio.to_thread(get_latest_product_analysis, db, current_user, product)
-    if existing is not None:
-        if getattr(product, "_off_data_refreshed", False):
-            refreshed = await asyncio.to_thread(
-                refresh_latest_product_analysis,
-                db,
-                current_user,
-                product,
-                timings=timings,
-            )
-            if refreshed is not None:
-                return refreshed
-        return existing
+    if not payload.ocr_text and not getattr(product, "_off_data_refreshed", False):
+        existing = await asyncio.to_thread(get_latest_product_analysis, db, current_user, product)
+        if existing is not None:
+            return existing
     result = await asyncio.to_thread(
         persist_analysis,
         db,

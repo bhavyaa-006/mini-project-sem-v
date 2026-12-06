@@ -121,9 +121,8 @@ def test_food_no_data_and_partial_data_never_impute_and_still_flag_hazards(db_se
     assert r_partial.score_confidence is None
     assert r_partial.rating_tier is None
     assert r_partial.rating_label is None
-    assert r_partial.missing_score_fields == ["fiber_g", "fvl_percent"]
+    assert r_partial.missing_score_fields == ["fiber_g"]
     assert "fiber_g" in (r_partial.score_reason or "")
-    assert "fvl_percent" in (r_partial.score_reason or "")
     # User still sees flagged hazard ingredients even without a numeric score!
     assert [f.name for f in r_partial.flagged_ingredients] == ["Tartrazine"]
 
@@ -462,3 +461,93 @@ def test_null_score_api_roundtrip_results_history_and_pdf(client, monkeypatch, t
     pdf_resp = client.get(f"/report/{scan_id}/pdf", headers=headers)
     assert pdf_resp.status_code == 200
     assert pdf_resp.headers["content-type"].startswith("application/pdf")
+
+
+def test_fvl_percent_derivation_policy_cases(db_session):
+    from safescan_engines.health.fvl import contains_fvl_ingredient, resolve_fvl_percent
+
+    # False-positive protection on keyword matcher
+    assert contains_fvl_ingredient(["Wheat flour", "Palm oil", "Coconut oil", "Nutmeg", "Sugar"]) == []
+    assert "peanuts" in contains_fvl_ingredient(["Roasted Peanuts", "Salt"])
+    assert "tomato" in contains_fvl_ingredient(["Tomato puree", "Salt"])
+
+    adapter = EngineAdapter()
+
+    def _chip_ext(ingredients, ing_conf, printed_fvl=None):
+        nutr = {
+            "energy_kcal": 180.0,
+            "sugars_g": 4.0,
+            "saturated_fat_g": 1.0,
+            "sodium_mg": 100.0,
+            "fiber_g": 5.0,
+            "protein_g": 6.0,
+        }
+        if printed_fvl is not None:
+            nutr["fvl_percent"] = printed_fvl
+        return ProductExtractionResult(
+            product_name=ExtractedField(value="FVL Test Pack", confidence="high"),
+            category=ExtractedField(value="food", confidence="high"),
+            nutrition_per_100g=ExtractedField(value=nutr, confidence="high"),
+            ingredients=ExtractedField(value=ingredients, confidence=ing_conf),
+        )
+
+    # 1) No fruit/veg/legume/nut ingredients read with high conf -> derived 0%, assumption recorded, not in printed nutrition_facts
+    r_no_fvl = adapter.analyze_unidentified_label(
+        scan_id="fvl-derived-zero",
+        db=db_session,
+        structured_extraction=_chip_ext(["Wheat flour", "Sugar", "Edible vegetable oil", "Salt"], "high"),
+    )
+    assert r_no_fvl.score_status == "ok"
+    assert r_no_fvl.score is not None
+    assert r_no_fvl.score_confidence == "high"
+    assert "fvl_percent" not in r_no_fvl.nutrition_facts
+    assert any("derived as 0%" in a.lower() for a in r_no_fvl.score_assumptions)
+    assert any(f.factor == "fvl_percent_derived" for f in r_no_fvl.score_factors)
+
+    # 2) Fruit/veg/nut ingredient present without printed % -> lowest bracket (0 pts), score_confidence capped at medium
+    r_fruit_no_pct = adapter.analyze_unidentified_label(
+        scan_id="fvl-assumed-low",
+        db=db_session,
+        structured_extraction=_chip_ext(["Rolled oats", "Almonds", "Raisins"], "high"),
+    )
+    assert r_fruit_no_pct.score_status == "ok"
+    assert r_fruit_no_pct.score is not None
+    assert r_fruit_no_pct.score_confidence == "medium"
+    assert "fvl_percent" not in r_fruit_no_pct.nutrition_facts
+    assert any("lowest nutri-score bracket" in a.lower() for a in r_fruit_no_pct.score_assumptions)
+    assert any(f.factor == "fvl_percent_assumed" for f in r_fruit_no_pct.score_factors)
+
+    # 3) Printed % on label -> uses printed value cleanly without cap
+    r_printed = adapter.analyze_unidentified_label(
+        scan_id="fvl-printed",
+        db=db_session,
+        structured_extraction=_chip_ext(["Tomato puree", "Salt"], "high", printed_fvl=85.0),
+    )
+    assert r_printed.score_status == "ok"
+    assert r_printed.score_confidence == "high"
+    assert r_printed.nutrition_facts["fvl_percent"] == 85.0
+    assert r_printed.score_assumptions == []
+
+    # 4) Missing ingredient list (only 6 printed nutrients) -> fvl_percent stays missing, score=None
+    r_no_ing = adapter.analyze_unidentified_label(
+        scan_id="fvl-no-ing",
+        db=db_session,
+        structured_extraction=_chip_ext(None, None),
+    )
+    assert r_no_ing.score is None
+    assert r_no_ing.score_status == "insufficient_data"
+    assert "fvl_percent" in r_no_ing.missing_score_fields
+
+    # 5) Low-confidence ingredient list -> fvl_percent stays missing, score=None
+    r_low_ing = adapter.analyze_unidentified_label(
+        scan_id="fvl-low-ing",
+        db=db_session,
+        structured_extraction=_chip_ext(["Wheat flour", "Salt"], "low"),
+    )
+    assert r_low_ing.score is None
+    assert r_low_ing.score_status == "insufficient_data"
+    assert "fvl_percent" in r_low_ing.missing_score_fields
+
+    # Unit check on resolve_fvl_percent
+    assert resolve_fvl_percent(None, ingredients_list=["Oats"], ingredients_confidence="medium").fvl_percent == 0.0
+    assert resolve_fvl_percent(None, ingredients_list=["Oats"], ingredients_confidence="low").fvl_percent is None
