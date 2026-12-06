@@ -94,9 +94,10 @@ def test_legal_metrology_tristate_and_compliant_derivation():
     lm_non_compliant = LegalMetrology(overall_status="non_compliant", failed_fields=["expiry_date"])
     assert lm_non_compliant.compliant is False
 
-    # Legacy callers passing compliant=True without overall_status still work in Stage 1.
+    # Stage 3+: compliant is ONLY derived from overall_status; passing compliant=True without overall_status is ignored.
     legacy = LegalMetrology(compliant=True)
-    assert legacy.overall_status == "compliant"
+    assert legacy.overall_status == "insufficient_data"
+    assert legacy.compliant is False
 
 
 def test_nullable_safety_score_and_alternatives_contracts():

@@ -56,3 +56,9 @@ pytest tests/ -v
 | GET  | `/api/v1/results/{scan_id}` | Fetch a persisted analysis |
 | GET  | `/report/{scan_id}/pdf` | Download PDF audit report |
 | GET  | `/api/v1/alternatives/{product_id}` | Get alternative products |
+
+## Vision Extraction, Caching & Rate Limiting
+
+- **Single-worker default:** `VisionExtractionCache` (LRU + TTL keyed by image SHA-256, model ID, and `PROMPT_VERSION`) and `SlidingWindowUserLimiter` (per-user upload quota on `POST /api/v1/scan/upload`) are in-process.
+- **Multi-worker scaling:** Behind multiple Uvicorn/Gunicorn workers or horizontal replicas, back both with Redis (or PostgreSQL for extraction cache entries) keyed by `(image_sha256, model, prompt_version)` and `user_id`.
+- **LLM Call Budget:** Controlled by `MAX_LLM_CALLS_PER_SCAN` (default `12`). Logs record call counts only — never API keys, raw images, or PII.

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import is_valid_gs1_checksum
 from safescan_engines.ocr.preprocess import validate_image_upload
 from safescan_engines.schemas import ProductExtractionResult
@@ -215,6 +216,8 @@ def _merge_or_create_scan_analysis(
 async def _run_ai_with_budget(
     ocr_text: str,
     existing_fields: dict[str, str | None],
+    *,
+    budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Any, float, str]:
     api_key = settings.OPENROUTER_API_KEY
     has_key = bool(api_key and api_key.strip())
@@ -222,6 +225,9 @@ async def _run_ai_with_budget(
     if not has_key:
         _log_scan_step("ai_done", status="skipped_no_key", elapsed_ms=0.0)
         return None, 0.0, "skipped_no_key"
+    if budget is not None and not budget.try_consume():
+        _log_scan_step("ai_done", status="budget_exhausted", elapsed_ms=0.0)
+        return None, 0.0, "budget_exhausted"
 
     t_ai = time.perf_counter()
     try:
@@ -266,6 +272,7 @@ async def _extract_single_panel_raw(
     panel_index: int,
     ocr_monkeypatched: bool,
     has_key: bool,
+    budget: Optional[ScanCallBudget] = None,
 ) -> tuple[
     str,
     VisionLabelExtraction | None,
@@ -290,6 +297,7 @@ async def _extract_single_panel_raw(
             panel_index=panel_index,
             cache_ttl_seconds=settings.VISION_CACHE_TTL_SECONDS,
             cache_max_size=settings.VISION_CACHE_MAX_SIZE,
+            budget=budget,
         )
         if outcome.retake_photo is not None:
             retake = dict(outcome.retake_photo)
@@ -329,6 +337,7 @@ async def _extract_panels_vision_or_fallback(
     current_user: User,
     scan_id: str | None,
     barcode: str | None,
+    budget: Optional[ScanCallBudget] = None,
 ) -> tuple[
     str,
     Any,
@@ -360,6 +369,7 @@ async def _extract_panels_vision_or_fallback(
                 panel_index=idx,
                 ocr_monkeypatched=ocr_monkeypatched,
                 has_key=has_key,
+                budget=budget,
             )
 
     panel_results = await asyncio.gather(
@@ -428,6 +438,7 @@ async def _extract_panels_vision_or_fallback(
         precomputed_ai_fields, ai_ms, status = await _run_ai_with_budget(
             ocr_text,
             existing_fields,
+            budget=budget,
         )
         elapsed_ms = round((time.perf_counter() - t_extract) * 1000, 1)
         return ocr_text, precomputed_ai_fields, elapsed_ms, not ocr_monkeypatched, status, None, None
@@ -510,6 +521,7 @@ async def scan_label(
         read_ms=read_ms,
     )
 
+    llm_budget = ScanCallBudget(max_calls=settings.MAX_LLM_CALLS_PER_SCAN)
     try:
         (
             ocr_text,
@@ -526,12 +538,18 @@ async def scan_label(
                 current_user=current_user,
                 scan_id=scan_id,
                 barcode=barcode,
+                budget=llm_budget,
             ),
             timeout=_SCAN_EXTRACT_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
         _cleanup_files(saved_paths)
         vision_ms = round(_SCAN_EXTRACT_TIMEOUT_SECONDS * 1000, 1)
+        _log_scan_step(
+            "llm_budget",
+            calls=llm_budget.calls_used,
+            cap=llm_budget.max_calls,
+        )
         _log_scan_step(
             "extract_timeout",
             panels=len(panel_bytes_list),
@@ -544,6 +562,12 @@ async def scan_label(
             status_code=422,
             detail="Could not read text from image — try closer lighting",
         )
+
+    _log_scan_step(
+        "llm_budget",
+        calls=llm_budget.calls_used,
+        cap=llm_budget.max_calls,
+    )
 
     if retake_payload is not None:
         _cleanup_files(saved_paths)

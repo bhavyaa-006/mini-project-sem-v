@@ -48,7 +48,7 @@ def test_non_si_quantity_fails():
     assert check(result, "6(1)(c)").status == ComplianceStatus.FAIL
 
 
-def test_expired_relative_best_before_fails():
+def test_expired_relative_best_before_sets_warning_not_metrology_fail():
     dates = parse_dates(
         "MFD: 01/2025, BEST BEFORE 6 MONTHS",
         reference_date=date(2026, 11, 22),
@@ -61,7 +61,10 @@ def test_expired_relative_best_before_fails():
         product_name="Test Snack",
         reference_date=date(2026, 11, 22),
     )
-    assert check(result, "6(1)(da)").status == ComplianceStatus.FAIL
+    assert result.product_expired is True
+    assert result.expiry_warning is not None
+    assert check(result, "6(1)(da)").status == ComplianceStatus.PASS
+    assert result.overall_status != ComplianceStatus.FAIL
 
 
 def test_dual_mrp_fails():

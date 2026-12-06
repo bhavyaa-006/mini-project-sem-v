@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     OPENROUTER_MAX_RETRIES: int = 2
     OPENROUTER_BACKOFF_BASE_SECONDS: float = 0.75
     OPENROUTER_REQUIRE_PROVIDER_PARAMS: bool = True
+    MAX_LLM_CALLS_PER_SCAN: int = 12
 
     # Vision cache & scan upload guardrails
     VISION_CACHE_TTL_SECONDS: int = 3600

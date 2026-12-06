@@ -232,4 +232,13 @@ Development followed a gated **Waterfall SDLC** across three 4-week milestones, 
 
 ```
 
+---
+
+## Operational Notes: Vision Cache, Rate Limiting & Privacy
+
+* **In-Process Cache & Rate Limiter (Single-Worker):** Both `VisionExtractionCache` (LRU TTL keyed by `SHA-256(image_bytes) + model + PROMPT_VERSION`) and `SlidingWindowUserLimiter` live in-memory inside the FastAPI worker process. They work out of the box for single-worker local runs or single-container deployments (`uvicorn app.main:app --workers 1`).
+* **Multi-Worker Deployment:** When running multiple Gunicorn/Uvicorn workers or horizontal replicas, replace the in-memory stores with:
+  * A shared Redis (or PostgreSQL) cache keyed by `image_sha256:model:prompt_version` so extracted label JSON is shared across workers without storing raw image bytes.
+  * A shared Redis sliding-window or token-bucket rate limiter keyed by hashed `user_id` so per-user upload quotas apply globally across workers.
+* **Privacy & Free-Tier Vision Endpoints:** OpenRouter receives only the preprocessed packaging image(s) and label-extraction prompts (no user IDs, emails, filenames, or account metadata). Local cache/rate-limit keys store only SHA-256 image digests and user UUIDs, never image bytes or PII. Avoid uploading sensitive or non-packaging photos when using free-tier endpoints whose upstream providers may retain prompts/images per provider policy.
 ```

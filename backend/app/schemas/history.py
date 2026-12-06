@@ -24,7 +24,7 @@ class ScanHistoryItem(BaseModel):
     nutri_score: Optional[str] = None
     rating_tier: Optional[str] = None
     rating_label: Optional[str] = None
-    is_compliant: bool
+    is_compliant: bool = False
     compliance_status: LegalMetrologyOverallStatus = "insufficient_data"
     compliance_score: Optional[float] = None
     flagged_count: int
@@ -35,10 +35,7 @@ class ScanHistoryItem(BaseModel):
 
     @model_validator(mode="after")
     def _sync_legacy_fields(self) -> "ScanHistoryItem":
-        if "compliance_status" in self.model_fields_set:
-            self.is_compliant = self.compliance_status == "compliant"
-        elif self.is_compliant:
-            self.compliance_status = "compliant"
+        self.is_compliant = self.compliance_status == "compliant"
         if "score_status" not in self.model_fields_set:
             if self.score is not None or self.safety_score is not None:
                 self.score_status = "ok"

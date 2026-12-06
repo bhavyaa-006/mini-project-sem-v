@@ -184,7 +184,11 @@ def test_stored_neon_nutri_score_is_retained_when_nutrients_are_incomplete(
     )
 
     assert response.nutri_score == "B"
-    assert response.score == 50.0
+    assert response.score is None
+    assert response.score_status == "insufficient_data"
+    assert response.score_confidence is None
+    assert response.rating_tier is None
+    assert response.rating_label is None
     assert response.nutrition_facts == {}
 
 
@@ -499,10 +503,17 @@ def test_missing_product_data_returns_response_without_error(
         user_ingredient_preferences=None,
     )
 
-    assert response.score == 50.0
+    assert response.score is None
+    assert response.score_status == "insufficient_data"
+    assert response.score_confidence is None
+    assert response.rating_tier is None
+    assert response.rating_label is None
     assert response.flagged_ingredients == []
     assert response.nutri_score is None
     assert response.safety_score is None
+    assert response.alternatives == []
+    assert response.alternatives_status == "insufficient_data"
+    assert response.alternatives_reason
     assert any(warning in point for point in response.negative_points)
 
 

@@ -3,6 +3,8 @@
 import json
 from typing import Mapping, Optional
 
+PROMPT_VERSION = "2.0"
+
 PASS1_TRANSCRIPTION_SYSTEM_PROMPT = """You are a verbatim packaging label transcriber for Indian food and cosmetic products.
 You will be given one or more views (full view and zoomed crops) of a single product packaging panel.
 

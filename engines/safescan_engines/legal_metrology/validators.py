@@ -1,9 +1,11 @@
 """Deterministic post-extraction validation and normalization for label fields."""
 
+from collections.abc import Mapping
 import re
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from safescan_engines.classifier import detect_product_type, to_internal_category
+from safescan_engines.data_sources.normalizer import normalize_nutrition_units
 from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
 from safescan_engines.legal_metrology.parsers.expiry_date import _parse_date_token, parse_dates
 from safescan_engines.legal_metrology.parsers.mrp import parse_mrp
@@ -299,6 +301,82 @@ def validate_certifications(marks: list[CertificationMark]) -> list[Certificatio
     return validated
 
 
+def normalize_nutrition_dict(raw: Optional[Mapping[str, Any]]) -> dict[str, float]:
+    """Normalize nutrition keys and units (e.g., sodium g->mg, salt->sodium_mg, kJ->kcal)."""
+    if not isinstance(raw, Mapping) or not raw:
+        return {}
+
+    pre_normalized: dict[str, float] = {}
+    for raw_key, raw_val in raw.items():
+        if isinstance(raw_val, bool) or raw_val is None:
+            continue
+        key = str(raw_key).strip()
+        low_key = key.casefold()
+        unit = ""
+        num: Optional[float] = None
+        if isinstance(raw_val, str):
+            text = raw_val.strip()
+            m = re.search(r"(-?\d+(?:\.\d+)?)\s*([a-zA-Z]+)?", text)
+            if not m:
+                continue
+            try:
+                num = float(m.group(1))
+            except ValueError:
+                continue
+            unit = (m.group(2) or "").strip().casefold()
+        else:
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+
+        if num is None or num < 0:
+            continue
+
+        # Convert explicit string units to canonical unit expected by normalize_nutrition_units.
+        if "sodium" in low_key:
+            if unit == "g" or ("_g" in low_key and unit != "mg"):
+                pre_normalized["sodium_g"] = num
+            elif unit == "mcg" or unit == "ug":
+                pre_normalized["sodium_mg"] = round(num / 1000.0, 4)
+            else:
+                pre_normalized["sodium_mg"] = num
+        elif "salt" in low_key:
+            if unit == "mg":
+                pre_normalized["salt_g"] = round(num / 1000.0, 4)
+            else:
+                pre_normalized["salt_g"] = num
+        elif "energy" in low_key:
+            if unit == "kj" or ("kj" in low_key and unit != "kcal"):
+                pre_normalized["energy_kj"] = num
+            else:
+                pre_normalized["energy_kcal"] = num
+        elif low_key in {"saturated_fat", "saturated-fat", "saturated_fat_g"}:
+            pre_normalized["saturated_fat_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"total_fat", "total_fat_g", "fat", "fat_g"}:
+            pre_normalized["fat_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"trans_fat", "trans_fat_g"}:
+            pre_normalized["trans_fat_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"carbohydrates", "carbohydrates_g", "carbohydrate", "carbohydrate_g", "carbs"}:
+            pre_normalized["carbohydrates_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"sugars", "sugars_g", "sugar", "sugar_g"}:
+            pre_normalized["sugars_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"added_sugars", "added_sugars_g"}:
+            pre_normalized["added_sugars_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"fiber", "fiber_g", "fibers", "dietary_fiber_g"}:
+            pre_normalized["fiber_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        elif low_key in {"protein", "protein_g", "proteins", "proteins_g"}:
+            pre_normalized["protein_g"] = round(num / 1000.0, 4) if unit == "mg" else num
+        else:
+            pre_normalized[key] = num
+
+    normalized = normalize_nutrition_units(pre_normalized)
+    for extra_key in ("added_sugars_g", "trans_fat_g"):
+        if extra_key in pre_normalized:
+            normalized[extra_key] = pre_normalized[extra_key]
+    return normalized
+
+
 def validate_extraction(result: ProductExtractionResult) -> ProductExtractionResult:
     """Apply all deterministic validators and normalizers to a structured extraction."""
     updates: dict[str, object] = {}
@@ -320,6 +398,20 @@ def validate_extraction(result: ProductExtractionResult) -> ProductExtractionRes
     updates["fssai_license_number"] = validate_fssai_field(result.fssai_license_number)
     updates["barcode"] = validate_extracted_barcode(result.barcode)
     updates["other_certifications"] = validate_certifications(result.other_certifications)
+    if result.nutrition_per_100g.value:
+        norm_100 = normalize_nutrition_dict(result.nutrition_per_100g.value)
+        updates["nutrition_per_100g"] = (
+            result.nutrition_per_100g.model_copy(update={"value": norm_100})
+            if norm_100
+            else ExtractedField()
+        )
+    if result.nutrition_per_serving.value:
+        norm_serv = normalize_nutrition_dict(result.nutrition_per_serving.value)
+        updates["nutrition_per_serving"] = (
+            result.nutrition_per_serving.model_copy(update={"value": norm_serv})
+            if norm_serv
+            else ExtractedField()
+        )
 
     # Reject literal label words accidentally extracted as batch_number.
     if result.batch_number.value is not None:

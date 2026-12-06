@@ -53,6 +53,8 @@ class LegalMetrology(BaseModel):
     isi_bis_number: Optional[str] = None
     cdsco_license_number: Optional[str] = None
     veg_non_veg_mark: Optional[str] = None
+    product_expired: bool = False
+    expiry_warning: Optional[str] = None
     missing_fields: List[str] = Field(default_factory=list)
     missing_required_fields: List[str] = Field(default_factory=list)
     failed_fields: List[str] = Field(default_factory=list)
@@ -70,17 +72,17 @@ class LegalMetrology(BaseModel):
 
     @model_validator(mode="after")
     def _sync_overall_status_and_compliant(self) -> "LegalMetrology":
-        if "overall_status" in self.model_fields_set:
-            self.compliant = self.overall_status == "compliant"
-        elif self.compliant:
-            self.overall_status = "compliant"
-        elif any(
-            (c.check_status or c.status).casefold() in {"fail", "non_compliant", "noncompliant"}
-            for c in (self.checks or self.clause_checks)
-        ):
-            self.overall_status = "non_compliant"
-        else:
-            self.overall_status = "insufficient_data"
+        # compliant is ALWAYS derived from overall_status (no legacy compliant=True override).
+        if "overall_status" not in self.model_fields_set:
+            checks = self.checks or self.clause_checks
+            if any(
+                (c.check_status or c.status).casefold() in {"fail", "non_compliant", "noncompliant"}
+                for c in checks
+            ):
+                self.overall_status = "non_compliant"
+            else:
+                self.overall_status = "insufficient_data"
+        self.compliant = self.overall_status == "compliant"
         return self
 
 
@@ -133,6 +135,8 @@ class ProductAnalysisResponse(BaseModel):
     allergens: List[str] = Field(default_factory=list)
     claims: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    product_expired: bool = False
+    expiry_warning: Optional[str] = None
     flagged_ingredients: List[FlaggedIngredient] = Field(default_factory=list)
     positive_points: List[str] = Field(default_factory=list)
     negative_points: List[str] = Field(default_factory=list)

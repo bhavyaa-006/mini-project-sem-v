@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,23 @@ from safescan_engines.health.ingredient_matcher import (
     match_ingredients,
     split_ingredients,
 )
-from safescan_engines.health.nutri_score import calculate_nutri_score
+from safescan_engines.health.nutri_score import (
+    calculate_nutri_score,
+    score_fvl_percent,
+    score_strictly_above,
+)
+from safescan_engines.health.weights import (
+    COSMETIC_BASE_SCORE,
+    ENERGY_KCAL_THRESHOLDS,
+    FIBER_G_THRESHOLDS,
+    HIGH_SEVERITY_SCORE_CAP,
+    NUTRI_SCORE_FVL_EXEMPTION_POINTS,
+    NUTRI_SCORE_PROTEIN_CAP_N,
+    PROTEIN_G_THRESHOLDS,
+    SATURATED_FAT_G_THRESHOLDS,
+    SODIUM_MG_THRESHOLDS,
+    SUGARS_G_THRESHOLDS,
+)
 from safescan_engines.health.personal_flags import check_personal_flags
 from safescan_engines.legal_metrology.ai_parser import (
     ParsedLegalMetrologyFields,
@@ -55,16 +71,21 @@ from safescan_engines.schemas import (
     ClauseCheck,
     ComplianceResult,
     ComplianceStatus,
+    ConfidenceLevel,
     CosmeticBand,
     DataStatus,
     HealthResult,
     IngredientHit,
+    LegalMetrologyOverallStatus,
     NormalizedProduct,
     NutriGrade,
     NutrientProfile,
     ProductDomain,
     ProductExtractionResult,
+    ScoreFactor,
+    ScoreStatus,
     SeverityTier,
+    TriStateCheckStatus,
 )
 from safescan_engines.summary.rule_based_summary import generate_rule_based_highlights
 from app.core.config import settings
@@ -82,7 +103,15 @@ logger = logging.getLogger(__name__)
 
 NUTRI_GRADE_SCORES = {"A": 90.0, "B": 75.0, "C": 55.0, "D": 35.0, "E": 15.0}
 HAZARD_SCORE_DEDUCTIONS = {"high": 15.0, "moderate": 7.0, "low": 2.0}
-UNAVAILABLE_SCORE = 50.0
+REQUIRED_FOOD_NUTRIENTS = (
+    "energy_kcal",
+    "sugars_g",
+    "saturated_fat_g",
+    "sodium_mg",
+    "fiber_g",
+    "protein_g",
+    "fvl_percent",
+)
 
 
 def _read_off_data(raw: object) -> Mapping[str, object]:
@@ -268,24 +297,17 @@ def _nutrient_profile_from_off(raw_off_data: object) -> NutrientProfile | None:
         "fruits_vegetables_nuts_100g",
         "fruits-vegetables-nuts-estimate_100g",
         "fruits-vegetables-legumes_100g",
+        "fvl_percent",
     )
     if fvl_percent is not None:
         fvl_percent = min(100.0, fvl_percent)
-    core_keys = ("energy_kcal", "sugars_g", "saturated_fat_g", "sodium_mg", "protein_g")
-    has_core = all(facts.get(key) is not None for key in core_keys)
-    fiber_g = facts.get("fiber_g")
-    if has_core:
-        if fvl_percent is None:
-            fvl_percent = 0.0
-        if fiber_g is None:
-            fiber_g = 0.0
 
     return NutrientProfile(
         energy_kcal=facts.get("energy_kcal"),
         sugars_g=facts.get("sugars_g"),
         saturated_fat_g=facts.get("saturated_fat_g"),
         sodium_mg=facts.get("sodium_mg"),
-        fiber_g=fiber_g,
+        fiber_g=facts.get("fiber_g"),
         protein_g=facts.get("protein_g"),
         fvl_percent=fvl_percent,
     )
@@ -391,6 +413,7 @@ def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
         "fruits_vegetables_nuts_100g",
         "fruits-vegetables-nuts-estimate_100g",
         "fruits-vegetables-legumes_100g",
+        "fvl_percent",
     )
     if fvl_percent is not None:
         facts["fvl_percent"] = min(100.0, fvl_percent)
@@ -579,11 +602,11 @@ def _api_score(
     health: HealthResult,
     domain: ProductDomain,
     hazard_levels: Sequence[str],
-) -> tuple[float, Optional[str], Optional[float], bool]:
+) -> tuple[Optional[float], Optional[str], Optional[float], bool]:
     if domain == ProductDomain.FOOD:
         grade = health.nutri_grade.value if health.nutri_grade is not None else None
         if health.status != DataStatus.OK or grade not in NUTRI_GRADE_SCORES:
-            return UNAVAILABLE_SCORE, None, None, False
+            return None, None, None, False
         deductions = sum(
             HAZARD_SCORE_DEDUCTIONS.get(level, 0.0) for level in hazard_levels
         )
@@ -591,9 +614,267 @@ def _api_score(
         return score, grade, None, True
 
     if health.status != DataStatus.OK or health.cosmetic_score is None:
-        return UNAVAILABLE_SCORE, None, None, False
+        return None, None, None, False
     score = float(health.cosmetic_score)
     return score, None, score, True
+
+
+def _missing_food_score_fields(
+    nutrients: Optional[NutrientProfile],
+    facts: Mapping[str, float] | None = None,
+) -> list[str]:
+    missing: list[str] = []
+    fact_map = facts or {}
+    for field in REQUIRED_FOOD_NUTRIENTS:
+        val = getattr(nutrients, field, None) if nutrients is not None else None
+        if val is None:
+            val = fact_map.get(field)
+        if val is None:
+            missing.append(field)
+    return missing
+
+
+def _nutrient_profile_from_facts(facts: Mapping[str, float]) -> NutrientProfile:
+    return NutrientProfile(
+        energy_kcal=facts.get("energy_kcal"),
+        sugars_g=facts.get("sugars_g"),
+        saturated_fat_g=facts.get("saturated_fat_g"),
+        sodium_mg=facts.get("sodium_mg"),
+        fiber_g=facts.get("fiber_g"),
+        protein_g=facts.get("protein_g"),
+        fvl_percent=facts.get("fvl_percent"),
+    )
+
+
+def _build_food_score_factors(
+    profile: Optional[NutrientProfile],
+    health: HealthResult,
+    flagged: Sequence[FlaggedIngredient],
+    *,
+    source: str = "nutri_score",
+) -> list[ScoreFactor]:
+    factors: list[ScoreFactor] = []
+    if health.status != DataStatus.OK or health.nutri_grade is None:
+        return factors
+    grade = health.nutri_grade.value
+    base_pts = NUTRI_GRADE_SCORES[grade]
+    factors.append(
+        ScoreFactor(
+            factor="nutri_score_grade",
+            impact="positive" if grade in {"A", "B"} else "neutral" if grade == "C" else "negative",
+            detail=f"Nutri-Score grade {grade} (raw score {health.nutri_raw_score}) baseline {base_pts:.0f}/100.",
+            points=base_pts,
+            source=source,
+        )
+    )
+    if profile is not None:
+        n_specs = (
+            ("energy_kcal", "Energy", profile.energy_kcal, ENERGY_KCAL_THRESHOLDS, "kcal/100g"),
+            ("sugars_g", "Sugars", profile.sugars_g, SUGARS_G_THRESHOLDS, "g/100g"),
+            ("saturated_fat_g", "Saturated fat", profile.saturated_fat_g, SATURATED_FAT_G_THRESHOLDS, "g/100g"),
+            ("sodium_mg", "Sodium", profile.sodium_mg, SODIUM_MG_THRESHOLDS, "mg/100g"),
+        )
+        n_total = 0
+        for key, label, val, thresholds, unit in n_specs:
+            if val is None:
+                continue
+            pts = score_strictly_above(val, thresholds)
+            n_total += pts
+            if pts > 0:
+                factors.append(
+                    ScoreFactor(
+                        factor=key,
+                        impact="negative",
+                        detail=f"{label} ({val:g} {unit}) added +{pts} Nutri-Score negative point(s).",
+                        points=float(-pts),
+                        source=source,
+                    )
+                )
+        if profile.fiber_g is not None:
+            f_pts = score_strictly_above(profile.fiber_g, FIBER_G_THRESHOLDS)
+            if f_pts > 0:
+                factors.append(
+                    ScoreFactor(
+                        factor="fiber_g",
+                        impact="positive",
+                        detail=f"Fiber ({profile.fiber_g:g} g/100g) earned +{f_pts} Nutri-Score positive point(s).",
+                        points=float(f_pts),
+                        source=source,
+                    )
+                )
+        fvl_pts = score_fvl_percent(profile.fvl_percent) if profile.fvl_percent is not None else 0
+        if fvl_pts > 0:
+            factors.append(
+                ScoreFactor(
+                    factor="fvl_percent",
+                    impact="positive",
+                    detail=f"Fruits/vegetables/nuts ({profile.fvl_percent:g}%) earned +{fvl_pts} Nutri-Score positive point(s).",
+                    points=float(fvl_pts),
+                    source=source,
+                )
+            )
+        if profile.protein_g is not None:
+            p_pts = score_strictly_above(profile.protein_g, PROTEIN_G_THRESHOLDS)
+            protein_counted = not (
+                n_total >= NUTRI_SCORE_PROTEIN_CAP_N
+                and fvl_pts < NUTRI_SCORE_FVL_EXEMPTION_POINTS
+            )
+            if p_pts > 0 and protein_counted:
+                factors.append(
+                    ScoreFactor(
+                        factor="protein_g",
+                        impact="positive",
+                        detail=f"Protein ({profile.protein_g:g} g/100g) earned +{p_pts} Nutri-Score positive point(s).",
+                        points=float(p_pts),
+                        source=source,
+                    )
+                )
+            elif p_pts > 0 and not protein_counted:
+                factors.append(
+                    ScoreFactor(
+                        factor="protein_g",
+                        impact="cap",
+                        detail=f"Protein ({profile.protein_g:g} g/100g) excluded because N-points ({n_total}) >= 11 and FVL% points < 5.",
+                        points=0.0,
+                        source=source,
+                    )
+                )
+    for item in flagged:
+        deduction = HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0)
+        if deduction > 0:
+            factors.append(
+                ScoreFactor(
+                    factor=f"hazard:{item.name}",
+                    impact="negative",
+                    detail=f"Flagged {item.hazard_level}-hazard ingredient '{item.name}' deducted {deduction:.0f} pts.",
+                    points=-deduction,
+                    source=item.data_source or "hazard_db",
+                )
+            )
+    return factors
+
+
+def _build_cosmetic_score_factors(health: HealthResult) -> list[ScoreFactor]:
+    factors: list[ScoreFactor] = []
+    if health.status != DataStatus.OK or health.cosmetic_score is None:
+        return factors
+    factors.append(
+        ScoreFactor(
+            factor="base_cosmetic_score",
+            impact="neutral",
+            detail=f"Starting cosmetic safety baseline {COSMETIC_BASE_SCORE}/100.",
+            points=float(COSMETIC_BASE_SCORE),
+            source="cosmetic_scorer",
+        )
+    )
+    for hit in health.deductions:
+        factors.append(
+            ScoreFactor(
+                factor=f"hazard:{hit.matched_canonical}",
+                impact="negative",
+                detail=(
+                    f"{hit.matched_canonical} ({hit.severity.value} severity at pos {hit.position}, "
+                    f"x{hit.position_factor:g}) deducted {hit.points_deducted:.1f} pts."
+                ),
+                points=-hit.points_deducted,
+                source=hit.source_url or "hazard_db",
+            )
+        )
+    if health.capped_by_high_severity:
+        factors.append(
+            ScoreFactor(
+                factor="high_severity_cap",
+                impact="cap",
+                detail=f"Score capped at {HIGH_SEVERITY_SCORE_CAP}/100 due to high-severity hazard ingredient.",
+                points=float(health.cosmetic_score),
+                source="cosmetic_scorer",
+            )
+        )
+    return factors
+
+
+def _compute_score_confidence(
+    *,
+    domain: ProductDomain,
+    score_available: bool,
+    ingredients_list: Sequence[str],
+    hits: Sequence[IngredientHit],
+    structured_extraction: Optional[ProductExtractionResult] = None,
+    data_source: Optional[str] = None,
+    has_vision: bool = False,
+) -> Optional[ConfidenceLevel]:
+    """Deterministically compute score confidence from contributing field confidences and hazard-DB coverage.
+
+    Rules:
+    1. Unavailable scores (score_available=False) always return None.
+    2. Take the lowest confidence among fields consumed by the scorer:
+       - Food uses `nutrition_per_100g` plus `ingredients` (when ingredients exist).
+       - Cosmetic uses `ingredients`.
+       - Without Vision field-level confidences, structured catalog sources (`off`/`obf`)
+         start at 'high'; `web_search` or plain OCR/unannotated extractions start at 'medium'.
+    3. Coverage downgrades (never above 'medium' when tripped):
+       - Food without an ingredients list (hazard check skipped).
+       - Any hazard match matched only via fuzzy similarity rather than exact DB lookup.
+       - Cosmetics with fewer than 2 parsed ingredients, or < 3 ingredients with zero
+         exact hazard-DB matches.
+    """
+    if not score_available:
+        return None
+
+    rank: dict[ConfidenceLevel, int] = {"low": 0, "medium": 1, "high": 2}
+    contributing: list[ConfidenceLevel] = []
+
+    if structured_extraction is not None:
+        if domain == ProductDomain.FOOD:
+            nutr_conf = structured_extraction.nutrition_per_100g.confidence
+            if nutr_conf is not None:
+                contributing.append(nutr_conf)
+            elif data_source in {"off", "obf", "open_food_facts", "open_beauty_facts"}:
+                contributing.append("high")
+            elif structured_extraction.nutrition_per_100g.value:
+                contributing.append("medium")
+            if ingredients_list:
+                ing_conf = structured_extraction.ingredients.confidence
+                if ing_conf is not None:
+                    contributing.append(ing_conf)
+                elif data_source in {"off", "obf", "open_food_facts", "open_beauty_facts"}:
+                    contributing.append("high")
+        else:
+            ing_conf = structured_extraction.ingredients.confidence
+            if ing_conf is not None:
+                contributing.append(ing_conf)
+            elif data_source in {"off", "obf", "open_beauty_facts"}:
+                contributing.append("high")
+            else:
+                contributing.append("medium")
+    elif has_vision:
+        contributing.append("medium")
+    elif data_source == "web_search":
+        contributing.append("medium")
+    elif data_source in {"off", "obf", "open_food_facts", "open_beauty_facts", None}:
+        contributing.append("high")
+    else:
+        contributing.append("medium")
+
+    if not contributing:
+        base: ConfidenceLevel = "medium"
+    else:
+        base = min(contributing, key=lambda c: rank[c])
+
+    # Apply deterministic DB/ingredient coverage caps (only downgrades from 'high' -> 'medium').
+    if domain == ProductDomain.FOOD and not ingredients_list:
+        if rank[base] > rank["medium"]:
+            base = "medium"
+    if any(hit.match_type == "fuzzy" for hit in hits):
+        if rank[base] > rank["medium"]:
+            base = "medium"
+    if domain == ProductDomain.COSMETIC:
+        exact_matches = sum(1 for hit in hits if hit.match_type == "exact")
+        if len(ingredients_list) < 2 or (len(ingredients_list) < 3 and exact_matches == 0):
+            if rank[base] > rank["medium"]:
+                base = "medium"
+
+    return base
 
 
 def _check_by_clause(
@@ -867,22 +1148,133 @@ def _vision_nutrition_and_score(
     domain_is_food = vision.category == "food" or (
         vision.category is None and len(facts) >= 3
     )
-    core_keys = ("energy_kcal", "sugars_g", "saturated_fat_g", "sodium_mg", "protein_g")
-    if domain_is_food and all(key in facts for key in core_keys):
-        profile = NutrientProfile(
-            energy_kcal=facts["energy_kcal"],
-            sugars_g=facts["sugars_g"],
-            saturated_fat_g=facts["saturated_fat_g"],
-            sodium_mg=facts["sodium_mg"],
-            fiber_g=facts.get("fiber_g", 0.0),
-            protein_g=facts["protein_g"],
-            fvl_percent=facts.get("fvl_percent", 0.0),
-        )
+    if domain_is_food and all(key in facts for key in REQUIRED_FOOD_NUTRIENTS):
+        profile = _nutrient_profile_from_facts(facts)
         health = calculate_nutri_score(profile)
         grade = health.nutri_grade.value if health.nutri_grade is not None else None
         if health.status == DataStatus.OK and grade in NUTRI_GRADE_SCORES:
             return facts, grade, NUTRI_GRADE_SCORES[grade]
     return facts, None, None
+
+
+_UNIVERSAL_MANDATORY_CLAUSE_IDS = {
+    "6(1)(a)",
+    "6(1)(b)",
+    "6(1)(c)",
+    "6(1)(d)",
+    "6(1)(da)",
+    "6(1)(e)",
+    "6(2)",
+    "6(3)",
+}
+
+_LM_EXT_CONFIDENCE_FIELDS = (
+    "product_name",
+    "mrp",
+    "net_quantity",
+    "manufacture_date",
+    "expiry_date",
+    "batch_number",
+    "manufacturer_name",
+    "manufacturer_address",
+    "consumer_care_details",
+    "country_of_origin",
+    "fssai_license_number",
+    "isi_bis_number",
+    "cdsco_license_number",
+    "veg_non_veg_mark",
+)
+
+
+def _to_tri_state(status: ComplianceStatus | str | None) -> TriStateCheckStatus:
+    if isinstance(status, ComplianceStatus):
+        if status == ComplianceStatus.PASS:
+            return "pass"
+        if status == ComplianceStatus.FAIL:
+            return "fail"
+        return "insufficient_data"
+    norm = (status or "").casefold()
+    if norm in {"pass", "compliant", "verified"}:
+        return "pass"
+    if norm in {"fail", "non_compliant", "noncompliant"}:
+        return "fail"
+    return "insufficient_data"
+
+
+def _structured_confidences_and_sources(
+    structured: Optional[ProductExtractionResult],
+) -> tuple[dict[str, ConfidenceLevel], dict[str, str]]:
+    confidences: dict[str, ConfidenceLevel] = {}
+    sources: dict[str, str] = {}
+    if structured is None:
+        return confidences, sources
+    for field_name, src in structured.field_sources.items():
+        if src:
+            sources[field_name] = src
+    for field_name in _LM_EXT_CONFIDENCE_FIELDS:
+        field_obj = getattr(structured, field_name, None)
+        if field_obj is None:
+            continue
+        if field_obj.confidence is not None:
+            confidences[field_name] = field_obj.confidence
+        if field_obj.source and field_name not in sources:
+            sources[field_name] = field_obj.source
+    return confidences, sources
+
+
+def _summarize_legal_checks(
+    checks: Sequence[LegalMetrologyCheck],
+    *,
+    mandatory_clause_ids: set[str] | None = None,
+) -> tuple[LegalMetrologyOverallStatus, list[str], list[str], list[str], float | None]:
+    mandatory_ids = mandatory_clause_ids or _UNIVERSAL_MANDATORY_CLAUSE_IDS
+    mandatory_checks = [c for c in checks if c.clause_id in mandatory_ids]
+    failed_fields = list(
+        dict.fromkeys(
+            c.field
+            for c in checks
+            if c.field and _to_tri_state(c.check_status or c.status) == "fail"
+        )
+    )
+    missing_required_fields = list(
+        dict.fromkeys(
+            c.field
+            for c in mandatory_checks
+            if c.field and _to_tri_state(c.check_status or c.status) == "insufficient_data"
+        )
+    )
+    non_pass_fields = list(
+        dict.fromkeys(
+            c.field
+            for c in checks
+            if c.field and _to_tri_state(c.check_status or c.status) != "pass"
+        )
+    )
+    has_failure = any(_to_tri_state(c.check_status or c.status) == "fail" for c in checks)
+    all_mandatory_pass = bool(mandatory_checks) and all(
+        _to_tri_state(c.check_status or c.status) == "pass" for c in mandatory_checks
+    )
+    if has_failure:
+        overall_status: LegalMetrologyOverallStatus = "non_compliant"
+    elif all_mandatory_pass:
+        overall_status = "compliant"
+    else:
+        overall_status = "insufficient_data"
+
+    compliance_score = (
+        round(
+            sum(
+                _to_tri_state(c.check_status or c.status) == "pass"
+                for c in mandatory_checks
+            )
+            / len(mandatory_checks)
+            * 100,
+            1,
+        )
+        if mandatory_checks
+        else None
+    )
+    return overall_status, failed_fields, missing_required_fields, non_pass_fields, compliance_score
 
 
 def sync_explanation_with_legal_metrology(
@@ -953,7 +1345,7 @@ def build_effective_compliance(legal: LegalMetrology) -> ComplianceResult:
                 note=check.note or "",
             )
         )
-    if legal.compliant:
+    if legal.overall_status == "compliant" or legal.compliant:
         overall = ComplianceStatus.PASS
     elif any(c.status == ComplianceStatus.FAIL for c in mapped_checks):
         overall = ComplianceStatus.FAIL
@@ -1106,8 +1498,8 @@ def _apply_openrouter_enrichment(
         changed = True
         legal_values[field] = ai_value
         label = display_fields[field]
-        target_status = "unable_to_verify" if unidentified else "compliant"
-        target_check_status = "unable_to_verify" if unidentified else "pass"
+        target_status = "compliant"
+        target_check_status: TriStateCheckStatus = "pass"
 
         matching_indices = [
             index
@@ -1115,16 +1507,14 @@ def _apply_openrouter_enrichment(
             if check.field == field
             and not (
                 check.clause_id == "6(3)"
-                and check.status.casefold() in {"fail", "non_compliant"}
+                and _to_tri_state(check.check_status or check.status) == "fail"
             )
         ]
         valid_ai_mrp = field == "mrp" and parse_mrp(ai_value).found
         if valid_ai_mrp:
-            target_status = "unable_to_verify" if unidentified else "compliant"
-            target_check_status = "unable_to_verify" if unidentified else "pass"
-        if unidentified:
-            field_statuses[label] = "unable_to_verify"
-        elif valid_ai_mrp or field_statuses.get(label) != "non_compliant":
+            target_status = "compliant"
+            target_check_status = "pass"
+        if valid_ai_mrp or field_statuses.get(label) != "non_compliant":
             field_statuses[label] = "compliant"
             verified_fields.append(label)
             resolved_fields.add(field)
@@ -1133,15 +1523,16 @@ def _apply_openrouter_enrichment(
             for index in matching_indices:
                 check = checks[index]
                 if (
-                    unidentified
-                    or valid_ai_mrp
-                    or check.status.casefold() not in {"fail", "non_compliant"}
+                    valid_ai_mrp
+                    or _to_tri_state(check.check_status or check.status) != "fail"
                 ):
                     checks[index] = check.model_copy(
                         update={
                             "status": target_check_status,
+                            "check_status": target_check_status,
                             "extracted_value": ai_value,
                             "source": "ocr_ai",
+                            "reason": check.reason or check.note or "Extracted from label text.",
                         }
                     )
         else:
@@ -1150,27 +1541,30 @@ def _apply_openrouter_enrichment(
                     clause_id=f"field.{field}",
                     title=label,
                     status=target_check_status,
+                    check_status=target_check_status,
                     field=field,
                     extracted_value=ai_value,
                     source="ocr_ai",
+                    reason="Extracted from label text.",
                 )
             )
 
         # Adding a 6-digit PIN in manufacturer_address satisfies clause 6(1)(a).
         if (
-            not unidentified
-            and field == "manufacturer_address"
+            field == "manufacturer_address"
             and ai_value
-            and re.search(r"\b\d{6}\b", ai_value)
+            and re.search(r"\b[1-9]\d{5}\b", ai_value)
         ):
             for index, check in enumerate(checks):
                 if check.clause_id == "6(1)(a)":
                     checks[index] = check.model_copy(
                         update={
                             "status": "pass",
+                            "check_status": "pass",
                             "extracted_value": check.extracted_value
                             or legal_values.get("manufacturer_name"),
                             "note": "Valid 6-digit Indian PIN code found.",
+                            "reason": "Valid 6-digit Indian PIN code found.",
                             "source": "ocr_ai",
                         }
                     )
@@ -1187,13 +1581,16 @@ def _apply_openrouter_enrichment(
 def _build_product_legal_context(
     raw_text: str,
     product: Product,
-    domain: ProductDomain,
+    domain: ProductDomain | None,
+    *,
+    structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> dict[str, Any]:
     evidence_text = _legal_evidence_text(raw_text, product)
     result = evaluate_legal_metrology(
         evidence_text,
         domain=domain,
         product_name=_product_name(product),
+        extraction=structured_extraction,
     )
     manufacturer_name, manufacturer_address = _manufacturer_fields(evidence_text)
     manufacturer = parse_manufacturer_and_contact(evidence_text)
@@ -1325,11 +1722,12 @@ def _build_product_legal_context(
     for check in result.checks:
         field = check.field or clause_fields.get(check.clause_id)
         label = display_fields.get(field or "")
+        tri_status = _to_tri_state(check.status)
         status = {
-            ComplianceStatus.PASS: "compliant",
-            ComplianceStatus.FAIL: "non_compliant",
-            ComplianceStatus.UNKNOWN: "missing",
-        }[check.status]
+            "pass": "compliant",
+            "fail": "non_compliant",
+            "insufficient_data": "missing",
+        }[tri_status]
         if label and not (
             check.status == ComplianceStatus.PASS and not check.extracted_value
         ):
@@ -1338,22 +1736,26 @@ def _build_product_legal_context(
                 field_statuses[label] = status
             if check.status == ComplianceStatus.PASS and check.extracted_value:
                 verified_fields.append(label)
-        source = None
-        if ocr_clause_present.get(check.clause_id):
-            source = "ocr"
-        elif check.extracted_value or (
-            check.clause_id == "6(1)(b)" and product.name
-        ):
-            source = "product_metadata"
+        source = check.source
+        if not source:
+            if ocr_clause_present.get(check.clause_id):
+                source = "ocr"
+            elif check.extracted_value or (
+                check.clause_id == "6(1)(b)" and product.name
+            ):
+                source = "product_metadata"
         checks.append(
             LegalMetrologyCheck(
                 clause_id=check.clause_id,
                 title=check.title,
-                status=check.status.value,
+                status=tri_status,
+                check_status=tri_status,
                 field=field,
                 extracted_value=check.extracted_value,
                 note=check.note or None,
+                reason=check.note or None,
                 source=source,
+                confidence=check.confidence,
             )
         )
 
@@ -1497,7 +1899,26 @@ def _build_product_legal_context(
             "fssai_license_number"
         )
         or license_value,
+        "isi_bis_number": result.declarations.get("isi_bis_number"),
+        "cdsco_license_number": result.declarations.get("cdsco_license_number"),
+        "veg_non_veg_mark": result.declarations.get("veg_non_veg_mark"),
     }
+    ext_field_present: dict[str, bool] = {}
+    if structured_extraction is not None:
+        for f_name in (
+            "mrp",
+            "net_quantity",
+            "manufacture_date",
+            "expiry_date",
+            "batch_number",
+            "manufacturer_name",
+            "manufacturer_address",
+            "country_of_origin",
+            "consumer_care_details",
+            "fssai_license_number",
+        ):
+            ef = getattr(structured_extraction, f_name, None)
+            ext_field_present[f_name] = bool(ef is not None and ef.value is not None)
     off_candidates = {
         "mrp": _off_metadata_value(
             product.off_data, "mrp", "mrp_display", "max_retail_price"
@@ -1535,19 +1956,19 @@ def _build_product_legal_context(
         or off_license_value,
     }
     ocr_field_present = {
-        "mrp": ocr_mrp.found,
-        "net_quantity": ocr_quantity.found,
-        "manufacture_date": bool(ocr_dates.mfg_date_raw),
-        "expiry_date": bool(ocr_dates.expiry_raw),
-        "batch_number": bool(ocr_batch),
-        "manufacturer_name": bool(ocr_manufacturer.manufacturer_name),
-        "manufacturer_address": bool(ocr_manufacturer.manufacturer_address),
-        "country_of_origin": bool(ocr_manufacturer.country_of_origin),
+        "mrp": ocr_mrp.found or ext_field_present.get("mrp", False),
+        "net_quantity": ocr_quantity.found or ext_field_present.get("net_quantity", False),
+        "manufacture_date": bool(ocr_dates.mfg_date_raw) or ext_field_present.get("manufacture_date", False),
+        "expiry_date": bool(ocr_dates.expiry_raw) or ext_field_present.get("expiry_date", False),
+        "batch_number": bool(ocr_batch) or ext_field_present.get("batch_number", False),
+        "manufacturer_name": bool(ocr_manufacturer.manufacturer_name) or ext_field_present.get("manufacturer_name", False),
+        "manufacturer_address": bool(ocr_manufacturer.manufacturer_address) or ext_field_present.get("manufacturer_address", False),
+        "country_of_origin": bool(ocr_manufacturer.country_of_origin) or ext_field_present.get("country_of_origin", False),
         "consumer_care_details": bool(
             ocr_manufacturer.consumer_care_phone
             or ocr_manufacturer.consumer_care_email
-        ),
-        "fssai_license_number": bool(ocr_license),
+        ) or ext_field_present.get("consumer_care_details", False),
+        "fssai_license_number": bool(ocr_license) or ext_field_present.get("fssai_license_number", False),
     }
     off_verified_fields = {
         field: value
@@ -1563,13 +1984,15 @@ def _build_product_legal_context(
                 checks[index] = check.model_copy(
                     update={
                         "status": "pass",
+                        "check_status": "pass",
                         "extracted_value": check.extracted_value or value,
                         "source": "open_food_facts",
+                        "reason": check.reason or check.note or "Verified from product database.",
                     }
                 )
 
     for field, value in legal_values.items():
-        if not value:
+        if not value or field not in display_fields:
             continue
         label = display_fields[field]
         associated_checks = [check for check in checks if check.field == field]
@@ -1577,45 +2000,54 @@ def _build_product_legal_context(
             status = (
                 "non_compliant"
                 if any(
-                    check.status in {"fail", ComplianceStatus.FAIL.value}
+                    _to_tri_state(check.check_status or check.status) == "fail"
                     for check in associated_checks
                 )
                 else "compliant"
                 if any(
-                    check.status in {"pass", ComplianceStatus.PASS.value}
+                    _to_tri_state(check.check_status or check.status) == "pass"
                     for check in associated_checks
                 )
                 else "compliant"
                 if field in off_verified_fields
-                else "unable_to_verify"
+                else "missing"
             )
             for index, check in enumerate(checks):
                 if check.field == field:
                     checks[index] = check.model_copy(
                         update={
-                            "extracted_value": value,
+                            "extracted_value": check.extracted_value or value,
                             "source": (
-                                "ocr"
-                                if ocr_field_present.get(field)
-                                else "open_food_facts"
-                                if field in off_verified_fields
-                                else check.source or "engine"
+                                check.source
+                                or (
+                                    "ocr"
+                                    if ocr_field_present.get(field)
+                                    else "open_food_facts"
+                                    if field in off_verified_fields
+                                    else "engine"
+                                )
                             ),
                         }
                     )
         else:
-            status = (
-                "compliant"
-                if ocr_field_present.get(field) or field in off_verified_fields
-                else "unable_to_verify"
+            is_verified = bool(
+                ocr_field_present.get(field) or field in off_verified_fields
             )
+            status = "compliant" if is_verified else "missing"
+            tri_fallback: TriStateCheckStatus = "pass" if is_verified else "insufficient_data"
             checks.append(
                 LegalMetrologyCheck(
                     clause_id=f"field.{field}",
                     title=label,
-                    status=status,
+                    status=tri_fallback,
+                    check_status=tri_fallback,
                     field=field,
                     extracted_value=value,
+                    reason=(
+                        "Declaration present on label or product record."
+                        if is_verified
+                        else "Partial declaration present; verification incomplete."
+                    ),
                     source=(
                         "ocr"
                         if ocr_field_present.get(field)
@@ -1641,11 +2073,14 @@ def _build_product_legal_context(
         for field in missing_fields
         if field not in off_verified_fields
     ]
+    field_confidences, field_sources = _structured_confidences_and_sources(structured_extraction)
     return {
         "result": result,
         "legal_values": legal_values,
         "checks": checks,
         "field_statuses": field_statuses,
+        "field_confidences": field_confidences,
+        "field_sources": field_sources,
         "verified_fields": verified_fields,
         "filtered_missing": filtered_missing,
         "display_fields": display_fields,
@@ -1660,16 +2095,24 @@ def _build_product_legal_context(
 def _legal_metrology(
     raw_text: str,
     product: Product,
-    domain: ProductDomain,
+    domain: ProductDomain | None,
     *,
     timings: Optional[dict[str, float]] = None,
     precomputed_ai_fields: Any = AI_UNSET,
+    structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> tuple[LegalMetrology, ComplianceResult]:
-    ctx = _build_product_legal_context(raw_text, product, domain)
+    ctx = _build_product_legal_context(
+        raw_text,
+        product,
+        domain,
+        structured_extraction=structured_extraction,
+    )
     result = ctx["result"]
     legal_values = ctx["legal_values"]
     checks = ctx["checks"]
     field_statuses = ctx["field_statuses"]
+    field_confidences = ctx["field_confidences"]
+    field_sources = ctx["field_sources"]
     verified_fields = ctx["verified_fields"]
     filtered_missing = ctx["filtered_missing"]
     display_fields = ctx["display_fields"]
@@ -1700,35 +2143,29 @@ def _legal_metrology(
                 if field_statuses.get(field) == "compliant"
             )
         )
-        mandatory_eval_checks = [
-            check for check in checks if check.clause_id in mandatory_clause_ids
+    (
+        overall_status,
+        failed_fields,
+        missing_required_fields,
+        non_pass_fields,
+        summary_score,
+    ) = _summarize_legal_checks(checks, mandatory_clause_ids=mandatory_clause_ids)
+    compliance_score = summary_score if summary_score is not None else compliance_score
+    final_missing = list(
+        dict.fromkeys([*(filtered_missing or []), *missing_required_fields, *failed_fields])
+    )
+    if non_pass_fields:
+        final_missing = [
+            f
+            for f in final_missing
+            if f in set(non_pass_fields) or f in set(filtered_missing)
         ]
-        if mandatory_eval_checks:
-            compliance_score = round(
-                sum(
-                    check.status.casefold() in {"pass", "compliant"}
-                    for check in mandatory_eval_checks
-                )
-                / len(mandatory_eval_checks)
-                * 100,
-                1,
-            )
-        has_failure = any(
-            check.status.casefold() in {"fail", "non_compliant"}
-            for check in checks
-        )
-        all_mandatory_pass = bool(mandatory_eval_checks) and all(
-            check.status.casefold() in {"pass", "compliant"}
-            for check in mandatory_eval_checks
-        )
-        overall_compliant = not has_failure and all_mandatory_pass
-        if overall_compliant:
-            notes = ["All evaluated mandatory declarations passed."]
-    else:
-        overall_compliant = result.overall_status == ComplianceStatus.PASS
+    if overall_status == "compliant":
+        final_missing = []
+        notes = ["All evaluated mandatory declarations passed."]
 
     legal = LegalMetrology(
-        compliant=overall_compliant,
+        overall_status=overall_status,
         mrp=legal_values["mrp"],
         net_quantity=legal_values["net_quantity"],
         expiry_date=legal_values["expiry_date"],
@@ -1739,7 +2176,14 @@ def _legal_metrology(
         consumer_care_details=legal_values["consumer_care_details"],
         country_of_origin=legal_values["country_of_origin"],
         fssai_license_number=legal_values["fssai_license_number"],
-        missing_fields=filtered_missing,
+        isi_bis_number=legal_values.get("isi_bis_number"),
+        cdsco_license_number=legal_values.get("cdsco_license_number"),
+        veg_non_veg_mark=legal_values.get("veg_non_veg_mark"),
+        product_expired=result.product_expired,
+        expiry_warning=result.expiry_warning,
+        missing_fields=final_missing,
+        missing_required_fields=missing_required_fields,
+        failed_fields=failed_fields,
         compliance_score=compliance_score,
         notes=" ".join(
             notes
@@ -1747,7 +2191,7 @@ def _legal_metrology(
                 [
                     "Barcode lookup — scan back-of-pack label photo to verify printed MRP, batch, and expiry date"
                 ]
-                if not raw_text.strip()
+                if not raw_text.strip() and structured_extraction is None
                 else []
             )
         ),
@@ -1772,6 +2216,8 @@ def _legal_metrology(
         + (["Vegetarian mark"] if domain == ProductDomain.COSMETIC else []),
         verified_fields=list(dict.fromkeys(verified_fields)),
         field_statuses=field_statuses,
+        field_confidences=field_confidences,
+        field_sources=field_sources,
         checks=checks,
         clause_checks=checks,
         verified_declarations=list(dict.fromkeys(verified_fields)),
@@ -1824,10 +2270,23 @@ def _rank_and_map_alternatives(
     product: Product,
     target: NormalizedProduct,
     target_health: HealthResult,
-    target_score: float,
+    target_score: Optional[float],
     catalog: Sequence[HazardEntry],
     exact_only_catalog: Sequence[HazardEntry],
-) -> tuple[list[AlternativeRecommendation], list[AlternativeProduct]]:
+) -> tuple[
+    list[AlternativeRecommendation],
+    list[AlternativeProduct],
+    Literal["ok", "insufficient_data", "none_found"],
+    Optional[str],
+]:
+    if target_score is None or target_health.status != DataStatus.OK:
+        return (
+            [],
+            [],
+            "insufficient_data",
+            "Cannot suggest better alternatives because the target product's safety/health score could not be computed.",
+        )
+
     rows = (
         db.query(Product)
         .filter(
@@ -1868,7 +2327,7 @@ def _rank_and_map_alternatives(
             recommendation.product.domain,
             [hit.severity.value for hit in candidate_hits],
         )
-        if not score_available or candidate_score <= target_score:
+        if not score_available or candidate_score is None or candidate_score <= target_score:
             continue
         alternatives.append(
             AlternativeProduct(
@@ -1898,7 +2357,14 @@ def _rank_and_map_alternatives(
         selected_recommendations.append(recommendation)
         if len(alternatives) == 3:
             break
-    return selected_recommendations, alternatives
+    if not alternatives:
+        return (
+            [],
+            [],
+            "none_found",
+            "No higher-scoring alternatives were found in the catalog.",
+        )
+    return selected_recommendations, alternatives, "ok", None
 
 
 def extract_text_from_image(image_bytes: bytes) -> Optional[str]:
@@ -2033,7 +2499,11 @@ def _apply_structured_extraction_fields(
             "variant": structured.variant.value,
             "allergens": list(structured.allergens.value or []),
             "claims": list(structured.claims.value or []),
-            "warnings": list(structured.warnings.value or []),
+            "warnings": list(
+                dict.fromkeys(
+                    [*(response.warnings or []), *(structured.warnings.value or [])]
+                )
+            ),
             "nutrition_per_serving": dict(structured.nutrition_per_serving.value or {}),
             "serving_size": structured.serving_size.value,
             "veg_non_veg_mark": structured.veg_non_veg_mark.value,
@@ -2065,7 +2535,11 @@ class EngineAdapter:
         vision = (
             precomputed_ai_fields
             if isinstance(precomputed_ai_fields, VisionLabelExtraction)
-            else None
+            else (
+                product_extraction_to_vision_extraction(structured_extraction)
+                if structured_extraction is not None
+                else None
+            )
         )
         vision_ingredients = (
             ", ".join(vision.ingredients)
@@ -2085,6 +2559,30 @@ class EngineAdapter:
         )
         if not ingredients_text and ingredients_list:
             ingredients_text = ", ".join(ingredients_list)
+        effective_category: Optional[str] = resolve_product_classification(
+            product=product,
+            vision=vision,
+            ocr_text=text,
+            ingredients_text=ingredients_text,
+            ingredients_list=ingredients_list,
+            category_hint=category_hint,
+            allow_unknown=True,
+        )
+        eval_domain = (
+            ProductDomain(effective_category)
+            if effective_category in {"food", "cosmetic"}
+            else None
+        )
+        result = evaluate_legal_metrology(
+            evidence_text,
+            domain=eval_domain,
+            product_name=(
+                (structured_extraction.product_name.value if structured_extraction else None)
+                or (vision.product_name if vision else None)
+                or (product.name if product else None)
+            ),
+            extraction=structured_extraction,
+        )
         labels = {
             "mrp": "MRP",
             "net_quantity": "Net quantity",
@@ -2096,31 +2594,59 @@ class EngineAdapter:
             "consumer_care_details": "Consumer care",
             "country_of_origin": "Country of origin",
             "fssai_license_number": "FSSAI license",
+            "product_name": "Product name",
+            "veg_mark": "Vegetarian mark",
         }
-        checks = [
-            LegalMetrologyCheck(
-                clause_id=f"field.{field}",
-                title=labels[field],
-                status="unable_to_verify",
-                field=field,
-                extracted_value=value,
-                source="ocr",
+        for key in (
+            "mrp",
+            "net_quantity",
+            "manufacture_date",
+            "expiry_date",
+            "batch_number",
+            "manufacturer_name",
+            "manufacturer_address",
+            "consumer_care_details",
+            "country_of_origin",
+            "fssai_license_number",
+            "isi_bis_number",
+            "cdsco_license_number",
+            "veg_non_veg_mark",
+        ):
+            if result.declarations.get(key) and not legal_values.get(key):
+                legal_values[key] = result.declarations[key]
+
+        checks: list[LegalMetrologyCheck] = []
+        field_statuses: dict[str, str] = {}
+        verified_fields: list[str] = []
+        for c in result.checks:
+            tri = _to_tri_state(c.status)
+            field_key = c.field
+            label = labels.get(field_key or "")
+            if label and not (tri == "pass" and not c.extracted_value):
+                prev = field_statuses.get(label)
+                mapped_field_status = {
+                    "pass": "compliant",
+                    "fail": "non_compliant",
+                    "insufficient_data": "missing",
+                }[tri]
+                if prev != "non_compliant":
+                    field_statuses[label] = mapped_field_status
+                if tri == "pass" and c.extracted_value:
+                    verified_fields.append(label)
+            checks.append(
+                LegalMetrologyCheck(
+                    clause_id=c.clause_id,
+                    title=c.title,
+                    status=tri,
+                    check_status=tri,
+                    field=field_key,
+                    extracted_value=c.extracted_value,
+                    note=c.note or None,
+                    reason=c.note or None,
+                    source=c.source or "ocr",
+                    confidence=c.confidence,
+                )
             )
-            for field, value in legal_values.items()
-            if value
-        ]
-        field_statuses = {
-            labels[field]: "compliant"
-            if vision is not None and legal_values.get(field)
-            else "unable_to_verify"
-            for field, value in legal_values.items()
-            if value
-        }
-        verified_fields: list[str] = [
-            labels[field]
-            for field, value in legal_values.items()
-            if value
-        ]
         _apply_openrouter_enrichment(
             text,
             legal_values=legal_values,
@@ -2130,43 +2656,99 @@ class EngineAdapter:
             missing_fields=[],
             display_fields=labels,
             off_verified_fields={},
-            unidentified=True,
+            unidentified=False,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
         )
+        (
+            overall_status,
+            failed_fields,
+            missing_required_fields,
+            non_pass_fields,
+            compliance_score,
+        ) = _summarize_legal_checks(checks)
         verified_fields = list(
             dict.fromkeys(
                 [
-                    *verified_fields,
-                    *(labels[field] for field, value in legal_values.items() if value),
+                    *(f for f in verified_fields if field_statuses.get(f) == "compliant"),
+                    *(
+                        labels[field]
+                        for field, value in legal_values.items()
+                        if value and field in labels and field_statuses.get(labels[field]) == "compliant"
+                    ),
                 ]
             )
         )
+        field_confidences, field_sources = _structured_confidences_and_sources(
+            structured_extraction
+        )
+        note_parts: list[str] = []
+        if failed_fields:
+            failed_titles = "; ".join(
+                f"{c.clause_id} {c.title}"
+                + (f" — {c.reason or c.note}" if (c.reason or c.note) else "")
+                for c in checks
+                if _to_tri_state(c.check_status or c.status) == "fail"
+            )
+            note_parts.append(f"Failed clauses: {failed_titles}")
+        if missing_required_fields:
+            unknown_titles = "; ".join(
+                f"{c.clause_id} {c.title}"
+                for c in checks
+                if _to_tri_state(c.check_status or c.status) == "insufficient_data"
+                and c.clause_id in _UNIVERSAL_MANDATORY_CLAUSE_IDS
+            )
+            if unknown_titles:
+                note_parts.append(
+                    f"Unverified/unknown fields due to partial or missing label text: {unknown_titles}."
+                )
+        if eval_domain is None:
+            note_parts.append(
+                "Product category could not be identified; universal Legal Metrology clauses were evaluated."
+            )
+        elif overall_status == "compliant" and not note_parts:
+            note_parts.append("All evaluated mandatory declarations passed.")
+
         legal = LegalMetrology(
-            compliant=False,
-            **legal_values,
-            notes=(
-                "Product category could not be identified. Legal-metrology "
-                "compliance checks were not run."
-            ),
+            overall_status=overall_status,
+            mrp=legal_values.get("mrp"),
+            net_quantity=legal_values.get("net_quantity"),
+            expiry_date=legal_values.get("expiry_date"),
+            manufacture_date=legal_values.get("manufacture_date"),
+            batch_number=legal_values.get("batch_number"),
+            manufacturer_name=legal_values.get("manufacturer_name"),
+            manufacturer_address=legal_values.get("manufacturer_address"),
+            consumer_care_details=legal_values.get("consumer_care_details"),
+            country_of_origin=legal_values.get("country_of_origin"),
+            fssai_license_number=legal_values.get("fssai_license_number"),
+            isi_bis_number=legal_values.get("isi_bis_number"),
+            cdsco_license_number=legal_values.get("cdsco_license_number"),
+            veg_non_veg_mark=legal_values.get("veg_non_veg_mark"),
+            product_expired=result.product_expired,
+            expiry_warning=result.expiry_warning,
+            missing_fields=non_pass_fields if overall_status != "compliant" else [],
+            missing_required_fields=missing_required_fields,
+            failed_fields=failed_fields,
+            compliance_score=compliance_score,
+            notes=" ".join(note_parts) or None,
             verified_fields=verified_fields,
             verified_declarations=verified_fields,
             field_statuses=field_statuses,
+            field_confidences=field_confidences,
+            field_sources=field_sources,
             checks=checks,
             clause_checks=checks,
             raw_ocr_text=text or None,
         )
-        effective_category: Optional[str] = resolve_product_classification(
-            product=product,
-            vision=vision,
-            ocr_text=text,
-            ingredients_text=ingredients_text,
-            ingredients_list=ingredients_list,
-            category_hint=category_hint,
-            allow_unknown=True,
-        )
         flagged: list[FlaggedIngredient] = []
+        hits: list[IngredientHit] = []
+        cosmetic_health: Optional[HealthResult] = None
         cosmetic_safety_score: Optional[float] = None
+        low_conf_cosmetic_ingredients = bool(
+            effective_category == "cosmetic"
+            and structured_extraction is not None
+            and structured_extraction.ingredients.confidence == "low"
+        )
         if db is not None and effective_category in {"food", "cosmetic"}:
             target_domain = ProductDomain(effective_category)
             hazard_records = (
@@ -2187,7 +2769,10 @@ class EngineAdapter:
                     target_domain,
                 )
                 flagged = _map_hazard_hits(hits, records_by_name)
-                if target_domain == ProductDomain.COSMETIC:
+                if (
+                    target_domain == ProductDomain.COSMETIC
+                    and not low_conf_cosmetic_ingredients
+                ):
                     cosmetic_health = calculate_cosmetic_score(
                         ingredients_text or "",
                         ingredients_list,
@@ -2197,18 +2782,30 @@ class EngineAdapter:
                     if cosmetic_health.status == DataStatus.OK:
                         cosmetic_safety_score = cosmetic_health.cosmetic_score
 
+        score_factors: list[ScoreFactor] = []
+        missing_score_fields: list[str] = []
+        score_reason: Optional[str] = None
+        score_confidence: Optional[ConfidenceLevel] = None
+        food_health: Optional[HealthResult] = None
+        food_profile: Optional[NutrientProfile] = None
+
         if effective_category == "cosmetic":
             vision_nutrition, vision_nutri_grade, vision_score = {}, None, None
             merged_nutrition = {}
-        else:
-            vision_nutrition, vision_nutri_grade, vision_score = _vision_nutrition_and_score(
-                vision
-            )
-            if vision_score is not None and flagged:
-                deductions = sum(
-                    HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
+            if cosmetic_safety_score is not None and cosmetic_health is not None:
+                score_factors = _build_cosmetic_score_factors(cosmetic_health)
+            elif low_conf_cosmetic_ingredients:
+                missing_score_fields = ["ingredients"]
+                score_reason = (
+                    "Cosmetic safety score unavailable because extracted INCI ingredients have low confidence."
                 )
-                vision_score = max(0.0, min(100.0, vision_score - deductions))
+            else:
+                missing_score_fields = ["ingredients"]
+                score_reason = (
+                    "Cosmetic safety score unavailable because ingredient data is missing."
+                )
+        else:
+            vision_nutrition, _, _ = _vision_nutrition_and_score(vision)
             off_nutrition = (
                 _nutrition_facts(_read_off_data(product.off_data).get("nutriments"))
                 if product
@@ -2218,14 +2815,60 @@ class EngineAdapter:
                 else {}
             )
             merged_nutrition = {**vision_nutrition, **off_nutrition}
+            vision_nutri_grade = None
+            vision_score = None
+            if effective_category == "food":
+                food_profile = _nutrient_profile_from_facts(merged_nutrition)
+                missing_score_fields = _missing_food_score_fields(
+                    food_profile, merged_nutrition
+                )
+                if not missing_score_fields:
+                    food_health = calculate_nutri_score(food_profile)
+                    vision_score, vision_nutri_grade, _, ok = _api_score(
+                        food_health,
+                        ProductDomain.FOOD,
+                        [item.hazard_level for item in flagged],
+                    )
+                    if ok:
+                        score_factors = _build_food_score_factors(
+                            food_profile,
+                            food_health,
+                            flagged,
+                            source=(
+                                "openrouter_vision"
+                                if vision_nutrition
+                                else "open_food_facts"
+                            ),
+                        )
+                if vision_score is None:
+                    score_reason = (
+                        "Nutri-Score unavailable: missing required nutrients ("
+                        + ", ".join(missing_score_fields)
+                        + ")."
+                        if missing_score_fields
+                        else "Nutri-Score unavailable because required nutrition values are missing."
+                    )
+            else:
+                score_reason = "Product category could not be identified; safety scoring skipped."
+
         effective_score = vision_score if vision_score is not None else cosmetic_safety_score
+        score_status: ScoreStatus = "ok" if effective_score is not None else "insufficient_data"
+        if effective_score is not None and effective_category in {"food", "cosmetic"}:
+            score_confidence = _compute_score_confidence(
+                domain=ProductDomain(effective_category),
+                score_available=True,
+                ingredients_list=ingredients_list,
+                hits=hits,
+                structured_extraction=structured_extraction,
+                has_vision=vision is not None,
+            )
 
         negative_points: list[str] = []
         if vision is None or not (vision.product_name or vision.category):
-            negative_points.append(
-                "Product name and category are unavailable; scoring and compliance "
-                "evaluation were not run."
-            )
+            if effective_category is None:
+                negative_points.append(
+                    "Product name and category are unavailable; safety scoring was skipped."
+                )
         high_hazards = [item for item in flagged if item.hazard_level == "high"]
         if high_hazards:
             negative_points.append(
@@ -2238,6 +2881,10 @@ class EngineAdapter:
             )
         if not ingredients_list:
             negative_points.append("No ingredients declaration was extracted from OCR.")
+        if effective_score is None and score_reason and effective_category in {"food", "cosmetic"}:
+            negative_points.append(score_reason)
+        if legal.product_expired and legal.expiry_warning:
+            negative_points.append(legal.expiry_warning)
 
         positive_points: list[str] = []
         if effective_score is not None and effective_score >= 75:
@@ -2252,7 +2899,18 @@ class EngineAdapter:
             negative_points=negative_points,
             ingredients_count=len(ingredients_list),
         )
-        tier = _rating_tier(effective_score) if effective_score is not None else None
+        tier = _rating_tier(effective_score)
+        resp_warnings = (
+            [legal.expiry_warning] if legal.product_expired and legal.expiry_warning else []
+        )
+        alt_reason = (
+            "Cannot suggest better alternatives because the target product's safety/health score could not be computed."
+            if effective_score is None
+            else "No higher-scoring alternatives were found for this label scan."
+        )
+        alt_status: Literal["ok", "insufficient_data", "none_found"] = (
+            "insufficient_data" if effective_score is None else "none_found"
+        )
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
             id=None,
@@ -2263,11 +2921,19 @@ class EngineAdapter:
             product_type=normalize_product_type(effective_category),
             score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
-            rating_label=_rating_label(tier) if tier is not None else None,
+            rating_label=_rating_label(tier),
             nutri_score=None if effective_category == "cosmetic" else vision_nutri_grade,
             safety_score=round(cosmetic_safety_score, 1)
             if cosmetic_safety_score is not None
             else None,
+            score_status=score_status,
+            score_confidence=score_confidence,
+            score_reason=score_reason,
+            missing_score_fields=missing_score_fields,
+            score_factors=score_factors,
+            warnings=resp_warnings,
+            product_expired=legal.product_expired,
+            expiry_warning=legal.expiry_warning,
             summary=(
                 "Cosmetic formulation and INCI safety declarations extracted directly from the label."
                 if effective_category == "cosmetic"
@@ -2286,8 +2952,10 @@ class EngineAdapter:
             negative_points=negative_points,
             legal_metrology=legal,
             alternatives=[],
+            alternatives_status=alt_status,
+            alternatives_reason=alt_reason,
             scanned_at=datetime.now(timezone.utc).isoformat(),
-            pack_verified=False,
+            pack_verified=legal.compliant,
             nutrition_facts=merged_nutrition,
         )
         return _apply_structured_extraction_fields(resp, structured_extraction, product)
@@ -2345,7 +3013,11 @@ class EngineAdapter:
             vision_input = (
                 precomputed_ai_fields
                 if isinstance(precomputed_ai_fields, VisionLabelExtraction)
-                else None
+                else (
+                    product_extraction_to_vision_extraction(structured_extraction)
+                    if structured_extraction is not None
+                    else None
+                )
             )
             vision_nutrition_facts, vision_nutri_grade, vision_score = (
                 _vision_nutrition_and_score(vision_input)
@@ -2355,7 +3027,11 @@ class EngineAdapter:
         vision_input = (
             precomputed_ai_fields
             if isinstance(precomputed_ai_fields, VisionLabelExtraction)
-            else None
+            else (
+                product_extraction_to_vision_extraction(structured_extraction)
+                if structured_extraction is not None
+                else None
+            )
         )
         if domain == ProductDomain.COSMETIC:
             vision_nutri_grade, vision_score = None, None
@@ -2397,26 +3073,22 @@ class EngineAdapter:
             user_ingredient_preferences,
         )
         normalized_product = _normalized_product(product, ingredients_text)
-        if (
-            domain == ProductDomain.FOOD
-            and (
-                normalized_product.nutrients is None
-                or normalized_product.nutrients.energy_kcal is None
-            )
-            and nutrition_facts
-        ):
+        normalized_product = _normalized_product(product, ingredients_text)
+        if domain == ProductDomain.FOOD and nutrition_facts:
+            existing_nutrients = normalized_product.nutrients
+            merged_facts = {
+                **nutrition_facts,
+                **(
+                    {
+                        k: getattr(existing_nutrients, k)
+                        for k in REQUIRED_FOOD_NUTRIENTS
+                        if existing_nutrients is not None
+                        and getattr(existing_nutrients, k, None) is not None
+                    }
+                ),
+            }
             normalized_product = normalized_product.model_copy(
-                update={
-                    "nutrients": NutrientProfile(
-                        energy_kcal=nutrition_facts.get("energy_kcal"),
-                        sugars_g=nutrition_facts.get("sugars_g"),
-                        saturated_fat_g=nutrition_facts.get("saturated_fat_g"),
-                        sodium_mg=nutrition_facts.get("sodium_mg"),
-                        fiber_g=nutrition_facts.get("fiber_g"),
-                        protein_g=nutrition_facts.get("protein_g"),
-                        fvl_percent=nutrition_facts.get("fvl_percent"),
-                    )
-                }
+                update={"nutrients": _nutrient_profile_from_facts(merged_facts)}
             )
         health = _health_result(
             normalized_product,
@@ -2424,16 +3096,45 @@ class EngineAdapter:
             exact_only_catalog,
             personal_alerts,
         )
-        score, nutri_score, safety_score, score_available = _api_score(
-            health,
-            domain,
-            [item.hazard_level for item in flagged],
+        low_conf_cosmetic = bool(
+            domain == ProductDomain.COSMETIC
+            and structured_extraction is not None
+            and structured_extraction.ingredients.confidence == "low"
         )
-        unavailable_message = (
-            "Nutri-Score unavailable because required nutrition values are missing."
-            if domain == ProductDomain.FOOD
-            else "Cosmetic safety score unavailable because ingredient data is missing."
-        )
+        if low_conf_cosmetic:
+            score, nutri_score, safety_score, score_available = None, None, None, False
+            health = HealthResult(
+                status=DataStatus.INSUFFICIENT_DATA,
+                domain=ProductDomain.COSMETIC,
+                personal_alerts=list(personal_alerts),
+            )
+        else:
+            score, nutri_score, safety_score, score_available = _api_score(
+                health,
+                domain,
+                [item.hazard_level for item in flagged],
+            )
+        missing_score_fields: list[str] = []
+        if domain == ProductDomain.FOOD and not score_available:
+            missing_score_fields = _missing_food_score_fields(
+                normalized_product.nutrients, nutrition_facts
+            )
+            unavailable_message = (
+                "Nutri-Score unavailable: missing required nutrients ("
+                + ", ".join(missing_score_fields)
+                + ")."
+                if missing_score_fields
+                else "Nutri-Score unavailable because required nutrition values are missing."
+            )
+        elif domain == ProductDomain.COSMETIC and not score_available:
+            missing_score_fields = ["ingredients"]
+            unavailable_message = (
+                "Cosmetic safety score unavailable because extracted INCI ingredients have low confidence."
+                if low_conf_cosmetic
+                else "Cosmetic safety score unavailable because ingredient data is missing."
+            )
+        else:
+            unavailable_message = ""
 
         legal_metrology, _ = _legal_metrology(
             ocr_text or "",
@@ -2441,9 +3142,10 @@ class EngineAdapter:
             domain,
             timings=timings,
             precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
         )
         effective_compliance = build_effective_compliance(legal_metrology)
-        ranked_alternatives, alternatives = _rank_and_map_alternatives(
+        ranked_alternatives, alternatives, alternatives_status, alternatives_reason = _rank_and_map_alternatives(
             db,
             product,
             normalized_product,
@@ -2456,47 +3158,37 @@ class EngineAdapter:
         positive_points: List[str] = []
         negative_points: List[str] = []
         effective_nutri_score = (
-            nutri_score or _stored_nutri_grade(product) or vision_nutri_grade
+            nutri_score or _stored_nutri_grade(product)
             if domain == ProductDomain.FOOD
             else None
         )
         effective_score = score
-        if not score_available and vision_score is not None and domain == ProductDomain.FOOD:
-            deductions = sum(
-                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
-            )
-            effective_score = max(0.0, min(100.0, vision_score - deductions))
-            score_available = True
-        elif (
-            not score_available
-            and domain == ProductDomain.FOOD
-            and effective_nutri_score in NUTRI_GRADE_SCORES
-            and bool(nutrition_facts)
-        ):
-            deductions = sum(
-                HAZARD_SCORE_DEDUCTIONS.get(item.hazard_level, 0.0) for item in flagged
-            )
-            effective_score = max(
-                0.0,
-                min(100.0, NUTRI_GRADE_SCORES[effective_nutri_score] - deductions),
-            )
-            score_available = True
+        score_status: ScoreStatus = "ok" if score_available and effective_score is not None else "insufficient_data"
+        score_reason = unavailable_message if score_status == "insufficient_data" else None
+        score_factors: list[ScoreFactor] = []
+        if score_status == "ok":
+            if domain == ProductDomain.FOOD:
+                score_factors = _build_food_score_factors(
+                    normalized_product.nutrients,
+                    health,
+                    flagged,
+                    source=_off_text(product.off_data, "_safescan_source") or "nutri_score",
+                )
+            else:
+                score_factors = _build_cosmetic_score_factors(health)
+
+        score_confidence = _compute_score_confidence(
+            domain=domain,
+            score_available=(score_status == "ok"),
+            ingredients_list=ingredient_list,
+            hits=hits,
+            structured_extraction=structured_extraction,
+            data_source=_off_text(product.off_data, "_safescan_source"),
+            has_vision=vision_input is not None,
+        )
 
         effective_health = health
-        if (
-            domain == ProductDomain.FOOD
-            and health.status != DataStatus.OK
-            and effective_nutri_score in NUTRI_GRADE_SCORES
-            and bool(nutrition_facts)
-        ):
-            effective_health = health.model_copy(
-                update={
-                    "status": DataStatus.OK,
-                    "nutri_grade": NutriGrade(effective_nutri_score),
-                }
-            )
-
-        if score_available and effective_score >= 75:
+        if score_available and effective_score is not None and effective_score >= 75:
             positive_points.append("Overall health score is excellent.")
         if effective_nutri_score in ("A", "B"):
             positive_points.append(
@@ -2509,10 +3201,12 @@ class EngineAdapter:
                 f"{len(high_hazards)} high-hazard ingredient(s) found: "
                 f"{', '.join(item.name for item in high_hazards[:3])}."
             )
-        if not score_available:
+        if not score_available and unavailable_message:
             negative_points.append(unavailable_message)
+        if legal_metrology.product_expired and legal_metrology.expiry_warning:
+            negative_points.append(legal_metrology.expiry_warning)
         negative_points.extend(personal_alerts)
-        if score_available and effective_score < 25:
+        if score_available and effective_score is not None and effective_score < 25:
             negative_points.append("Very low health score — consider a healthier alternative.")
 
         positive_points, negative_points = sync_explanation_with_legal_metrology(
@@ -2537,6 +3231,11 @@ class EngineAdapter:
             )
         tier = _rating_tier(effective_score)
         resolved_category = _product_category(product)
+        resp_warnings = (
+            [legal_metrology.expiry_warning]
+            if legal_metrology.product_expired and legal_metrology.expiry_warning
+            else []
+        )
         resp = ProductAnalysisResponse(
             scan_id=scan_id,
             id=str(product.id),
@@ -2545,11 +3244,19 @@ class EngineAdapter:
             brand=_product_brand(product),
             category=resolved_category,
             product_type=normalize_product_type(resolved_category),
-            score=round(effective_score, 1),
+            score=round(effective_score, 1) if effective_score is not None else None,
             rating_tier=tier,
             rating_label=_rating_label(tier),
             nutri_score=effective_nutri_score,
             safety_score=round(safety_score, 1) if safety_score is not None else None,
+            score_status=score_status,
+            score_confidence=score_confidence,
+            score_reason=score_reason,
+            missing_score_fields=missing_score_fields,
+            score_factors=score_factors,
+            warnings=resp_warnings,
+            product_expired=legal_metrology.product_expired,
+            expiry_warning=legal_metrology.expiry_warning,
             summary=summary,
             image_url=_product_image_url(product),
             ingredients_text=ingredients_text,
@@ -2559,6 +3266,8 @@ class EngineAdapter:
             negative_points=negative_points,
             legal_metrology=legal_metrology,
             alternatives=alternatives,
+            alternatives_status=alternatives_status,
+            alternatives_reason=alternatives_reason,
             scanned_at=datetime.now(timezone.utc).isoformat(),
             pack_verified=legal_metrology.compliant,
             nutrition_facts=nutrition_facts,
@@ -2572,7 +3281,9 @@ class EngineAdapter:
         return _apply_structured_extraction_fields(resp, structured_extraction, product)
 
 
-def _rating_tier(score: float) -> str:
+def _rating_tier(score: Optional[float]) -> Optional[str]:
+    if score is None:
+        return None
     if score >= 75:
         return "excellent"
     if score >= 50:
@@ -2582,7 +3293,9 @@ def _rating_tier(score: float) -> str:
     return "poor"
 
 
-def _rating_label(tier: str) -> str:
+def _rating_label(tier: Optional[str]) -> Optional[str]:
+    if tier is None:
+        return None
     return {
         "excellent": "Excellent",
         "good": "Good",
@@ -2619,7 +3332,7 @@ def get_alternatives(db: Session, product: Product) -> list[AlternativeProduct]:
         domain,
         [hit.severity.value for hit in hits],
     )
-    _, alternatives = _rank_and_map_alternatives(
+    _, alternatives, _, _ = _rank_and_map_alternatives(
         db,
         product,
         normalized_product,

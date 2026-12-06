@@ -44,6 +44,14 @@ def get_user_history(db: Session, user_id: UUID) -> List[ScanHistoryItem]:
             brand = report.get("brand")
             category = report.get("category")
             image_url = report.get("image_url")
+        legal_payload = report.get("legal_metrology") if isinstance(report.get("legal_metrology"), dict) else {}
+        compliance_status = legal_payload.get("overall_status") or (
+            "compliant" if result.is_compliant else "insufficient_data"
+        )
+        effective_score = result.health_score if result.health_score is not None else result.safety_score
+        score_status = report.get("score_status") or (
+            "ok" if effective_score is not None else "insufficient_data"
+        )
         items.append(
             ScanHistoryItem(
                 id=str(scan.id),
@@ -51,13 +59,24 @@ def get_user_history(db: Session, user_id: UUID) -> List[ScanHistoryItem]:
                 product_name=product_name,
                 brand=brand,
                 category=category,
+                sub_category=report.get("sub_category"),
+                variant=report.get("variant"),
+                barcode=scan.barcode or report.get("barcode"),
                 score=result.health_score,
+                safety_score=result.safety_score,
+                score_status=score_status,
+                score_confidence=report.get("score_confidence"),
+                nutri_score=result.nutri_score,
                 rating_tier=result.rating_tier,
                 rating_label=_rating_label(result.rating_tier),
-                is_compliant=result.is_compliant,
+                is_compliant=(compliance_status == "compliant"),
+                compliance_status=compliance_status,
+                compliance_score=result.compliance_score,
                 flagged_count=_flagged_count(result.report_json),
+                alternatives_count=len(report.get("alternatives") or []),
                 timestamp=scan.scanned_at.isoformat(),
                 thumbnail_url=image_url,
+                source=report.get("source"),
             )
         )
     return items

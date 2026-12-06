@@ -112,12 +112,16 @@ class ClauseCheck(BaseModel):
     field: str | None = None
     extracted_value: str | None = None
     note: str = ""
+    confidence: Optional[ConfidenceLevel] = None
+    source: Optional[str] = None
 
 
 class ComplianceResult(BaseModel):
     overall_status: ComplianceStatus
     checks: list[ClauseCheck] = Field(default_factory=list)
     dual_mrp_detected: bool = False
+    product_expired: bool = False
+    expiry_warning: Optional[str] = None
     declarations: dict[str, str] = Field(default_factory=dict)
 
 

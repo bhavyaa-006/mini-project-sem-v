@@ -11,12 +11,15 @@ import pytest
 
 from safescan_engines.legal_metrology.ai_parser import (
     ParsedLegalMetrologyFields,
+    ScanCallBudget,
     extract_label_with_openrouter_vision_async,
     get_vision_cache,
     merge_product_extractions,
 )
+from safescan_engines.legal_metrology import prompts as prompts_module
 from safescan_engines.legal_metrology.validators import (
     is_valid_gs1_checksum,
+    normalize_nutrition_dict,
     validate_extraction,
 )
 from safescan_engines.schemas import ExtractedField, ProductExtractionResult
@@ -574,3 +577,244 @@ def test_tesseract_fallback_runs_async_ai_parser_within_budget(client, monkeypat
     assert resp.status_code == 200, resp.text
     assert async_ai_called["n"] == 1
     assert resp.json()["legal_metrology"]["batch_number"] == "B77"
+
+
+def test_require_parameters_404_and_400_retries_without_provider(monkeypatch):
+    get_vision_cache().clear()
+    raw_bytes = _make_jpeg_bytes(350, 300, "mintcream")
+    seen_payloads = []
+
+    def _err_resp(status_code: int, text: str):
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        resp = httpx.Response(status_code, text=text, request=req)
+
+        class FakeErrResp:
+            def raise_for_status(self):
+                raise httpx.HTTPStatusError(text, request=req, response=resp)
+
+        return FakeErrResp()
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen_payloads.append(dict(json or {}))
+            n = len(seen_payloads)
+            if n == 1:
+                assert "provider" in (json or {})
+                return _err_resp(404, "No endpoints found that support require_parameters")
+            if n == 2:
+                assert "provider" not in (json or {})
+                return _fake_resp('{"front_panel": "Herbal Tea", "legal_block": "MRP Rs 120.00", "image_quality_ok": true}')
+            if n == 3:
+                assert "provider" in (json or {})
+                return _err_resp(400, "Unsupported response_format parameter")
+            assert "provider" not in (json or {})
+            return _fake_resp(
+                '{"product_name": {"value": "Herbal Tea", "confidence": "high", "region": "front_panel"}, '
+                '"mrp": {"value": "₹120.00", "confidence": "high", "region": "legal_block"}}'
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    outcome = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-test",
+            model="google/gemma-4-26b-a4b-it:free",
+            use_cache=False,
+        )
+    )
+    assert len(seen_payloads) == 4
+    assert outcome.error is None
+    assert outcome.structured_extraction.product_name.value == "Herbal Tea"
+    assert outcome.structured_extraction.mrp.value == "₹120.00"
+
+
+def test_cache_key_includes_model_and_prompt_version(monkeypatch):
+    get_vision_cache().clear()
+    raw_bytes = _make_jpeg_bytes(320, 240, "azure")
+    post_count = {"n": 0}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            post_count["n"] += 1
+            if post_count["n"] % 2 == 1:
+                return _fake_resp('{"front_panel": "Spiced Nuts", "image_quality_ok": true}')
+            return _fake_resp('{"product_name": {"value": "Spiced Nuts", "confidence": "high", "region": "front_panel"}}')
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    first = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-test",
+            model="google/gemma-4-26b-a4b-it:free",
+            use_cache=True,
+        )
+    )
+    assert first.cache_hit is False
+    assert post_count["n"] == 2
+
+    # Different model -> cache miss
+    second = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-test",
+            model="qwen/qwen3.8-27b:free",
+            use_cache=True,
+        )
+    )
+    assert second.cache_hit is False
+    assert post_count["n"] == 4
+
+    # Same model + bumped PROMPT_VERSION -> cache miss
+    monkeypatch.setattr(prompts_module, "PROMPT_VERSION", "2.1-test")
+    third = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-test",
+            model="google/gemma-4-26b-a4b-it:free",
+            use_cache=True,
+        )
+    )
+    assert third.cache_hit is False
+    assert post_count["n"] == 6
+
+
+def test_llm_call_budget_cap_and_log(client, monkeypatch, tmp_path, caplog):
+    scan_user_limiter.reset()
+    get_vision_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(settings, "MAX_LLM_CALLS_PER_SCAN", 2)
+    monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
+
+    post_count = {"n": 0}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            post_count["n"] += 1
+            if post_count["n"] == 1:
+                return _fake_resp('{"front_panel": "Bar 1", "legal_block": "MRP Rs 30 Net Wt 40 g", "image_quality_ok": true}')
+            return _fake_resp(
+                '{"product_name": {"value": "Bar 1", "confidence": "high"}, '
+                '"mrp": {"value": "₹30.00", "confidence": "high"}, '
+                '"net_quantity": {"value": "40 g", "confidence": "high"}}'
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    import pytesseract
+
+    monkeypatch.setattr(pytesseract, "image_to_string", lambda *a, **k: "MRP Rs 30 Net Wt 40 g")
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_data",
+        lambda *a, **k: {"text": [], "conf": [], "block_num": [], "par_num": [], "line_num": [], "left": [], "top": [], "width": [], "height": []},
+    )
+
+    _, headers = _register_and_login(client, "budget")
+    caplog.clear()
+    resp = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[
+            ("files", ("p1.jpg", _make_jpeg_bytes(300, 300, "white"), "image/jpeg")),
+            ("files", ("p2.jpg", _make_jpeg_bytes(300, 300, "black"), "image/jpeg")),
+        ],
+    )
+    assert resp.status_code == 200, resp.text
+    # Budget=2 allowed Panel 1 (Pass 1 + Pass 2 = 2 HTTP calls) and blocked Panel 2 from calling OpenRouter
+    assert post_count["n"] == 2
+    assert any("step=llm_budget calls=2 cap=2" in rec.message for rec in caplog.records)
+
+    budget = ScanCallBudget(max_calls=1)
+    assert budget.try_consume() is True
+    assert budget.try_consume() is False
+    assert budget.exhausted is True
+
+
+def test_normalize_nutrition_dict_unit_conversions():
+    normalized = normalize_nutrition_dict(
+        {
+            "energy_kj": "1673.6 kJ",
+            "total_fat_g": "12.5 g",
+            "saturated_fat": "3.2 gm",
+            "sugars": "18 g",
+            "sodium": "0.4 g",
+            "fiber": "4.5 g",
+            "proteins_g": "8 g",
+        }
+    )
+    assert normalized["energy_kcal"] == pytest.approx(400.0, abs=0.1)
+    assert normalized["fat_g"] == 12.5
+    assert normalized["saturated_fat_g"] == 3.2
+    assert normalized["sugars_g"] == 18.0
+    assert normalized["sodium_mg"] == 400.0
+    assert normalized["fiber_g"] == 4.5
+    assert normalized["protein_g"] == 8.0
+
+    # Salt -> sodium conversion (salt_g * 1000 * 0.4 = mg sodium) and sodium_mg unit scaling
+    salt_norm = normalize_nutrition_dict({"salt_g": "1.0 g", "sodium_mg": "120 mg", "energy_kcal": 250})
+    assert salt_norm["sodium_mg"] == 120.0
+    assert salt_norm["energy_kcal"] == 250.0
+
+    salt_only = normalize_nutrition_dict({"salt": "1.0 g"})
+    assert salt_only["sodium_mg"] == 400.0
+
+    # Validation integrates unit conversion on ProductExtractionResult (both numeric aliases and JSON string units)
+    from safescan_engines.legal_metrology.ai_parser import _parse_pass2_dict
+
+    parsed_from_json = _parse_pass2_dict(
+        {
+            "nutrition_per_100g": {
+                "value": {"sodium": "0.5 g", "energy_kj": "418.4 kJ", "proteins_g": "6 g"},
+                "confidence": "high",
+            }
+        },
+        panel_index=0,
+        transcription=None,
+        image_hash="abc",
+        model_used="test-model",
+    )
+    assert parsed_from_json.nutrition_per_100g.value["sodium_mg"] == 500.0
+    assert parsed_from_json.nutrition_per_100g.value["energy_kcal"] == pytest.approx(100.0, abs=0.1)
+    assert parsed_from_json.nutrition_per_100g.value["protein_g"] == 6.0
+
+    extracted = validate_extraction(
+        ProductExtractionResult(
+            nutrition_per_100g=ExtractedField(
+                value={"sodium_g": 0.5, "energy_kj": 418.4, "proteins_g": 6},
+                confidence="high",
+            )
+        )
+    )
+    assert extracted.nutrition_per_100g.value["sodium_mg"] == 500.0
+    assert extracted.nutrition_per_100g.value["energy_kcal"] == pytest.approx(100.0, abs=0.1)
+    assert extracted.nutrition_per_100g.value["protein_g"] == 6.0

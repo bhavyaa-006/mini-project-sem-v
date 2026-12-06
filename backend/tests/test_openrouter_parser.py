@@ -692,6 +692,7 @@ def test_mrp_compliant_nutrition_table_and_merged_verified_card(
                     "saturated_fat_g": 2.0,
                     "sodium_mg": 120.0,
                     "fiber_g": 8.0,
+                    "fvl_percent": 0.0,
                 },
                 raw_ocr_text="Protein Granola\nMRP: ₹330.00\nNet Wt 400 g",
             ),
@@ -849,6 +850,7 @@ def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
                         "saturated_fat_g": 1.8,
                         "sodium_mg": 95.0,
                         "fiber_g": 7.5,
+                        "fvl_percent": 0.0,
                     },
                     raw_ocr_text="Nutritional Information per 100g: Energy 410 kcal",
                 ),
@@ -899,7 +901,11 @@ def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
     assert mb["legal_metrology"]["expiry_date"] == "30.08.2027"
     assert mb["legal_metrology"]["fssai_license_number"] == "10012011000888"
     assert mb["legal_metrology"]["field_statuses"]["MRP"] == "compliant"
-    assert any("Verified label declarations:" in p for p in mb["positive_points"])
+    assert mb["legal_metrology"]["overall_status"] == "compliant"
+    assert any(
+        "Legal Metrology compliant" in p or "Verified label declarations:" in p
+        for p in mb["positive_points"]
+    )
 
     # Single MRP/Mfg-only panel without "Ingredients:" header yields [] ingredients.
     only_mrp_resp = client.post(

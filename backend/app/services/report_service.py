@@ -77,13 +77,47 @@ def generate_pdf_report(scan: Scan) -> str:
 
         if result:
             story.append(Paragraph("Health & Compliance Summary", heading_style))
+            numeric_score = (
+                result.health_score
+                if result.health_score is not None
+                else getattr(result, "safety_score", None)
+            )
+            if numeric_score is not None:
+                score_display = f"{numeric_score:.1f} / 100"
+            else:
+                score_reason = analysis.get("score_reason")
+                score_display = (
+                    f"Insufficient data ({score_reason})"
+                    if isinstance(score_reason, str) and score_reason.strip()
+                    else "Insufficient data"
+                )
+            rating_display = result.rating_tier or "Insufficient data"
+            legal_payload = analysis.get("legal_metrology") if isinstance(analysis.get("legal_metrology"), dict) else {}
+            overall_legal_status = legal_payload.get("overall_status") or (
+                "compliant" if result.is_compliant else "insufficient_data"
+            )
+            legal_display = {
+                "compliant": "Compliant",
+                "non_compliant": "Non-compliant",
+                "insufficient_data": "Insufficient data",
+            }.get(overall_legal_status, "Insufficient data")
+            comp_score_display = (
+                f"{result.compliance_score:.1f}%"
+                if result.compliance_score is not None
+                else "Insufficient data"
+            )
             summary_data = [
                 [_paragraph("Metric", body_style), _paragraph("Value", body_style)],
-                [_paragraph("Health Score", body_style), _paragraph(f"{result.health_score or 0:.1f} / 100", body_style)],
-                [_paragraph("Rating", body_style), _paragraph(result.rating_tier or "—", body_style)],
-                [_paragraph("Legal Metrology Compliant", body_style), _paragraph("Yes" if result.is_compliant else "No", body_style)],
-                [_paragraph("Compliance Score", body_style), _paragraph(f"{result.compliance_score or 0:.1f}%", body_style)],
+                [_paragraph("Health Score", body_style), _paragraph(score_display, body_style)],
+                [_paragraph("Rating", body_style), _paragraph(rating_display, body_style)],
+                [_paragraph("Score Confidence", body_style), _paragraph(analysis.get("score_confidence") or "Insufficient data", body_style)],
+                [_paragraph("Legal Metrology Status", body_style), _paragraph(legal_display, body_style)],
+                [_paragraph("Compliance Score", body_style), _paragraph(comp_score_display, body_style)],
             ]
+            if analysis.get("product_expired") and analysis.get("expiry_warning"):
+                summary_data.append(
+                    [_paragraph("Expiry Warning", body_style), _paragraph(analysis["expiry_warning"], body_style)]
+                )
             t2 = Table(summary_data, colWidths=[8*cm, 9*cm])
             t2.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#27AE60")),

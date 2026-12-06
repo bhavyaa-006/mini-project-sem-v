@@ -21,6 +21,7 @@ from safescan_engines.classifier import (
     normalize_product_type,
     to_internal_category,
 )
+from safescan_engines.legal_metrology import prompts as _prompts_module
 from safescan_engines.legal_metrology.prompts import (
     JSON_REPAIR_SYSTEM_PROMPT,
     OCR_TEXT_STRUCTURING_SYSTEM_PROMPT,
@@ -31,7 +32,10 @@ from safescan_engines.legal_metrology.prompts import (
     build_ocr_structuring_user_payload,
     build_pass2_user_prompt,
 )
-from safescan_engines.legal_metrology.validators import validate_extraction
+from safescan_engines.legal_metrology.validators import (
+    normalize_nutrition_dict,
+    validate_extraction,
+)
 from safescan_engines.schemas import (
     CertificationMark,
     ConfidenceLevel,
@@ -293,6 +297,27 @@ _VISION_CACHE = VisionExtractionCache()
 
 def get_vision_cache() -> VisionExtractionCache:
     return _VISION_CACHE
+
+
+class ScanCallBudget:
+    """Thread-safe per-scan LLM call cap counter (counts calls only, no data)."""
+
+    def __init__(self, max_calls: Optional[int] = None) -> None:
+        self.max_calls = max_calls
+        self.calls_used = 0
+        self._lock = threading.Lock()
+
+    def try_consume(self) -> bool:
+        with self._lock:
+            if self.max_calls is not None and self.calls_used >= self.max_calls:
+                return False
+            self.calls_used += 1
+            return True
+
+    @property
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self.max_calls is not None and self.calls_used >= self.max_calls
 
 
 def compute_image_hash(image_bytes: bytes) -> str:
@@ -881,16 +906,7 @@ def _coerce_extracted_field(
         parsed_val = cleaned_list or None
     elif expected_kind == "dict":
         if isinstance(val, Mapping):
-            parsed_dict: dict[str, float] = {}
-            for k, v in val.items():
-                if isinstance(v, bool) or v is None:
-                    continue
-                try:
-                    num = float(re.sub(r"[^\d.\-]", "", str(v))) if isinstance(v, str) else float(v)
-                except (TypeError, ValueError):
-                    continue
-                if num >= 0:
-                    parsed_dict[str(k).strip()] = num
+            parsed_dict = normalize_nutrition_dict(val)
             parsed_val = parsed_dict or None
 
     if parsed_val is None:
@@ -1093,8 +1109,9 @@ async def _post_openrouter_json_with_retry_async(
     backoff_base_seconds: float,
     require_provider_params: bool,
     repair_validator=None,
+    budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Optional[Any], bool, Optional[str]]:
-    """Call OpenRouter chat completions with exponential backoff on 429/5xx and 1 JSON repair retry."""
+    """Call OpenRouter chat completions with exponential backoff on 429/5xx, parameter fallback, and 1 JSON repair retry."""
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
         "Content-Type": "application/json",
@@ -1102,14 +1119,14 @@ async def _post_openrouter_json_with_retry_async(
         "X-Title": "SafeScan",
     }
 
-    def _build_body(msgs: list[dict[str, Any]]) -> dict[str, Any]:
+    def _build_body(msgs: list[dict[str, Any]], *, use_provider_params: bool) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": msgs,
         }
-        if require_provider_params:
+        if use_provider_params:
             body["provider"] = {"require_parameters": True}
         return body
 
@@ -1117,10 +1134,20 @@ async def _post_openrouter_json_with_retry_async(
         attempts = max(0, max_retries) + 1
         last_error: Optional[str] = None
         last_retryable = False
-        for attempt in range(attempts):
+        use_provider_params = require_provider_params
+        retried_without_provider_params = False
+        attempt = 0
+
+        while attempt < attempts:
+            if budget is not None and not budget.try_consume():
+                return None, False, "budget_exhausted"
             try:
                 async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                    response = await client.post(endpoint, headers=headers, json=_build_body(msgs))
+                    response = await client.post(
+                        endpoint,
+                        headers=headers,
+                        json=_build_body(msgs, use_provider_params=use_provider_params),
+                    )
                     response.raise_for_status()
                     data = response.json()
                 if isinstance(data, Mapping) and "error" in data and not data.get("choices"):
@@ -1133,6 +1160,14 @@ async def _post_openrouter_json_with_retry_async(
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 last_error = f"http_{status}"
+                if (
+                    status in {400, 404}
+                    and use_provider_params
+                    and not retried_without_provider_params
+                ):
+                    use_provider_params = False
+                    retried_without_provider_params = True
+                    continue
                 last_retryable = status == 429 or status >= 500
                 if not last_retryable:
                     return None, False, last_error
@@ -1149,6 +1184,7 @@ async def _post_openrouter_json_with_retry_async(
             if attempt < attempts - 1 and last_retryable and backoff_base_seconds > 0:
                 delay = backoff_base_seconds * (2 ** attempt)
                 await asyncio.sleep(delay)
+            attempt += 1
 
         return None, last_retryable, last_error
 
@@ -1202,6 +1238,7 @@ async def _run_two_pass_vision_model_async(
     max_retries: int,
     backoff_base_seconds: float,
     require_provider_params: bool,
+    budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Optional[ProductExtractionResult], bool, Optional[str], Optional[dict[str, Any]]]:
     """Run Pass 1 (verbatim transcription) then Pass 2 (transcription-only structuring) on one model."""
     pass1_content: list[dict[str, Any]] = [
@@ -1225,6 +1262,7 @@ async def _run_two_pass_vision_model_async(
         backoff_base_seconds=backoff_base_seconds,
         require_provider_params=require_provider_params,
         repair_validator=lambda obj: LabelRegionTranscription.model_validate(obj),
+        budget=budget,
     )
     if transcription is None:
         return None, retryable, err, None
@@ -1261,6 +1299,7 @@ async def _run_two_pass_vision_model_async(
             image_hash=image_hash,
             model_used=model,
         ),
+        budget=budget,
     )
     if structured is None:
         return None, p2_retryable, p2_err, None
@@ -1284,6 +1323,7 @@ async def extract_label_with_openrouter_vision_async(
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,
+    budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
     """Two-pass OpenRouter Vision extraction with caching, backoff, repair retry, and fallback."""
     if not image_bytes:
@@ -1294,7 +1334,7 @@ async def extract_label_with_openrouter_vision_async(
     primary_model = (model or _DEFAULT_PRIMARY_MODEL).strip()
     alt_model = (fallback_model or "").strip()
     image_hash = compute_image_hash(image_bytes)
-    cache_key = f"{image_hash}:{primary_model}:{alt_model}"
+    cache_key = f"{image_hash}:{primary_model}:{alt_model}:{_prompts_module.PROMPT_VERSION}"
 
     if use_cache:
         cached = _VISION_CACHE.get(cache_key)
@@ -1323,6 +1363,7 @@ async def extract_label_with_openrouter_vision_async(
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
         require_provider_params=require_provider_params,
+        budget=budget,
     )
 
     if retake_payload is not None:
@@ -1381,6 +1422,7 @@ async def extract_label_with_openrouter_vision_async(
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
             require_provider_params=require_provider_params,
+            budget=budget,
         )
         if alt_retake is not None:
             return VisionExtractionOutcome(

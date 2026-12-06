@@ -248,6 +248,9 @@ def _merge_legal_metrology(
         "consumer_care_details",
         "country_of_origin",
         "fssai_license_number",
+        "isi_bis_number",
+        "cdsco_license_number",
+        "veg_non_veg_mark",
     )
     merged_values = {
         field: getattr(current, field) or getattr(previous, field)
@@ -260,10 +263,12 @@ def _merge_legal_metrology(
     checks = []
     for check in current_checks:
         prior = checks_by_clause.pop(check.clause_id, None)
+        cur_norm = (check.check_status or check.status).casefold()
+        prior_norm = (prior.check_status or prior.status).casefold() if prior is not None else ""
         if (
             prior is not None
-            and check.status.casefold() in {"missing", "unknown"}
-            and prior.status.casefold() in {"pass", "compliant", "verified"}
+            and cur_norm in {"missing", "unknown", "insufficient_data", "unable_to_verify"}
+            and prior_norm in {"pass", "compliant", "verified"}
         ):
             checks.append(prior)
         else:
@@ -276,7 +281,7 @@ def _merge_legal_metrology(
     for field, status in current.field_statuses.items():
         old_status = statuses.get(field, "").casefold().replace("_", "")
         new_status = status.casefold().replace("_", "")
-        if not (new_status in {"missing", "unabletoverify"} and old_status in {
+        if not (new_status in {"missing", "unabletoverify", "insufficientdata"} and old_status in {
             "compliant",
             "verified",
             "pass",
@@ -347,7 +352,7 @@ def _merge_legal_metrology(
         )
     )
     current_has_failure = any(
-        check.status.casefold() in {"fail", "non_compliant", "noncompliant"}
+        (check.check_status or check.status).casefold() in {"fail", "non_compliant", "noncompliant"}
         for check in checks
     )
     mandatory_clause_ids = {
@@ -360,7 +365,7 @@ def _merge_legal_metrology(
     compliance_score = (
         round(
             sum(
-                check.status.casefold() in {"pass", "compliant", "verified"}
+                (check.check_status or check.status).casefold() in {"pass", "compliant", "verified"}
                 for check in mandatory_checks
             )
             / len(mandatory_checks)
@@ -371,21 +376,48 @@ def _merge_legal_metrology(
         else current.compliance_score
     )
     all_mandatory_pass = bool(mandatory_checks) and all(
-        check.status.casefold() in {"pass", "compliant", "verified"}
+        (check.check_status or check.status).casefold() in {"pass", "compliant", "verified"}
         for check in mandatory_checks
     )
+    failed_fields = list(
+        dict.fromkeys(
+            check.field
+            for check in checks
+            if check.field
+            and (check.check_status or check.status).casefold() in {"fail", "non_compliant", "noncompliant"}
+        )
+    )
+    missing_required_fields = list(
+        dict.fromkeys(
+            check.field
+            for check in mandatory_checks
+            if check.field
+            and (check.check_status or check.status).casefold()
+            not in {"pass", "compliant", "verified", "fail", "non_compliant", "noncompliant"}
+        )
+    )
+    if current_has_failure:
+        merged_overall_status = "non_compliant"
+    elif all_mandatory_pass or current.overall_status == "compliant" or previous.overall_status == "compliant":
+        merged_overall_status = "compliant"
+    else:
+        merged_overall_status = "insufficient_data"
+
+    merged_confidences = {**previous.field_confidences, **current.field_confidences}
+    merged_sources = {**previous.field_sources, **current.field_sources}
     notes = list(dict.fromkeys(filter(None, (previous.notes, current.notes))))
     return current.model_copy(
         update={
             **merged_values,
-            "compliant": (
-                (not current_has_failure and all_mandatory_pass)
-                or current.compliant
-                or (previous.compliant and not current_has_failure)
-            ),
+            "overall_status": merged_overall_status,
+            "compliant": merged_overall_status == "compliant",
             "compliance_score": compliance_score,
-            "missing_fields": missing_fields,
+            "missing_fields": missing_fields if merged_overall_status != "compliant" else [],
+            "missing_required_fields": missing_required_fields if merged_overall_status != "compliant" else [],
+            "failed_fields": failed_fields,
             "field_statuses": statuses,
+            "field_confidences": merged_confidences,
+            "field_sources": merged_sources,
             "verified_fields": verified_labels,
             "checks": checks,
             "clause_checks": checks,
@@ -566,21 +598,33 @@ def update_existing_scan_analysis(
             has_current_real_score = response.score is not None and (
                 bool(response.nutri_score) or response.safety_score is not None
             )
-            merged_score = (
-                response.score
-                if has_current_real_score
-                else (previous.score if previous.score is not None else response.score)
-            )
-            merged_rating_tier = (
-                response.rating_tier
-                if has_current_real_score
-                else (previous.rating_tier or response.rating_tier)
-            )
-            merged_rating_label = (
-                response.rating_label
-                if has_current_real_score
-                else (previous.rating_label or response.rating_label)
-            )
+            if has_current_real_score:
+                merged_score = response.score
+                merged_rating_tier = response.rating_tier
+                merged_rating_label = response.rating_label
+                merged_score_status = response.score_status
+                merged_score_confidence = response.score_confidence
+                merged_score_reason = response.score_reason
+                merged_missing_score_fields = response.missing_score_fields
+                merged_score_factors = response.score_factors
+            elif previous.score is not None:
+                merged_score = previous.score
+                merged_rating_tier = previous.rating_tier
+                merged_rating_label = previous.rating_label
+                merged_score_status = previous.score_status
+                merged_score_confidence = previous.score_confidence
+                merged_score_reason = previous.score_reason
+                merged_missing_score_fields = previous.missing_score_fields
+                merged_score_factors = previous.score_factors
+            else:
+                merged_score = response.score
+                merged_rating_tier = response.rating_tier
+                merged_rating_label = response.rating_label
+                merged_score_status = response.score_status
+                merged_score_confidence = response.score_confidence
+                merged_score_reason = response.score_reason
+                merged_missing_score_fields = response.missing_score_fields
+                merged_score_factors = response.score_factors
             merged_category = previous.category or response.category
             if merged_category == "cosmetic":
                 merged_nutri_score = None
@@ -595,6 +639,7 @@ def update_existing_scan_analysis(
                     item
                     for item in base_negatives
                     if "Nutri-Score unavailable" not in item
+                    and "Nutri-Score unavailable:" not in item
                 ]
             elif merged_category == "cosmetic" and merged_safety_score is not None:
                 base_negatives = [
@@ -619,6 +664,8 @@ def update_existing_scan_analysis(
                 safety_score=merged_safety_score,
                 nutrition_facts=merged_nutrition,
             )
+            merged_expired = bool(previous.product_expired or response.product_expired)
+            merged_expiry_warning = response.expiry_warning or previous.expiry_warning
             response = response.model_copy(
                 update={
                     "name": previous.name or response.name,
@@ -639,6 +686,14 @@ def update_existing_scan_analysis(
                     "score": merged_score,
                     "rating_tier": merged_rating_tier,
                     "rating_label": merged_rating_label,
+                    "score_status": merged_score_status,
+                    "score_confidence": merged_score_confidence,
+                    "score_reason": merged_score_reason,
+                    "missing_score_fields": merged_missing_score_fields,
+                    "score_factors": merged_score_factors,
+                    "product_expired": merged_expired,
+                    "expiry_warning": merged_expiry_warning,
+                    "warnings": list(dict.fromkeys([*(previous.warnings or []), *(response.warnings or [])])),
                     "summary": merged_summary,
                     "ingredients_text": ", ".join(merged_ingredients_list)
                     if merged_ingredients_list
@@ -652,9 +707,7 @@ def update_existing_scan_analysis(
                     "positive_points": pos_points,
                     "negative_points": neg_points,
                     "legal_metrology": merged_legal,
-                    "pack_verified": merged_legal.compliant
-                    if scan.product is not None
-                    else response.pack_verified,
+                    "pack_verified": merged_legal.compliant,
                 }
             )
 
@@ -732,10 +785,12 @@ def confirm_legal_metrology_field(
             check.model_copy(
                 update={
                     "status": "pass",
+                    "check_status": "pass",
                     "field": field,
                     "extracted_value": normalized_value,
                     "source": "user_confirmed",
                     "note": "Value confirmed by the user from the package label.",
+                    "reason": "Value confirmed by the user from the package label.",
                 }
             )
             if check.field == field or check.clause_id in target_clause_ids
@@ -752,10 +807,12 @@ def confirm_legal_metrology_field(
                 ),
                 title=labels[field],
                 status="pass",
+                check_status="pass",
                 field=field,
                 extracted_value=normalized_value,
                 source="user_confirmed",
                 note="Value confirmed by the user from the package label.",
+                reason="Value confirmed by the user from the package label.",
             )
         )
 
@@ -769,20 +826,48 @@ def confirm_legal_metrology_field(
         for item in legal.missing_fields
         if item not in {field, labels[field]}
     ]
+    failed_fields = list(
+        dict.fromkeys(
+            c.field
+            for c in clause_checks
+            if c.field and (c.check_status or c.status).casefold() in {"fail", "non_compliant", "noncompliant"}
+        )
+    )
+    missing_required_fields = [
+        item
+        for item in legal.missing_required_fields
+        if item not in {field, labels[field]} and item not in set(failed_fields)
+    ]
+    has_fail_clause = any(
+        (c.check_status or c.status).casefold() in {"fail", "non_compliant", "noncompliant"}
+        for c in clause_checks
+    )
     total_tracked = len(verified) + len(missing)
     updated_compliance_score = (
         round((len(verified) / total_tracked) * 100.0, 1)
         if total_tracked > 0
         else legal.compliance_score
     )
-    updated_compliant = len(missing) == 0
+    if has_fail_clause:
+        updated_overall_status = "non_compliant"
+    elif len(missing) == 0 and len(missing_required_fields) == 0:
+        updated_overall_status = "compliant"
+    else:
+        updated_overall_status = "insufficient_data"
+
+    updated_sources = dict(legal.field_sources)
+    updated_sources[field] = "user_confirmed"
     updated_legal = legal.model_copy(
         update={
             field: normalized_value,
-            "compliant": updated_compliant,
+            "overall_status": updated_overall_status,
+            "compliant": updated_overall_status == "compliant",
             "compliance_score": updated_compliance_score,
             "field_statuses": statuses,
+            "field_sources": updated_sources,
             "missing_fields": missing,
+            "missing_required_fields": missing_required_fields,
+            "failed_fields": failed_fields,
             "verified_fields": verified,
             "verified_declarations": verified,
             "checks": clause_checks,
@@ -806,6 +891,7 @@ def confirm_legal_metrology_field(
     updated_analysis = analysis.model_copy(
         update={
             "legal_metrology": updated_legal,
+            "pack_verified": updated_legal.compliant,
             "summary": updated_summary,
             "positive_points": pos_points,
             "negative_points": neg_points,

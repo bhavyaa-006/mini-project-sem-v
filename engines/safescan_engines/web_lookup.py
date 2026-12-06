@@ -431,6 +431,8 @@ def web_extraction_to_off_payload(
             nutriments["sodium-mg_100g"] = val
         elif key in {"sodium_g", "sodium_100g"}:
             nutriments["sodium_100g"] = val
+        elif key in {"fvl_percent", "fruits-vegetables-nuts_100g", "fruits_vegetables_nuts_100g"}:
+            nutriments["fruits-vegetables-nuts_100g"] = val
 
     payload: dict[str, Any] = {
         "code": barcode,
