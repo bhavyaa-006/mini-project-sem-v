@@ -139,9 +139,23 @@ class ExtractedField(BaseModel, Generic[T]):
     value: Optional[T] = None
     confidence: Optional[ConfidenceLevel] = None
     source: Optional[str] = None
+    source_url: Optional[str] = None
     image_index: Optional[int] = None
     region: Optional[str] = None
     validation_note: Optional[str] = None
+
+
+class SearchCandidate(BaseModel):
+    """Ambiguous product search candidate presented for user selection."""
+
+    name: str
+    brand: Optional[str] = None
+    variant: Optional[str] = None
+    size: Optional[str] = None
+    barcode: Optional[str] = None
+    category: Optional[Literal["food", "cosmetic"]] = None
+    source_url: Optional[str] = None
+    data_source: Optional[str] = None
 
 
 class LabelRegionTranscription(BaseModel):

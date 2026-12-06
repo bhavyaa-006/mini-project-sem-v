@@ -23,11 +23,24 @@ class RetakePhotoResponse(BaseModel):
     panel_index: Optional[int] = None
 
 
+class SelectedSearchCandidate(BaseModel):
+    """Candidate selected by user from an ambiguous name-search response."""
+
+    barcode: Optional[str] = None
+    name: str
+    brand: Optional[str] = None
+    variant: Optional[str] = None
+    size: Optional[str] = None
+    category: Optional[str] = None
+    source_url: Optional[str] = None
+
+
 class AnalyzeRequest(BaseModel):
     barcode: Optional[str] = None
     product_name: Optional[str] = None
     category: Optional[str] = "auto"
     ocr_text: Optional[str] = None
+    candidate: Optional[SelectedSearchCandidate] = None
 
 
 class LegalMetrologyFieldConfirmation(BaseModel):
