@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 from safescan_engines.schemas import (
@@ -158,8 +158,19 @@ class ProductAnalysisResponse(BaseModel):
     source: Optional[str] = None
     source_urls: List[str] = Field(default_factory=list)
     extraction: Optional[ProductExtractionResult] = None
-    extraction_conflicts: List[ExtractionConflict] = Field(default_factory=list)
     field_sources: Dict[str, str] = Field(default_factory=dict)
+    extraction_path: Optional[Literal["vision", "vision_fallback_model", "tesseract_fallback"]] = None
+    extraction_note: Optional[str] = None
+    missing_panels_hint: List[str] = Field(default_factory=list)
+    enrichment_status: Literal["not_needed", "applied", "skipped_low_identity", "no_match", "ambiguous"] = "not_needed"
+    enrichment_note: Optional[str] = None
+    enrichment_sources: List[str] = Field(default_factory=list)
+    is_unverified_web_data: bool = False
+    listed_price: Optional[str] = None
+    field_provenance: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    score_source: Optional[Literal["label", "off", "web_enriched"]] = None
+    enrichment_candidates: List[Dict[str, Any]] = Field(default_factory=list)
+    extraction_conflicts: List[ExtractionConflict] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_additive_statuses(self) -> "ProductAnalysisResponse":

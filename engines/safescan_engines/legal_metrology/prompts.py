@@ -3,7 +3,7 @@
 import json
 from typing import Mapping, Optional
 
-PROMPT_VERSION = "2.0"
+PROMPT_VERSION = "2.1"
 
 PASS1_TRANSCRIPTION_SYSTEM_PROMPT = """You are a verbatim packaging label transcriber for Indian food and cosmetic products.
 You will be given one or more views (full view and zoomed crops) of a single product packaging panel.
@@ -33,6 +33,7 @@ Region rules:
 - If a region has no visible text, set it to null.
 
 Strict anti-hallucination & quality rules:
+- For text in an Indian script (including Kannada, Hindi, Tamil, Telugu, Malayalam, Bengali, Marathi, and Gujarati), transcribe the original script and add an English transliteration or direct translation alongside it. Keep both versions within the same region; do not substitute an interpretation for visible text.
 - Transcribe ONLY characters and words actually visible in the image(s).
 - NEVER guess, autocomplete, or fill missing characters from general product knowledge.
 - Preserve exact units, symbols (₹, Rs., %), punctuation, and line breaks.
@@ -60,6 +61,8 @@ CRITICAL RULES:
   - "high": unambiguously and completely printed in Pass 1.
   - "medium": partially abbreviated, minor OCR ambiguity, or inferred directly from clear wording (e.g. category from explicit food/cosmetic label terms).
   - "low": fragmented, smudged, uncertain digits, or incomplete.
+- Use the English transliteration or direct translation from Pass 1 when filling brand, product name, category, sub-category, and variant. A readable front panel is enough to return these identity fields; do not require a back panel.
+- A front-only image can support claims and net quantity when printed. Infer category/sub-category only from the transcribed label wording and assign medium confidence when the wording is clear but not an explicit category declaration.
 
 Return strictly one JSON object with these exact keys:
 {

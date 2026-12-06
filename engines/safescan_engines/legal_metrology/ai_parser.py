@@ -1149,6 +1149,11 @@ async def _post_openrouter_json_with_retry_async(
                         json=_build_body(msgs, use_provider_params=use_provider_params),
                     )
                     response.raise_for_status()
+                    logger.info(
+                        "[SCAN] step=llm_call pipeline=vision pass=%s status=%s",
+                        1 if any(isinstance(part, Mapping) and part.get("type") == "image_url" for msg in msgs for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])) else 2,
+                        getattr(response, "status_code", 200),
+                    )
                     data = response.json()
                 if isinstance(data, Mapping) and "error" in data and not data.get("choices"):
                     err_obj = data.get("error")
@@ -1159,6 +1164,11 @@ async def _post_openrouter_json_with_retry_async(
                     return dict(data), False, None
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
+                logger.info(
+                    "[SCAN] step=llm_call pipeline=vision status=%s error_class=%s",
+                    status,
+                    type(exc).__name__,
+                )
                 last_error = f"http_{status}"
                 if (
                     status in {400, 404}
@@ -1172,12 +1182,24 @@ async def _post_openrouter_json_with_retry_async(
                 if not last_retryable:
                     return None, False, last_error
             except httpx.TimeoutException as exc:
+                logger.info(
+                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
+                    type(exc).__name__,
+                )
                 # Timeouts MUST be retryable so they can back off / fall through to fallback model.
                 last_error = f"timeout:{type(exc).__name__}"
                 last_retryable = True
             except ValueError as exc:
-                return None, True, f"invalid_json:{exc}"
+                logger.info(
+                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
+                    type(exc).__name__,
+                )
+                return None, True, f"invalid_json:{type(exc).__name__}"
             except httpx.HTTPError as exc:
+                logger.info(
+                    "[SCAN] step=llm_call pipeline=vision error_class=%s",
+                    type(exc).__name__,
+                )
                 last_error = f"http_error:{type(exc).__name__}"
                 last_retryable = True
 
@@ -1213,17 +1235,17 @@ async def _post_openrouter_json_with_retry_async(
         ]
         repair_data, rep_retryable, rep_err = await _send_once(repair_msgs)
         if repair_data is None:
-            return None, True, rep_err or f"schema_validation:{first_exc}"
+            return None, True, rep_err or f"schema_validation:{type(first_exc).__name__}"
         repair_content = _extract_message_text(repair_data)
         if not repair_content:
-            return None, True, f"repair_empty:{first_exc}"
+            return None, True, f"repair_empty:{type(first_exc).__name__}"
         try:
             repaired_obj = json.loads(_strip_markdown_fences(repair_content))
             if repair_validator is not None:
                 return repair_validator(repaired_obj), False, None
             return repaired_obj, False, None
         except Exception as repair_exc:
-            return None, True, f"schema_validation:{repair_exc}"
+            return None, True, f"schema_validation:{type(repair_exc).__name__}"
 
 
 async def _run_two_pass_vision_model_async(
@@ -1268,7 +1290,10 @@ async def _run_two_pass_vision_model_async(
         return None, retryable, err, None
 
     if not transcription.image_quality_ok:
+        logger.info("[SCAN] step=vision_pass1 image_quality_ok=false")
         return None, False, "retake_photo", _build_retake_payload(transcription)
+
+    logger.info("[SCAN] step=vision_pass1 image_quality_ok=true")
 
     transcribed_text = _transcription_to_ocr_text(transcription)
     if not transcribed_text:
@@ -1302,7 +1327,18 @@ async def _run_two_pass_vision_model_async(
         budget=budget,
     )
     if structured is None:
+        logger.info("[SCAN] step=vision_pass2 non_null_fields=0")
         return None, p2_retryable, p2_err, None
+
+    populated_fields = [
+        name for name in structured.model_fields
+        if isinstance(getattr(structured, name), ExtractedField)
+        and getattr(structured, name).value is not None
+    ]
+    logger.info(
+        "[SCAN] step=vision_pass2 non_null_fields=%s",
+        ",".join(populated_fields) if populated_fields else "none",
+    )
 
     return structured, False, None, None
 

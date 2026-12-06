@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import time
@@ -11,7 +12,8 @@ from sqlalchemy.orm import Session
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import is_valid_gs1_checksum
 from safescan_engines.ocr.preprocess import validate_image_upload
-from safescan_engines.schemas import ProductExtractionResult
+from safescan_engines.schemas import ExtractedField, ExtractionConflict, ProductExtractionResult
+from safescan_engines.web_lookup import lookup_product_on_web_async
 from app.api.deps import get_db, get_current_user
 from app.core.config import settings
 from app.core.rate_limit import scan_user_limiter
@@ -51,6 +53,73 @@ _SCAN_EXTRACT_TIMEOUT_SECONDS = 60.0
 _MAX_UPLOAD_PANELS = 4
 _PANEL_CONCURRENCY_LIMIT = 2
 _DEFAULT_TESSERACT_EXTRACTOR = extract_text_from_image
+
+
+def _same_identity(label_value: str | None, web_value: str | None) -> bool:
+    normalize = lambda value: " ".join((value or "").casefold().split())
+    return bool(normalize(label_value) and normalize(label_value) == normalize(web_value))
+
+
+def _web_identity_matches(extraction: ProductExtractionResult, web: Any) -> bool:
+    return all(
+        (
+            _same_identity(extraction.brand.value, web.brand),
+            _same_identity(extraction.product_name.value, web.product_name),
+            _same_identity(extraction.variant.value, web.variant),
+            _same_identity(extraction.net_quantity.value, web.net_quantity),
+        )
+    )
+
+
+def _apply_web_gaps(
+    extraction: ProductExtractionResult,
+    web: Any,
+) -> tuple[ProductExtractionResult, dict[str, dict[str, Any]], list[ExtractionConflict]]:
+    """Use web data only for exact high-confidence product, variant, and size matches."""
+    if web is None or web.match_confidence != "high":
+        return extraction, {}, []
+    if not _web_identity_matches(extraction, web):
+        return extraction, {}, []
+    updates: dict[str, Any] = {}
+    provenance: dict[str, dict[str, Any]] = {}
+    conflicts: list[ExtractionConflict] = []
+    source_url = web.source_urls[0] if web.source_urls else None
+    candidates = {
+        "ingredients": web.ingredients or None,
+        "nutrition_per_100g": web.nutrition_per_100g or None,
+        "category": web.category,
+    }
+    for name, value in candidates.items():
+        current = getattr(extraction, name)
+        if value is None:
+            continue
+        if current.value is not None:
+            if current.value != value:
+                conflicts.append(
+                    ExtractionConflict(
+                        field=name,
+                        values=[str(current.value), str(value)],
+                        sources=[current.source or "vision", "web_search"],
+                        chosen_value=str(current.value),
+                        chosen_source=current.source or "vision",
+                        reason="Label reading was retained over a conflicting web value.",
+                    )
+                )
+            continue
+        updates[name] = ExtractedField(
+            value=value,
+            confidence="high",
+            source="web_search",
+            region=None,
+        )
+        provenance[name] = {
+            "source": "web_search",
+            "confidence": "high",
+            "source_url": source_url,
+        }
+    if not updates:
+        return extraction, {}, conflicts
+    return extraction.model_copy(update=updates), provenance, conflicts
 
 
 def _log_scan_step(step: str, **fields: Any) -> None:
@@ -593,6 +662,84 @@ async def scan_label(
             detail="Could not read text from image — try closer lighting",
         )
 
+    enrichment_status = "not_needed"
+    enrichment_sources: list[str] = []
+    field_provenance: dict[str, dict[str, Any]] = {}
+    web_conflicts: list[ExtractionConflict] = []
+    enrichment_candidates: list[dict[str, Any]] = []
+    web_extraction = None
+    identity = (
+        merged_structured.brand if merged_structured is not None else None,
+        merged_structured.product_name if merged_structured is not None else None,
+    )
+    identity_ready = all(
+        field is not None and field.value and field.confidence in {"medium", "high"}
+        for field in identity
+    )
+    important_missing = merged_structured is None or any(
+        getattr(merged_structured, field).value is None
+        for field in ("ingredients", "nutrition_per_100g", "category", "allergens")
+    )
+    if not important_missing:
+        enrichment_status = "not_needed"
+    elif not identity_ready:
+        enrichment_status = "skipped_low_identity"
+    elif important_missing and merged_structured is not None:
+        try:
+            web_extraction = await lookup_product_on_web_async(
+                brand=merged_structured.brand.value,
+                product_name=merged_structured.product_name.value,
+                variant=merged_structured.variant.value,
+                net_quantity=merged_structured.net_quantity.value,
+                tavily_api_key=settings.TAVILY_API_KEY,
+                serper_api_key=settings.SERPER_API_KEY,
+                openrouter_api_key=settings.OPENROUTER_API_KEY,
+                openrouter_model=settings.OPENROUTER_MODEL,
+                openrouter_base_url=settings.OPENROUTER_BASE_URL,
+                budget=llm_budget,
+            )
+            if web_extraction is None:
+                enrichment_status = "no_match"
+            elif web_extraction.match_confidence != "high":
+                enrichment_status = "ambiguous"
+                enrichment_sources = web_extraction.source_urls
+                enrichment_candidates = [{
+                    "brand": web_extraction.brand,
+                    "product_name": web_extraction.product_name,
+                    "variant": web_extraction.variant,
+                    "net_quantity": web_extraction.net_quantity,
+                    "source_urls": web_extraction.source_urls,
+                }]
+            else:
+                enriched, field_provenance, web_conflicts = _apply_web_gaps(
+                    merged_structured, web_extraction
+                )
+                if web_conflicts:
+                    enrichment_sources = web_extraction.source_urls
+                if enriched is merged_structured:
+                    if _web_identity_matches(merged_structured, web_extraction):
+                        enrichment_status = "no_match"
+                    else:
+                        enrichment_status = "ambiguous"
+                        enrichment_sources = web_extraction.source_urls
+                        enrichment_candidates = [{
+                            "brand": web_extraction.brand,
+                            "product_name": web_extraction.product_name,
+                            "variant": web_extraction.variant,
+                            "net_quantity": web_extraction.net_quantity,
+                            "source_urls": web_extraction.source_urls,
+                        }]
+                else:
+                    merged_structured = enriched
+                    enrichment_status = "applied"
+                    enrichment_sources = web_extraction.source_urls
+        except Exception as exc:
+            logger.info(
+                "[SCAN] step=web_enrichment status=failed error_class=%s",
+                type(exc).__name__,
+            )
+            enrichment_status = "no_match"
+
     # Secondary barcode enrichment (OFF/OBF/OPF only, web search disabled) when photo reads a valid barcode.
     enriched_product = None
     detected_barcode: Optional[str] = None
@@ -644,4 +791,90 @@ async def scan_label(
         db_ms=timings["db_ms"],
         total_ms=total_ms,
     )
+    extraction_path = (
+        "tesseract_fallback"
+        if "tesseract" in model_used.casefold()
+        else "vision_fallback_model"
+        if fallback_used
+        else "vision"
+    )
+    response.extraction_path = extraction_path
+    if extraction_path == "tesseract_fallback":
+        response.extraction_note = "Text was read with Tesseract and may be incomplete."
+    missing = []
+    if not response.ingredients_list:
+        missing.append("ingredients")
+    if not response.nutrition_facts:
+        missing.append("nutrition")
+    if not response.legal_metrology.manufacturer_name:
+        missing.append("legal block")
+    response.missing_panels_hint = (
+        [f"back panel: {', '.join(missing)}"] if missing else []
+    )
+    response.enrichment_status = enrichment_status
+    if enrichment_status == "no_match":
+        response.enrichment_note = "No web fields were used; showing label-read data only."
+    elif enrichment_status == "ambiguous":
+        response.enrichment_note = "Several product matches are possible; web data was not used for scoring."
+    response.enrichment_sources = enrichment_sources
+    response.enrichment_candidates = enrichment_candidates
+    response.field_provenance = field_provenance
+    if web_conflicts:
+        response.extraction_conflicts = [*response.extraction_conflicts, *web_conflicts]
+    response.is_unverified_web_data = enrichment_status == "applied"
+    if enrichment_status == "applied":
+        response.score_source = "web_enriched"
+        response.field_sources = {
+            **response.field_sources,
+            **{name: item["source"] for name, item in field_provenance.items()},
+        }
+        if any(name in field_provenance for name in ("ingredients", "nutrition_per_100g")):
+            assumption = "Score uses unverified web-sourced ingredients or nutrition values."
+            if assumption not in response.score_assumptions:
+                response.score_assumptions.append(assumption)
+            if response.score_confidence in {None, "high"}:
+                response.score_confidence = "medium"
+    else:
+        response.score_source = "label"
+    if (
+        web_extraction is not None
+        and web_extraction.match_confidence == "high"
+        and merged_structured is not None
+        and _web_identity_matches(merged_structured, web_extraction)
+        and web_extraction.mrp
+    ):
+        response.listed_price = web_extraction.mrp
+        response.is_unverified_web_data = True
+
+    # Include additive scan metadata in the persisted report snapshot.
+    if scan_id:
+        persisted_scan = _resolve_target_scan(db, current_user, scan_id=scan_id, barcode=barcode)
+    else:
+        persisted_scan = db.query(Scan).filter(Scan.id == uuid.UUID(response.scan_id)).first()
+    if persisted_scan is not None and persisted_scan.result is not None:
+        product_snapshot = {}
+        if persisted_scan.product_snapshot_json:
+            try:
+                candidate_snapshot = json.loads(persisted_scan.product_snapshot_json)
+                if isinstance(candidate_snapshot, dict):
+                    product_snapshot = candidate_snapshot
+            except (TypeError, ValueError):
+                pass
+        product_snapshot.update(
+            {
+                "extraction_path": response.extraction_path,
+                "enrichment_status": response.enrichment_status,
+                "enrichment_sources": response.enrichment_sources,
+                "is_unverified_web_data": response.is_unverified_web_data,
+                "field_provenance": response.field_provenance,
+            }
+        )
+        persisted_scan.product_snapshot_json = json.dumps(product_snapshot)
+        persisted_scan.result.report_json = response.model_dump_json()
+        if persisted_scan.result.extraction_snapshot_json:
+            persisted_scan.result.extraction_snapshot_json = response.model_dump_json()
+        persisted_scan.result.score_confidence = response.score_confidence
+        persisted_scan.result.score_assumptions_json = json.dumps(response.score_assumptions)
+        db.add(persisted_scan.result)
+        db.commit()
     return response

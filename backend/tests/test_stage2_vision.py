@@ -110,6 +110,65 @@ def test_invalid_json_then_repair_retry_succeeds(monkeypatch):
     assert outcome.structured_extraction.net_quantity.value == "250 g"  # normalized from 250 gms
 
 
+def test_kannada_english_front_panel_extracts_identity_fields(monkeypatch):
+    """A readable front panel yields identity even when back-panel fields are absent."""
+    get_vision_cache().clear()
+    raw_bytes = _make_jpeg_bytes()
+    calls = []
+    from safescan_engines.ocr import preprocess
+    monkeypatch.setattr(preprocess, "prepare_vision_images", lambda _image: ["data:image/jpeg;base64,mocked"])
+
+    async def _run_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _run_inline)
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls.append(json)
+            if len(calls) == 1:
+                return _fake_resp(
+                    '{"front_panel":"ನಂದಿನಿ ಶುಭಂ / Nandini Shubham; '
+                    'Pasteurised Standardised Milk; ಹಾಲು; 500 ml", '
+                    '"image_quality_ok":true}'
+                )
+            return _fake_resp(
+                '{"brand":{"value":"Nandini Shubham","confidence":"high","region":"front_panel"},'
+                '"product_name":{"value":"Pasteurised Standardised Milk","confidence":"high","region":"front_panel"},'
+                '"category":{"value":"food","confidence":"medium","region":"front_panel"},'
+                '"sub_category":{"value":"milk","confidence":"medium","region":"front_panel"},'
+                '"variant":{"value":"Standardised","confidence":"high","region":"front_panel"},'
+                '"net_quantity":{"value":"500 ml","confidence":"high","region":"front_panel"}}'
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    outcome = asyncio.run(
+        extract_label_with_openrouter_vision_async(
+            raw_bytes,
+            api_key="sk-or-test",
+            model="test/model",
+            fallback_model=None,
+            use_cache=False,
+        )
+    )
+    extracted = outcome.structured_extraction
+    assert extracted is not None
+    assert extracted.brand.value == "Nandini Shubham"
+    assert extracted.product_name.value == "Pasteurised Standardised Milk"
+    assert extracted.variant.value == "Standardised"
+    assert extracted.category.value == "food"
+    assert "Kannada" in prompts_module.PASS1_TRANSCRIPTION_SYSTEM_PROMPT
+
+
 def test_429_then_exponential_backoff_then_primary_succeeds(monkeypatch):
     get_vision_cache().clear()
     raw_bytes = _make_jpeg_bytes(400, 300)
