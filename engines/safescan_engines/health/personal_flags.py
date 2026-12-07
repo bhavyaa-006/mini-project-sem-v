@@ -37,10 +37,24 @@ def check_personal_flags(
         matched_names[normalize_token(hit.matched_canonical)] = hit.matched_canonical
         matched_names[normalize_token(hit.raw_token)] = hit.raw_token
 
+    token_norms = {norm_tok for norm_tok, _ in normalized_pairs}
     if catalog:
+        # Only expose catalog canonical/alias terms for entries that actually appear in this product's parsed ingredients.
         for entry in catalog:
+            canon_norm = normalize_token(entry.canonical_name)
+            alias_norms = [normalize_token(alias) for alias in entry.aliases if normalize_token(alias)]
+            entry_present = (
+                bool(canon_norm and (canon_norm in token_norms or any(canon_norm in t for t in token_norms)))
+                or any(a in token_norms or any(a in t for t in token_norms) for a in alias_norms)
+            )
+            if not entry_present:
+                continue
+            if canon_norm:
+                matched_names[canon_norm] = entry.canonical_name
             for alias in entry.aliases:
-                matched_names[normalize_token(alias)] = alias
+                norm_alias = normalize_token(alias)
+                if norm_alias:
+                    matched_names[norm_alias] = entry.canonical_name or alias
 
     alerts: list[str] = []
     seen_triggers: set[str] = set()

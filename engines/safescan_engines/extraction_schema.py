@@ -91,6 +91,7 @@ class FoodNutritionPer100g(BaseModel):
     fiber_g: Optional[float] = None
     sodium_mg: Optional[float] = None
     salt_g: Optional[float] = None
+    fvl_percent: Optional[float] = None
 
     @field_validator("serving_size", mode="before")
     @classmethod
@@ -110,6 +111,7 @@ class FoodNutritionPer100g(BaseModel):
         "fiber_g",
         "sodium_mg",
         "salt_g",
+        "fvl_percent",
         mode="before",
     )
     @classmethod
@@ -128,6 +130,8 @@ class FoodNutritionPer100g(BaseModel):
             raw["total_fat_g"] = raw.get("fat_g")
         if raw.get("protein_g") is None and raw.get("proteins_g") is not None:
             raw["protein_g"] = raw.get("proteins_g")
+        if raw.get("fvl_percent") is None and raw.get("fruit_veg_legume_percent") is not None:
+            raw["fvl_percent"] = raw.get("fruit_veg_legume_percent")
 
         if raw.get("energy_kcal") is None and raw.get("energy_kj") is not None:
             kj = _clean_float(raw.get("energy_kj"))
@@ -165,6 +169,7 @@ class FoodNutritionPer100g(BaseModel):
             ("fiber_g", "fiber_g"),
             ("sodium_mg", "sodium_mg"),
             ("salt_g", "salt_g"),
+            ("fvl_percent", "fvl_percent"),
         )
         for src_attr, dst_key in mapping:
             val = getattr(self, src_attr, None)
@@ -558,7 +563,8 @@ Return strictly ONE JSON object conforming to FoodExtractionSchema:
     "trans_fat_g": number | null,
     "fiber_g": number | null,
     "sodium_mg": number | null (derive salt_g * 400.0 if only salt is listed),
-    "salt_g": number | null (derive (sodium_mg / 1000.0) * 2.5 if only sodium is listed)
+    "salt_g": number | null (derive (sodium_mg / 1000.0) * 2.5 if only sodium is listed),
+    "fvl_percent": number | null (0.0 if non-fruit/veg/nut/legume food, otherwise % of fruit/veg/legume/nut)
   } | null,
   "food_compliance": {
     "fssai_license": string | null (14-digit FSSAI license number),
@@ -592,6 +598,8 @@ Rules:
   * Plain Tea Leaves, Coffee Powder (unflavored, unsweetened): total_fat_g = 0.0, saturated_fat_g = 0.0, trans_fat_g = 0.0, total_sugars_g = 0.0, added_sugars_g = 0.0, sodium_mg = 0.0, salt_g = 0.0.
   * Fruit Juices / Carbonated Soft Drinks (clear/non-pulpy): fiber_g = 0.0, total_fat_g = 0.0, saturated_fat_g = 0.0, trans_fat_g = 0.0.
   * Eggs, Plain Fresh/Frozen Meat, Poultry, Fish (unseasoned): fiber_g = 0.0, carbohydrates_g = 0.0, total_sugars_g = 0.0, added_sugars_g = 0.0.
+  * Protein Powders / Whey / Yeast Protein / Casein / BCAA / Creatine: fvl_percent = 0.0, fiber_g = 0.0 (unless oat/psyllium/inulin is listed), saturated_fat_g = 0.0 when total_fat_g == 0 (or round(total_fat_g * 0.5, 2) if total_fat_g > 0), total_sugars_g = 0.0 when carbohydrates_g == 0 or unflavored/zero-sugar (or round(carbohydrates_g * 0.3, 2) if carbohydrates_g > 0), trans_fat_g = 0.0, sodium_mg = 100.0 if omitted on unflavored protein isolate.
+- Partial E-Commerce Listings Rule: When an Indian e-commerce page (naturaltein.in, muscleblaze.com, amazon.in, bigbasket.com, 1mg) lists only core macros (Energy, Protein, Carbs, Total Fat), populate total_sugars_g, added_sugars_g, saturated_fat_g, trans_fat_g, fiber_g, sodium_mg, and fvl_percent using standard composition or 0.0 defaults for unflavored/zero-sugar/zero-fiber categories rather than leaving them null, and log every assumed value in "score_assumptions".
 - For any other field not present and not category-inferred above, set it to null (or [] for arrays).
 - Output ONLY valid JSON with no markdown fences or commentary."""
 

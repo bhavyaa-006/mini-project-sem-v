@@ -150,6 +150,26 @@ _EGG_MEAT_FISH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PROTEIN_SUPPLEMENT_RE = re.compile(
+    r"\b(?:"
+    r"protein\s+powder|whey\s+protein|whey\s+isolate|whey\s+concentrate|"
+    r"hydroly[sz]ed\s+whey|yeast\s+protein|fermented\s+yeast\s+protein|"
+    r"plant\s+protein|pea\s+protein|soy\s+protein|brown\s+rice\s+protein|"
+    r"casein|micellar\s+casein|bcaa|creatine|mass\s+gainer|isolate\s+protein"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PROTEIN_FIBER_INGREDIENT_RE = re.compile(
+    r"\b(?:oats?|psyllium|isabgol|inulin|chicory|flax|chia)\b",
+    re.IGNORECASE,
+)
+
+_UNFLAVORED_OR_ZERO_SUGAR_RE = re.compile(
+    r"\b(?:unflavoured|unflavored|zero\s+sugar|no\s+added\s+sugar|sugar\s+free|0g\s+sugar)\b",
+    re.IGNORECASE,
+)
+
 _KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "energy_kcal": ("energy_kcal", "energy-kcal_100g", "energy_kcal_100g", "energy-kcal"),
     "protein_g": ("protein_g", "proteins_g", "proteins_100g", "protein_100g", "protein", "proteins"),
@@ -162,6 +182,7 @@ _KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "fiber_g": ("fiber_g", "fiber_100g", "fibers_100g", "fiber", "fibers"),
     "sodium_mg": ("sodium_mg", "sodium-mg_100g", "sodium_mg_100g", "sodium-mg"),
     "salt_g": ("salt_g", "salt_100g", "salt"),
+    "fvl_percent": ("fvl_percent", "fruit_veg_legume_percent", "fruits-vegetables-nuts_100g"),
 }
 
 _NON_FVL_PLAIN_CATEGORIES = frozenset(
@@ -174,6 +195,7 @@ _NON_FVL_PLAIN_CATEGORIES = frozenset(
         "water_plain",
         "tea_coffee_plain",
         "eggs_meat_fish_plain",
+        "protein_supplement",
     }
 )
 
@@ -268,6 +290,10 @@ def detect_food_default_category(product_data: Mapping[str, Any]) -> Optional[st
     if _WATER_RE.search(identity_text) and not _WATER_EXCLUSION_RE.search(combined):
         if not _ADDED_SWEETENER_RE.search(combined):
             return "water_plain"
+
+    # 1b. Protein powders / yeast protein / whey / casein / BCAA / creatine
+    if _PROTEIN_SUPPLEMENT_RE.search(combined):
+        return "protein_supplement"
 
     # Compound products (biscuits, cakes, plant milks, nut butters, nuggets, premixes) never get plain defaults.
     if _COMPOUND_OR_PLANT_EXCLUSION_RE.search(identity_text):
@@ -454,12 +480,13 @@ def apply_category_nutrition_defaults(
     *,
     nutrition_key: str = "nutrition_per_100g",
     use_schema_sugar_fat_names: bool = False,
+    is_web_sourced: Optional[bool] = None,
 ) -> CategoryNutritionDefaultsResult:
-    """Apply deterministic 0.0 defaults to omitted nutrients for inherently zero-nutrient food categories.
+    """Apply deterministic 0.0 / category defaults to omitted nutrients for food categories & partial web records.
 
     Mutates a working copy of the nutrient mapping inside `product_data` (only filling None/missing keys,
-    never overwriting printed values), maintains bidirectional `sodium_mg` <-> `salt_g` sync, and appends
-    transparent human-readable notes to `score_assumptions`.
+    never overwriting printed values), maintains bidirectional `sodium_mg` <-> `salt_g` and
+    `sugars_g` <-> `total_sugars_g` sync, and appends transparent notes to `score_assumptions`.
     """
     if not isinstance(product_data, dict):
         return CategoryNutritionDefaultsResult(None, (), (), False)
@@ -480,37 +507,128 @@ def apply_category_nutrition_defaults(
     existing = _read_existing_canonical(raw_nutr) if isinstance(raw_nutr, Mapping) else {}
     _sync_sodium_salt(existing)
 
+    web_sourced = (
+        bool(is_web_sourced)
+        if is_web_sourced is not None
+        else (
+            str(product_data.get("_safescan_source") or product_data.get("source") or "").strip().casefold()
+            in {"web_search", "web_llm"}
+            or bool(product_data.get("_safescan_web_enriched"))
+            or bool(product_data.get("_safescan_name_search"))
+        )
+    )
+
     matched_cat = detect_food_default_category(product_data)
-    if matched_cat is None:
+    ing_text = _ingredient_blob(product_data)
+    identity_text = _identity_blob(product_data)
+    combined_text = f"{identity_text} {ing_text}".strip()
+
+    imputed: list[str] = []
+    assumptions: list[str] = []
+    cat_label = ""
+
+    if matched_cat is not None:
+        # For non-water categories, only impute when nutrition panel has at least one numeric field.
+        if matched_cat != "water_plain" and not existing:
+            return CategoryNutritionDefaultsResult(matched_cat, (), (), matched_cat in _NON_FVL_PLAIN_CATEGORIES)
+
+        if matched_cat == "protein_supplement":
+            cat_label = "protein/amino supplement"
+            sup_defaults: dict[str, float] = {}
+            if existing.get("fvl_percent") is None:
+                sup_defaults["fvl_percent"] = 0.0
+            if existing.get("fiber_g") is None and not _PROTEIN_FIBER_INGREDIENT_RE.search(ing_text):
+                sup_defaults["fiber_g"] = 0.0
+            if existing.get("saturated_fat_g") is None:
+                tot_fat = existing.get("fat_g")
+                if tot_fat is None or tot_fat == 0:
+                    sup_defaults["saturated_fat_g"] = 0.0
+                else:
+                    sup_defaults["saturated_fat_g"] = round(tot_fat * 0.5, 2)
+            if existing.get("sugars_g") is None:
+                carbs = existing.get("carbohydrates_g")
+                if carbs is None or carbs == 0 or _UNFLAVORED_OR_ZERO_SUGAR_RE.search(combined_text):
+                    sup_defaults["sugars_g"] = 0.0
+                else:
+                    sup_defaults["sugars_g"] = round(carbs * 0.3, 2)
+            if existing.get("added_sugars_g") is None:
+                eff_sugars = sup_defaults.get("sugars_g", existing.get("sugars_g"))
+                if eff_sugars == 0.0 or _UNFLAVORED_OR_ZERO_SUGAR_RE.search(combined_text):
+                    sup_defaults["added_sugars_g"] = 0.0
+            if existing.get("trans_fat_g") is None and not _HYDROGENATED_FAT_RE.search(ing_text):
+                sup_defaults["trans_fat_g"] = 0.0
+            if existing.get("sodium_mg") is None and existing.get("salt_g") is None:
+                sup_defaults["sodium_mg"] = 100.0
+
+            for key, default_val in sup_defaults.items():
+                if existing.get(key) is None:
+                    existing[key] = default_val
+                    imputed.append(key)
+                    if key == "fvl_percent":
+                        assumptions.append("Assumed fruit/veg/legume = 0% (not declared)")
+                    elif key == "fiber_g":
+                        assumptions.append("Assumed fiber = 0g (protein/amino supplement)")
+                    elif key == "sodium_mg":
+                        assumptions.append("Assumed sodium_mg = 100.0 (unflavored protein isolate baseline)")
+                    else:
+                        assumptions.append(f"Assumed {key} = {default_val} ({cat_label})")
+        else:
+            defaults, cat_label = _category_defaults_spec(matched_cat, ing_text=ing_text)
+            if existing.get("sodium_mg") is not None and existing.get("salt_g") is None:
+                existing["salt_g"] = round((existing["sodium_mg"] / 1000.0) * 2.5, 4)
+            elif existing.get("salt_g") is not None and existing.get("sodium_mg") is None:
+                existing["sodium_mg"] = round(existing["salt_g"] * 400.0, 2)
+
+            for key, default_val in defaults.items():
+                if existing.get(key) is None:
+                    existing[key] = default_val
+                    imputed.append(key)
+
+            if imputed:
+                if "fiber_g" in imputed:
+                    assumptions.append(f"Assumed fiber = 0g ({cat_label})")
+                if "salt_g" in imputed or "sodium_mg" in imputed:
+                    assumptions.append(f"Assumed salt/sodium = 0 ({cat_label})")
+                other_imputed = [f for f in imputed if f not in {"fiber_g", "salt_g", "sodium_mg"}]
+                if other_imputed:
+                    assumptions.append(
+                        f"Assumed {', '.join(other_imputed)} = 0.0 ({cat_label})"
+                    )
+
+        _sync_sodium_salt(existing)
+
+    # Fallback for partially populated web-sourced food records that have core macros
+    # (energy_kcal AND at least one of protein_g / carbohydrates_g / fat_g).
+    has_partial_core_macros = (
+        existing.get("energy_kcal") is not None
+        and any(existing.get(macro) is not None for macro in ("protein_g", "carbohydrates_g", "fat_g"))
+    )
+    if web_sourced and has_partial_core_macros:
+        partial_imputed: list[str] = []
+        for opt_key in ("fiber_g", "saturated_fat_g", "sugars_g", "sodium_mg"):
+            if existing.get(opt_key) is None:
+                existing[opt_key] = 0.0
+                imputed.append(opt_key)
+                partial_imputed.append(opt_key)
+        _sync_sodium_salt(existing)
+        if existing.get("fvl_percent") is None:
+            existing["fvl_percent"] = 0.0
+            imputed.append("fvl_percent")
+            assumptions.append("Assumed fruit/veg/legume = 0% (not declared)")
+        if partial_imputed:
+            assumptions.append("Partial nutrition data (assumed 0 for unlisted nutrients)")
+
+    if matched_cat is None and not imputed:
         if existing and isinstance(raw_nutr, Mapping):
             merged_back = dict(raw_nutr)
             if "sodium_mg" in existing and merged_back.get("sodium_mg") is None and "sodium-mg_100g" not in merged_back:
                 merged_back["sodium_mg"] = existing["sodium_mg"]
             if "salt_g" in existing and merged_back.get("salt_g") is None and "salt_100g" not in merged_back:
                 merged_back["salt_g"] = existing["salt_g"]
+            if "sugars_g" in existing and merged_back.get("sugars_g") is None:
+                merged_back["sugars_g"] = existing["sugars_g"]
             product_data[target_nutrition_key] = merged_back
         return CategoryNutritionDefaultsResult(None, (), (), False)
-
-    # For non-water categories, only impute when nutrition panel has at least one numeric field.
-    if matched_cat != "water_plain" and not existing:
-        return CategoryNutritionDefaultsResult(matched_cat, (), (), matched_cat in _NON_FVL_PLAIN_CATEGORIES)
-
-    ing_text = _ingredient_blob(product_data)
-    defaults, cat_label = _category_defaults_spec(matched_cat, ing_text=ing_text)
-
-    # If sodium_mg is already printed (e.g. natural sodium 45mg in plain milk), sync salt_g from it instead of zeroing salt_g.
-    if existing.get("sodium_mg") is not None and existing.get("salt_g") is None:
-        existing["salt_g"] = round((existing["sodium_mg"] / 1000.0) * 2.5, 4)
-    elif existing.get("salt_g") is not None and existing.get("sodium_mg") is None:
-        existing["sodium_mg"] = round(existing["salt_g"] * 400.0, 2)
-
-    imputed: list[str] = []
-    for key, default_val in defaults.items():
-        if existing.get(key) is None:
-            existing[key] = default_val
-            imputed.append(key)
-
-    _sync_sodium_salt(existing)
 
     # Write back into product_data[target_nutrition_key] preserving any non-conflicting original keys.
     updated_nutr = dict(raw_nutr) if isinstance(raw_nutr, Mapping) else {}
@@ -525,18 +643,6 @@ def apply_category_nutrition_defaults(
     if updated_nutr:
         product_data[target_nutrition_key] = updated_nutr
 
-    assumptions: list[str] = []
-    if imputed:
-        if "fiber_g" in imputed:
-            assumptions.append(f"Assumed fiber = 0g ({cat_label})")
-        if "salt_g" in imputed or "sodium_mg" in imputed:
-            assumptions.append(f"Assumed salt/sodium = 0 ({cat_label})")
-        other_imputed = [f for f in imputed if f not in {"fiber_g", "salt_g", "sodium_mg"}]
-        if other_imputed:
-            assumptions.append(
-                f"Assumed {', '.join(other_imputed)} = 0.0 ({cat_label})"
-            )
-
     existing_assumptions = product_data.get("score_assumptions")
     merged_assumptions = list(existing_assumptions) if isinstance(existing_assumptions, list) else []
     for note in assumptions:
@@ -550,7 +656,13 @@ def apply_category_nutrition_defaults(
         imputed_fields=tuple(imputed),
         assumptions=tuple(assumptions),
         non_fvl_plain_category=(
-            matched_cat in _NON_FVL_PLAIN_CATEGORIES
-            and not _FIBER_SOURCE_RE.search(f"{_identity_blob(product_data)} {ing_text}")
+            (
+                matched_cat in _NON_FVL_PLAIN_CATEGORIES
+                and (
+                    matched_cat == "protein_supplement"
+                    or not _FIBER_SOURCE_RE.search(combined_text)
+                )
+            )
+            or (web_sourced and has_partial_core_macros)
         ),
     )

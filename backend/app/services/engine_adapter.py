@@ -391,7 +391,7 @@ def _nutrition_facts(nutriments: Mapping[str, object]) -> dict[str, float]:
         "carbohydrates",
         "carbohydrate",
     )
-    add("sugars_g", "sugars_100g", "sugar_100g", "sugars_g", "sugars", "sugar")
+    add("sugars_g", "sugars_100g", "sugar_100g", "total-sugars_100g", "total_sugars_100g", "sugars_g", "total_sugars_g", "sugars", "sugar")
     add(
         "added_sugars_g",
         "added-sugars_100g",
@@ -663,14 +663,16 @@ def _missing_food_score_fields(
 
 
 def _nutrient_profile_from_facts(facts: Mapping[str, float]) -> NutrientProfile:
+    sugars = facts.get("sugars_g") if facts.get("sugars_g") is not None else facts.get("total_sugars_g")
+    fvl = facts.get("fvl_percent") if facts.get("fvl_percent") is not None else facts.get("fruit_veg_legume_percent")
     return NutrientProfile(
         energy_kcal=facts.get("energy_kcal"),
-        sugars_g=facts.get("sugars_g"),
+        sugars_g=sugars,
         saturated_fat_g=facts.get("saturated_fat_g"),
         sodium_mg=facts.get("sodium_mg"),
         fiber_g=facts.get("fiber_g"),
         protein_g=facts.get("protein_g"),
-        fvl_percent=facts.get("fvl_percent"),
+        fvl_percent=fvl,
     )
 
 
@@ -3609,6 +3611,19 @@ class EngineAdapter:
             vision_nutri_grade = None
             vision_score = None
             if effective_category == "food":
+                printed_fvl_u = merged_nutrition.get("fvl_percent")
+                is_web_sourced_u = bool(
+                    (product is not None and _off_text(product.off_data, "_safescan_source") in {"web_search", "web_llm"})
+                    or (product is not None and bool(_read_off_data(product.off_data).get("_safescan_web_enriched")))
+                    or (
+                        structured_extraction is not None
+                        and (
+                            structured_extraction.nutrition_per_100g.source == "web_search"
+                            or structured_extraction.ingredients.source == "web_search"
+                            or any("indian product lookup" in note.casefold() for note in structured_extraction.extraction_notes)
+                        )
+                    )
+                )
                 defaults_payload_u: dict[str, Any] = {
                     "product_type": "food",
                     "product_name": (
@@ -3639,7 +3654,10 @@ class EngineAdapter:
                         )
                     ),
                 }
-                defaults_res_u = apply_category_nutrition_defaults(defaults_payload_u)
+                defaults_res_u = apply_category_nutrition_defaults(
+                    defaults_payload_u,
+                    is_web_sourced=is_web_sourced_u,
+                )
                 if isinstance(defaults_payload_u.get("nutrition_per_100g"), Mapping):
                     merged_nutrition = dict(defaults_payload_u["nutrition_per_100g"])
                 for assumption_note in defaults_payload_u.get("score_assumptions") or []:
@@ -3657,7 +3675,7 @@ class EngineAdapter:
                     ),
                 )
                 fvl_resolution = resolve_fvl_percent(
-                    merged_nutrition.get("fvl_percent"),
+                    printed_fvl_u,
                     ingredients_list=ingredients_list,
                     ingredients_raw=ingredients_text,
                     ingredients_confidence=ing_conf,
@@ -3666,11 +3684,15 @@ class EngineAdapter:
                 profile_facts = dict(merged_nutrition)
                 if fvl_resolution.fvl_percent is not None:
                     profile_facts["fvl_percent"] = fvl_resolution.fvl_percent
-                elif fvl_resolution.mode == "unavailable" and defaults_res_u.non_fvl_plain_category:
+                elif fvl_resolution.mode == "unavailable" and (
+                    defaults_res_u.non_fvl_plain_category or is_web_sourced_u
+                ):
                     profile_facts["fvl_percent"] = 0.0
-                    fvl_plain_note = "Assumed fvl_percent = 0% (plain non-FVL food category)"
+                    fvl_plain_note = "Assumed fruit/veg/legume = 0% (not declared)"
                     if fvl_plain_note not in score_assumptions:
                         score_assumptions.append(fvl_plain_note)
+                if fvl_resolution.mode != "printed":
+                    merged_nutrition.pop("fvl_percent", None)
                 food_profile = _nutrient_profile_from_facts(profile_facts)
                 missing_score_fields = _missing_food_score_fields(
                     food_profile, profile_facts
@@ -4017,6 +4039,25 @@ class EngineAdapter:
         fvl_resolution: Optional[FvlResolution] = None
         category_assumptions: list[str] = []
         if domain == ProductDomain.FOOD:
+            off_payload_p = _read_off_data(product.off_data)
+            printed_fvl_p = (
+                normalized_product.nutrients.fvl_percent
+                if normalized_product.nutrients is not None and normalized_product.nutrients.fvl_percent is not None
+                else nutrition_facts.get("fvl_percent")
+            )
+            is_web_sourced_p = bool(
+                off_payload_p.get("_safescan_name_search")
+                or off_payload_p.get("_safescan_web_enriched")
+                or str(off_payload_p.get("_safescan_source") or "").casefold() in {"web_search", "web_llm"}
+                or (
+                    structured_extraction is not None
+                    and (
+                        structured_extraction.nutrition_per_100g.source == "web_search"
+                        or structured_extraction.ingredients.source == "web_search"
+                        or any("indian product lookup" in note.casefold() for note in structured_extraction.extraction_notes)
+                    )
+                )
+            )
             defaults_payload_p: dict[str, Any] = {
                 "product_type": "food",
                 "product_name": _product_name(product)
@@ -4041,7 +4082,10 @@ class EngineAdapter:
                     )
                 ),
             }
-            defaults_res_p = apply_category_nutrition_defaults(defaults_payload_p)
+            defaults_res_p = apply_category_nutrition_defaults(
+                defaults_payload_p,
+                is_web_sourced=is_web_sourced_p,
+            )
             if isinstance(defaults_payload_p.get("nutrition_per_100g"), Mapping):
                 nutrition_facts = dict(defaults_payload_p["nutrition_per_100g"])
             category_assumptions = list(defaults_payload_p.get("score_assumptions") or [])
@@ -4065,7 +4109,7 @@ class EngineAdapter:
                 data_source=_off_text(product.off_data, "_safescan_source"),
             )
             fvl_resolution = resolve_fvl_percent(
-                merged_facts.get("fvl_percent"),
+                printed_fvl_p,
                 ingredients_list=ingredient_list,
                 ingredients_raw=ingredients_text,
                 ingredients_confidence=ing_conf,
@@ -4073,9 +4117,11 @@ class EngineAdapter:
             )
             if fvl_resolution.fvl_percent is not None:
                 merged_facts["fvl_percent"] = fvl_resolution.fvl_percent
-            elif fvl_resolution.mode == "unavailable" and defaults_res_p.non_fvl_plain_category:
+            elif fvl_resolution.mode == "unavailable" and (
+                defaults_res_p.non_fvl_plain_category or is_web_sourced_p
+            ):
                 merged_facts["fvl_percent"] = 0.0
-                fvl_plain_note = "Assumed fvl_percent = 0% (plain non-FVL food category)"
+                fvl_plain_note = "Assumed fruit/veg/legume = 0% (not declared)"
                 if fvl_plain_note not in category_assumptions:
                     category_assumptions.append(fvl_plain_note)
             normalized_product = normalized_product.model_copy(

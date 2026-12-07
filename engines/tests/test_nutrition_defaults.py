@@ -446,3 +446,68 @@ async def test_two_stage_barcode_search_and_blocked_shell_filtering(monkeypatch)
     assert "Just a moment" not in llm_payloads[0]
     assert "zeptonow.com" not in llm_payloads[0]
     assert "Sodium Hyaluronate" in res.ingredients
+
+
+def test_protein_supplement_defaults_and_no_false_palm_oil_alert():
+    from safescan_engines.health.ingredient_matcher import HazardEntry
+    from safescan_engines.health.personal_flags import check_personal_flags
+    from safescan_engines.schemas import ProductDomain, SeverityTier
+
+    # Unflavored yeast protein with only core macros -> zero sugar, zero fiber, 0.5*fat sat fat, 100mg sodium, 0% fvl
+    yeast = {
+        "product_type": "food",
+        "product_name": "Naturaltein Unflavored Fermented Yeast Protein",
+        "brand": "Naturaltein",
+        "category": "Protein Powder",
+        "ingredients": ["Fermented Yeast Protein", "Natural Identical Flavoring"],
+        "nutrition_per_100g": {
+            "energy_kcal": 380.0,
+            "protein_g": 82.0,
+            "carbohydrates_g": 4.0,
+            "total_fat_g": 1.6,
+        },
+    }
+    res_yeast = apply_category_nutrition_defaults(yeast)
+    assert res_yeast.matched_category == "protein_supplement"
+    nutr = yeast["nutrition_per_100g"]
+    assert nutr["fvl_percent"] == 0.0
+    assert nutr["fiber_g"] == 0.0
+    assert nutr["saturated_fat_g"] == pytest.approx(0.8, rel=1e-4)
+    assert nutr["sugars_g"] == 0.0
+    assert nutr["sodium_mg"] == 100.0
+    assert any("fruit/veg/legume = 0%" in note for note in yeast["score_assumptions"])
+    assert any("sodium_mg = 100.0" in note for note in yeast["score_assumptions"])
+
+    # Flavored whey with carbs > 0 derives sugars = round(carbs * 0.3, 2), skips fiber=0 when inulin present
+    whey_inulin = {
+        "product_type": "food",
+        "product_name": "MuscleBlaze Biozyme Whey Protein Chocolate",
+        "ingredients": ["Whey Protein Concentrate", "Cocoa Powder", "Inulin Fiber"],
+        "nutrition_per_100g": {
+            "energy_kcal": 395.0,
+            "protein_g": 75.0,
+            "carbohydrates_g": 10.0,
+            "total_fat_g": 5.0,
+        },
+    }
+    apply_category_nutrition_defaults(whey_inulin)
+    assert whey_inulin["nutrition_per_100g"]["sugars_g"] == pytest.approx(3.0, rel=1e-4)
+    assert "fiber_g" not in whey_inulin["nutrition_per_100g"]
+
+    # Catalog containing Palm Oil must NOT trigger alert when Palm Oil is absent from ingredients
+    catalog = [
+        HazardEntry(
+            canonical_name="Palm Oil",
+            aliases=["palm oil", "palmolein", "refined palm oil"],
+            severity=SeverityTier.MODERATE,
+            domain=ProductDomain.FOOD,
+            reason="High saturated fat vegetable oil",
+        )
+    ]
+    alerts = check_personal_flags(
+        ["Fermented Yeast Protein", "Natural Identical Flavoring"],
+        [],
+        ["palm oil"],
+        catalog,
+    )
+    assert alerts == []

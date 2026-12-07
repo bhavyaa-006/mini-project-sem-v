@@ -792,3 +792,122 @@ def test_empty_cached_postgres_product_not_short_circuited_and_logs_diagnostics(
     assert res_an.status_code == 200, res_an.text
     assert "Tomato Paste (28%)" in res_an.json()["ingredients"]
     assert any("[INGREDIENT_LOOKUP]" in rec.message and "ingredients_found=5" in rec.message for rec in caplog.records)
+
+
+def test_yeast_protein_web_enrichment_computes_nutri_score_and_avoids_false_palm_oil_alert(
+    client, db_session, monkeypatch
+):
+    from app.models.hazard_ingredient import HazardIngredient
+    from app.models.user import User
+
+    clear_product_hot_cache()
+    clear_web_lookup_cache()
+    get_name_search_cache().clear()
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-yeast")
+    monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-yeast")
+
+    # Seed Palm Oil in the food hazard catalog + set user preference trigger ["palm oil"]
+    if not db_session.query(HazardIngredient).filter(HazardIngredient.name == "Palm Oil").first():
+        db_session.add(
+            HazardIngredient(
+                name="Palm Oil",
+                aliases=["palm oil", "palmolein", "edible vegetable oil"],
+                category="food",
+                hazard_level="moderate",
+                regulatory_source="FSSAI",
+                reason="Refined vegetable oil",
+            )
+        )
+        db_session.commit()
+
+    headers = _auth_headers(client, "yeast-protein")
+    user = db_session.query(User).order_by(User.created_at.desc()).first()
+    assert user is not None
+    user.ingredient_preferences = ["palm oil"]
+    db_session.add(user)
+    db_session.commit()
+
+    async def fake_off_name(query: str, *, category: str = "auto", limit: int = 5):
+        return []
+
+    monkeypatch.setattr("app.services.name_search_service.search_products_by_name", fake_off_name)
+
+    class YeastProteinWebClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            req = httpx.Request("POST", str(url))
+            if "tavily.com" in str(url):
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "results": [
+                            {
+                                "title": "MuscleBlaze Fermented Yeast Protein Unflavored 1 kg",
+                                "url": "https://www.muscleblaze.com/sv/muscleblaze-fermented-yeast-protein",
+                                "raw_content": (
+                                    "Ingredients: Fermented Yeast Protein Isolate, Silicon Dioxide (INS 551). "
+                                    "Also explore our MuscleBlaze Oats & Palm oil free snacks. "
+                                    "Nutrition per 100g: Energy 380 kcal, Protein 82 g, Carbohydrates 4 g, Total Fat 1.6 g. "
+                                    "Veg. FSSAI 10015064000576. MRP Rs 1999."
+                                ),
+                            }
+                        ]
+                    },
+                )
+            # LLM returns ONLY partial macros (no sugars_g, saturated_fat_g, sodium_mg, fiber_g, fvl_percent)
+            return _fake_chat_resp(
+                json_lib.dumps(
+                    {
+                        "resolution_status": "resolved",
+                        "match_confidence": "high",
+                        "sources": ["https://www.muscleblaze.com/sv/muscleblaze-fermented-yeast-protein"],
+                        "extraction": {
+                            "product_name": {"value": "MuscleBlaze Fermented Yeast Protein", "confidence": "high", "source": "web_search"},
+                            "brand": {"value": "MuscleBlaze", "confidence": "high", "source": "web_search"},
+                            "category": {"value": "food", "confidence": "high", "source": "web_search"},
+                            "sub_category": {"value": "Protein Powder", "confidence": "high", "source": "web_search"},
+                            "ingredients": {
+                                "value": ["Fermented Yeast Protein Isolate", "Silicon Dioxide (INS 551)"],
+                                "confidence": "high",
+                                "source": "web_search",
+                            },
+                            "nutrition_per_100g": {
+                                "value": {
+                                    "energy_kcal": 380.0,
+                                    "protein_g": 82.0,
+                                    "carbohydrates_g": 4.0,
+                                    "total_fat_g": 1.6,
+                                },
+                                "confidence": "high",
+                                "source": "web_search",
+                            },
+                        },
+                    }
+                )
+            )
+
+    json_lib = json
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", YeastProteinWebClient)
+
+    res = client.post(
+        "/api/v1/analyze/",
+        headers=headers,
+        json={"product_name": "MuscleBlaze Fermented Yeast Protein", "category": "food"},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["score_status"] == "ok", f"Expected score_status='ok', got: {body.get('score_reason')} | missing={body.get('missing_score_fields')}"
+    assert body["score"] is not None
+    assert body["nutri_score"] in {"A", "B", "C", "D", "E"}
+    assert body["score_assumptions"]
+    assert not any("palm oil" in alert.casefold() for alert in (body.get("personal_alerts") or []))
+    assert not any("palm oil" in neg.casefold() for neg in (body.get("negative_points") or []))

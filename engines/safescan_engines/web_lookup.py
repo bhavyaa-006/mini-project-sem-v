@@ -1016,7 +1016,7 @@ def _domain_schema_to_web_extraction(
             "nutrition_per_100g": dict(nutr_dict),
             "score_assumptions": list(schema_obj.score_assumptions),
         }
-        apply_category_nutrition_defaults(default_payload)
+        apply_category_nutrition_defaults(default_payload, is_web_sourced=True)
         nutr_dict = dict(default_payload.get("nutrition_per_100g") or {})
         merged_assumptions = list(
             dict.fromkeys([*schema_obj.score_assumptions, *(default_payload.get("score_assumptions") or [])])
@@ -1318,7 +1318,7 @@ async def extract_web_product_with_llm(
             "nutrition_per_100g": dict(parsed.nutrition_per_100g),
             "score_assumptions": list(parsed.score_assumptions),
         }
-        apply_category_nutrition_defaults(default_payload)
+        apply_category_nutrition_defaults(default_payload, is_web_sourced=True)
         updated_nutr = default_payload.get("nutrition_per_100g")
         updated_assumptions = default_payload.get("score_assumptions")
         if updated_nutr or updated_assumptions:
@@ -2456,7 +2456,7 @@ def _validate_name_search_payload(
             "nutrition_per_100g": dict(extraction.nutrition_per_100g.value or {}),
             "score_assumptions": list(extraction.score_assumptions),
         }
-        apply_category_nutrition_defaults(default_payload_ns)
+        apply_category_nutrition_defaults(default_payload_ns, is_web_sourced=True)
         updated_ns_nutr = default_payload_ns.get("nutrition_per_100g")
         updated_ns_assumptions = default_payload_ns.get("score_assumptions")
         ns_updates: dict[str, Any] = {}
