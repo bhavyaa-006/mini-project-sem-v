@@ -3,10 +3,7 @@
 Usage:
     GEMINI_API_KEY=... python engines/scripts/eval_vision.py \
         --images-dir /path/to/labels \
-<<<<<<< HEAD
-=======
         --model gemini-2.5-flash \
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         --expected-json /path/to/expected.json
 """
 
@@ -26,13 +23,9 @@ if str(_ENGINES_ROOT) not in sys.path:
 
 from safescan_engines.ocr.vision import extract_label_with_vision_async  # noqa: E402
 from safescan_engines.llm_client import (  # noqa: E402
-<<<<<<< HEAD
-    GEMINI_PRIMARY_MODEL,
-=======
     DEFAULT_GEMINI_BASE_URL,
     DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_PRIMARY_MODEL,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 )
 from safescan_engines.schemas import ProductExtractionResult  # noqa: E402
 
@@ -100,17 +93,12 @@ def _extract_field_value(extraction: Optional[ProductExtractionResult], field: s
 async def _evaluate_folder(
     *,
     images_dir: Path,
-<<<<<<< HEAD
-    expected_map: dict[str, dict[str, Any]],
-    gemini_api_key: str,
-=======
     model: str,
     fallback_model: str,
     expected_map: dict[str, dict[str, Any]],
     gemini_api_key: str,
     base_url: str,
     timeout: float,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 ) -> int:
     images = sorted(
         p for p in images_dir.iterdir()
@@ -122,25 +110,18 @@ async def _evaluate_folder(
 
     totals = {field: [0, 0] for field in _CRITICAL_FIELDS}  # [correct, total]
 
-<<<<<<< HEAD
-    print(f"Evaluating {len(images)} image(s) with primary={GEMINI_PRIMARY_MODEL}")
-=======
     print(f"Evaluating {len(images)} image(s) with primary={model}, fallback={fallback_model}")
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     for img_path in images:
         raw_bytes = img_path.read_bytes()
         t0 = time.perf_counter()
         outcome = await extract_label_with_vision_async(
             raw_bytes,
             gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
             gemini_primary_model=model,
             gemini_fallback_model=fallback_model,
             gemini_base_url=base_url,
             primary_timeout=timeout,
             fallback_timeout=timeout,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             use_cache=False,
         )
         elapsed = round(time.perf_counter() - t0, 2)
@@ -180,9 +161,6 @@ async def _evaluate_folder(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate Gemini Vision LLM on label images")
     parser.add_argument("--images-dir", required=True, type=Path, help="Folder of label images")
-<<<<<<< HEAD
-    parser.add_argument("--expected-json", type=Path, default=None, help="Optional expected values JSON")
-=======
     parser.add_argument(
         "--model",
         default=os.environ.get("GEMINI_PRIMARY_MODEL", DEFAULT_GEMINI_PRIMARY_MODEL),
@@ -200,7 +178,6 @@ def main() -> int:
         default=os.environ.get("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL),
         help="Gemini OpenAI-compatible API base URL",
     )
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     args = parser.parse_args()
 
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -218,17 +195,12 @@ def main() -> int:
     return asyncio.run(
         _evaluate_folder(
             images_dir=args.images_dir,
-<<<<<<< HEAD
-            expected_map=expected_map,
-            gemini_api_key=gemini_api_key,
-=======
             model=args.model,
             fallback_model=args.fallback_model,
             expected_map=expected_map,
             gemini_api_key=gemini_api_key,
             base_url=args.base_url,
             timeout=args.timeout,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         )
     )
 

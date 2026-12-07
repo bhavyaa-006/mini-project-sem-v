@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-"""Gemini multimodal extraction, caching, and OCR text structuring."""
-=======
 """Single-call Gemini Vision extraction, JSON repair, caching, and OCR text structuring."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
 import asyncio
 from collections import OrderedDict
@@ -109,17 +105,10 @@ _RETAKE_GUIDANCE: dict[RetakeReason, str] = {
     "unreadable": "Move closer in good lighting so the small printed text is sharp and legible.",
 }
 
-<<<<<<< HEAD
-_DEFAULT_TIMEOUT_SECONDS = 10.0
-_DEFAULT_PRIMARY_MODEL = "gemini-2.5-flash"
-_DEFAULT_FALLBACK_MODEL = "gemini-2.0-flash"
-_DEFAULT_BASE_URL = DEFAULT_GROQ_BASE_URL
-=======
 _DEFAULT_TIMEOUT_SECONDS = GEMINI_PRIMARY_TIMEOUT_SECONDS
 _DEFAULT_PRIMARY_MODEL = DEFAULT_GEMINI_PRIMARY_MODEL
 _DEFAULT_FALLBACK_MODEL = DEFAULT_GEMINI_FALLBACK_MODEL
 _DEFAULT_BASE_URL = DEFAULT_GEMINI_BASE_URL
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
 
 def _clean_scalar(value: Any) -> Optional[str]:
@@ -366,12 +355,9 @@ def build_vision_cache_key(
 def _resolve_ocr_targets(
     *,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -389,8 +375,6 @@ def _resolve_ocr_targets(
 ) -> list[LLMProviderTarget]:
     return build_provider_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
@@ -408,7 +392,6 @@ def _resolve_ocr_targets(
         cloudflare_base_url=cloudflare_base_url,
         primary_timeout_seconds=primary_timeout,
         fallback_timeout_seconds=fallback_timeout,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
 
 
@@ -534,12 +517,9 @@ def parse_ocr_text_with_llm(
     *,
     category_hint: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -561,12 +541,9 @@ def parse_ocr_text_with_llm(
         return None
     targets = _resolve_ocr_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -649,12 +626,9 @@ async def parse_ocr_text_with_llm_async(
     *,
     category_hint: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -676,12 +650,9 @@ async def parse_ocr_text_with_llm_async(
         return None
     targets = _resolve_ocr_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -1963,10 +1934,6 @@ async def _run_single_call_vision_async(
         ",".join(populated_fields) if populated_fields else "none",
     )
 
-<<<<<<< HEAD
-    used_fb = p1_res.used_fallback or p2_res.used_fallback
-=======
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     return (
         structured,
         False,
@@ -1982,12 +1949,9 @@ async def extract_label_with_vision_async(
     image_bytes: bytes,
     *,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -2012,23 +1976,16 @@ async def extract_label_with_vision_async(
     cache_max_size: int = 256,
     budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
-<<<<<<< HEAD
-    """Extract label fields through Gemini Vision with a model failover and provider-namespaced cache."""
-=======
     """Single-call multimodal Vision extraction via Gemini 2.5 Flash -> Gemini 2.0 Flash."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     del require_provider_params
     if not image_bytes:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
 
     targets = _resolve_ocr_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -2062,13 +2019,7 @@ async def extract_label_with_vision_async(
             return cached
 
     try:
-<<<<<<< HEAD
-        image_urls = await asyncio.to_thread(
-            prepare_vision_images, image_bytes, tile_threshold=10**9
-        )
-=======
         image_url = await asyncio.to_thread(encode_image_for_vision, image_bytes)
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     except Exception as exc:
         return VisionExtractionOutcome(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
@@ -2082,11 +2033,7 @@ async def extract_label_with_vision_async(
         provider_used,
         model_used,
         used_fallback,
-<<<<<<< HEAD
-    ) = await _run_single_multimodal_target_async(
-=======
     ) = await _run_single_call_vision_async(
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         targets=targets,
         image_urls=[image_url],
         image_hashes=[image_hash],
@@ -2144,12 +2091,9 @@ async def extract_panels_with_vision_async(
     panels: Sequence[bytes],
     *,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -2172,11 +2116,7 @@ async def extract_panels_with_vision_async(
     cache_max_size: int = 256,
     budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
-<<<<<<< HEAD
-    """Extract each packaging panel with one multimodal request and coalesce the results."""
-=======
     """Extract 1-4 packaging panels in a single multimodal Gemini Vision call."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     valid_panels = [b for b in panels if b]
     if not valid_panels:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
@@ -2185,12 +2125,9 @@ async def extract_panels_with_vision_async(
         return await extract_label_with_vision_async(
             valid_panels[0],
             gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
             gemini_base_url=gemini_base_url,
             gemini_primary_model=gemini_primary_model,
             gemini_fallback_model=gemini_fallback_model,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             groq_api_key=groq_api_key,
             groq_model=groq_model,
             groq_base_url=groq_base_url,
@@ -2217,12 +2154,9 @@ async def extract_panels_with_vision_async(
 
     targets = _resolve_ocr_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -2265,59 +2199,6 @@ async def extract_panels_with_vision_async(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
         )
 
-<<<<<<< HEAD
-    panel_batches = [
-        [(idx, panel_hashes[idx], encoded_urls[idx])]
-        for idx in range(len(valid_panels))
-    ]
-
-    structured_results: list[ProductExtractionResult] = []
-    retake_payloads: list[dict[str, Any]] = []
-    providers_used: list[str] = []
-    models_used: list[str] = []
-    used_fallback_any = False
-    last_error: Optional[str] = None
-
-    for batch in panel_batches:
-        batch_urls = [item[2] for item in batch]
-        batch_panel_idx = batch[0][0]
-        batch_hash = batch[0][1]
-        (
-            b_struct,
-            _,
-            b_err,
-            b_retake,
-            b_prov,
-            b_model,
-            b_fb,
-        ) = await _run_single_multimodal_target_async(
-            targets=targets,
-            image_urls=batch_urls,
-            image_hash=batch_hash,
-            panel_index=batch_panel_idx,
-            domain_hint=domain_hint,
-            budget=budget,
-        )
-        if b_fb:
-            used_fallback_any = True
-        if b_prov:
-            providers_used.append(b_prov)
-        if b_model:
-            models_used.append(b_model)
-        if b_retake is not None:
-            b_retake["panel_index"] = batch_panel_idx
-            retake_payloads.append(b_retake)
-        elif b_struct is not None:
-            structured_results.append(
-                b_struct.model_copy(
-                    update={"image_hashes": [item[1] for item in batch]}
-                )
-            )
-        else:
-            last_error = b_err
-
-    if not structured_results and retake_payloads:
-=======
     (
         structured,
         retryable,
@@ -2338,7 +2219,6 @@ async def extract_panels_with_vision_async(
     )
 
     if retake_payload is not None:
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         return VisionExtractionOutcome(
             extraction=None,
             structured_extraction=None,
@@ -2358,22 +2238,13 @@ async def extract_panels_with_vision_async(
             provider_used=None,
         )
 
-<<<<<<< HEAD
-    eff_provider = providers_used[0] if providers_used else primary_target.provider
-    eff_model = "+".join(dict.fromkeys(models_used)) or primary_target.model
-=======
     eff_provider = provider_used or primary_target.provider
     eff_model = model_used or primary_target.model
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     outcome = VisionExtractionOutcome(
         extraction=product_extraction_to_vision_extraction(structured),
         structured_extraction=structured,
         model_used=eff_model,
-<<<<<<< HEAD
-        retried_fallback_model=used_fallback_any,
-=======
         retried_fallback_model=used_fallback,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         provider_used=eff_provider,
     )
     if use_cache:

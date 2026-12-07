@@ -46,19 +46,12 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:3000"
     ALLOWED_ORIGINS: Optional[str] = None
 
-<<<<<<< HEAD
-    # Optional Gemini API (deterministic engines remain available without a key)
-=======
     # Primary LLM & Vision provider (Google Gemini OpenAI-compatible API)
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     GEMINI_API_KEY: str = ""
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai"
     GEMINI_PRIMARY_MODEL: str = "gemini-2.5-flash"
     GEMINI_FALLBACK_MODEL: str = "gemini-2.0-flash"
 
-<<<<<<< HEAD
-    # Shared LLM / Vision timeouts & retry budget
-=======
     # Optional legacy provider fields (kept optional so server boots with only GEMINI_API_KEY)
     GROQ_API_KEY: Optional[str] = None
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
@@ -69,15 +62,11 @@ class Settings(BaseSettings):
     CLOUDFLARE_VISION_MODEL: str = "@cf/meta/llama-3.2-11b-vision-instruct"
 
     # Shared LLM / Vision timeouts & retry budget (0 automatic retries, fast failover)
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     LLM_PRIMARY_TIMEOUT_SECONDS: float = 12.0
     LLM_FALLBACK_TIMEOUT_SECONDS: float = 10.0
     LLM_MAX_RETRIES: int = 0
     LLM_BACKOFF_BASE_SECONDS: float = 0.0
-<<<<<<< HEAD
     LLM_ENRICHMENT_TIMEOUT_SECONDS: float = 28.0
-=======
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     MAX_LLM_CALLS_PER_SCAN: int = 12
 
     # Vision cache & scan upload guardrails
@@ -106,10 +95,7 @@ class Settings(BaseSettings):
     SERPER_API_KEY: Optional[str] = None
 
     @property
-<<<<<<< HEAD
-    def has_gemini_configured(self) -> bool:
-        return bool(self.GEMINI_API_KEY.strip())
-=======
+    @property
     def CLOUDFLARE_AI_BASE_URL(self) -> Optional[str]:
         account_id = (self.CLOUDFLARE_ACCOUNT_ID or "").strip()
         if not account_id:
@@ -130,7 +116,6 @@ class Settings(BaseSettings):
             (self.CLOUDFLARE_ACCOUNT_ID or "").strip()
             and (self.CLOUDFLARE_API_TOKEN or "").strip()
         )
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
     @property
     def has_llm_configured(self) -> bool:

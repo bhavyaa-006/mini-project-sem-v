@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-"""Vision-Direct label extraction and OCR structuring backed by the shared Gemini client."""
-=======
 """Vision-Direct label extraction & OCR text structuring backed by Google Gemini."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
 from safescan_engines.extraction_schema import (
     COSMETIC_EXTRACTION_PROMPT,

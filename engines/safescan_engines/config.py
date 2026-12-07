@@ -28,9 +28,6 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
 
-<<<<<<< HEAD
-    gemini_api_key: str | None = None
-=======
     # Primary LLM & Vision provider (Google Gemini OpenAI-compatible API)
     gemini_api_key: str | None = None
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -52,7 +49,6 @@ class Settings(BaseSettings):
         if not account_id:
             return None
         return f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
     @property
     def ROOT_DIR(self) -> Path:

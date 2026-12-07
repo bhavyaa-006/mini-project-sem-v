@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-"""Shared Gemini OpenAI-compatible JSON LLM and Vision client."""
-=======
 """Shared Google Gemini OpenAI-compatible LLM & Vision client with fast model failover."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
@@ -20,27 +16,12 @@ from safescan_engines.http_pool import borrow_async_client
 logger = logging.getLogger(__name__)
 
 GEMINI_PROVIDER = "gemini"
-<<<<<<< HEAD
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
-GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
-GEMINI_PRIMARY_TIMEOUT_SECONDS = 12.0
-GEMINI_FALLBACK_TIMEOUT_SECONDS = 10.0
-DEFAULT_MAX_TOKENS = 900
-
-GEMINI_MAX_IMAGES_PER_REQUEST = 1
-# Deprecated import aliases retained for internal callers migrating from the old router.
-GROQ_PROVIDER = "groq"
-CLOUDFLARE_PROVIDER = "cloudflare"
-DEFAULT_GROQ_BASE_URL = GEMINI_BASE_URL
-DEFAULT_GROQ_MODEL = GEMINI_PRIMARY_MODEL
-DEFAULT_CLOUDFLARE_MODEL = GEMINI_FALLBACK_MODEL
-DEFAULT_CLOUDFLARE_VISION_MODEL = GEMINI_FALLBACK_MODEL
-GROQ_MAX_IMAGES_PER_REQUEST = GEMINI_MAX_IMAGES_PER_REQUEST
-=======
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
+GEMINI_BASE_URL = DEFAULT_GEMINI_BASE_URL
+GEMINI_PRIMARY_MODEL = DEFAULT_GEMINI_PRIMARY_MODEL
+GEMINI_FALLBACK_MODEL = DEFAULT_GEMINI_FALLBACK_MODEL
 GEMINI_PRIMARY_TIMEOUT_SECONDS = 12.0
 GEMINI_FALLBACK_TIMEOUT_SECONDS = 10.0
 GEMINI_MAX_IMAGES_PER_REQUEST = 4
@@ -58,8 +39,6 @@ DEFAULT_MAX_TOKENS = 1800
 GROQ_MAX_IMAGES_PER_REQUEST = GEMINI_MAX_IMAGES_PER_REQUEST
 CLOUDFLARE_MAX_IMAGES_PER_REQUEST = 1
 GROQ_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
-
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "na", "not found", "unknown", "-"}
 _CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "none": 0}
 _CONCAT_TEXT_KEYS = {
@@ -133,39 +112,6 @@ class LLMCallResult:
 def build_provider_targets(
     *,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS,
-) -> list[LLMProviderTarget]:
-    """Build the fixed Gemini primary/fallback sequence when a Google API key is configured."""
-    clean_key = (gemini_api_key or "").strip()
-    if not clean_key:
-        return []
-    return [
-        LLMProviderTarget(
-            provider=GEMINI_PROVIDER,
-            base_url=GEMINI_BASE_URL,
-            api_key=clean_key,
-            model=GEMINI_PRIMARY_MODEL,
-            timeout_seconds=GEMINI_PRIMARY_TIMEOUT_SECONDS,
-            max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
-            max_tokens=max_tokens,
-        ),
-        LLMProviderTarget(
-            provider=GEMINI_PROVIDER,
-            base_url=GEMINI_BASE_URL,
-            api_key=clean_key,
-            model=GEMINI_FALLBACK_MODEL,
-            timeout_seconds=GEMINI_FALLBACK_TIMEOUT_SECONDS,
-            max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
-            max_tokens=max_tokens,
-        ),
-    ]
-
-
-def derive_cloudflare_ai_base_url(_account_id: Optional[str]) -> Optional[str]:
-    """Deprecated compatibility helper; no Cloudflare endpoint is used."""
-    return None
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
@@ -244,7 +190,11 @@ def derive_cloudflare_ai_base_url(_account_id: Optional[str]) -> Optional[str]:
         )
 
     return targets
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
+
+
+def derive_cloudflare_ai_base_url(_account_id: Optional[str]) -> Optional[str]:
+    """Deprecated compatibility helper; no Cloudflare endpoint is used."""
+    return None
 
 
 def strip_markdown_fences(content: str) -> str:
@@ -505,16 +455,12 @@ async def _send_with_retry_async(
         "Content-Type": "application/json",
     }
     body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-<<<<<<< HEAD
-    attempts = 1
-=======
     # Gemini and Cloudflare targets perform 0 automatic SDK retries so failover is immediate.
     attempts = (
         1
         if resolved_target.provider in {GEMINI_PROVIDER, CLOUDFLARE_PROVIDER}
         else (max(0, max_retries) + 1)
     )
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     last_error: Optional[str] = None
     last_retryable = False
     is_vision = _is_image_message(messages)
@@ -845,15 +791,11 @@ def post_chat_json_sync(
             "Content-Type": "application/json",
         }
         body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-<<<<<<< HEAD
-        attempts = 1
-=======
         attempts = (
             1
             if resolved_target.provider in {GEMINI_PROVIDER, CLOUDFLARE_PROVIDER}
             else (max(0, max_retries) + 1)
         )
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         data: Optional[dict[str, Any]] = None
         err: Optional[str] = None
         retryable = False

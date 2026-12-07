@@ -200,14 +200,10 @@ async def resolve_scan_photo_enrichment(
             catalog_records=effective_catalog,
             web_snippets=web_snippets,
             gemini_api_key=settings.GEMINI_API_KEY,
-<<<<<<< HEAD
-            primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
-=======
             gemini_base_url=settings.GEMINI_BASE_URL,
             gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
             gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
-            primary_timeout_seconds=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
+            primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
@@ -256,17 +252,12 @@ def _search_cache_key(
     category: str,
     candidate: Optional[SelectedSearchCandidate],
 ) -> tuple[str, ...]:
-<<<<<<< HEAD
-    primary_ns = f"gemini:{GEMINI_PRIMARY_MODEL}" if settings.has_gemini_configured else "none"
-    fallback_ns = f"gemini:{GEMINI_FALLBACK_MODEL}" if settings.has_gemini_configured else ""
-=======
     primary_ns = (
         f"gemini:{settings.GEMINI_PRIMARY_MODEL}"
         if settings.has_gemini_configured
         else "none"
     )
     fallback_ns = f"gemini:{settings.GEMINI_FALLBACK_MODEL}" if settings.has_gemini_configured else ""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     return (
         norm_query,
         category,
@@ -834,12 +825,9 @@ async def resolve_and_analyze_by_name(
             catalog_records=catalog_records,
             web_snippets=web_snippets,
             gemini_api_key=settings.GEMINI_API_KEY,
-<<<<<<< HEAD
-=======
             gemini_base_url=settings.GEMINI_BASE_URL,
             gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
             gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             selected_candidate=cand_dict,
             primary_timeout_seconds=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -962,12 +950,9 @@ async def resolve_and_analyze_by_name(
                         tavily_api_key=settings.TAVILY_API_KEY,
                         serper_api_key=settings.SERPER_API_KEY,
                         gemini_api_key=settings.GEMINI_API_KEY,
-<<<<<<< HEAD
-=======
                         gemini_base_url=settings.GEMINI_BASE_URL,
                         gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
                         gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                         budget=budget if budget.calls_used < budget.max_calls else None,
                     ),
                     timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,

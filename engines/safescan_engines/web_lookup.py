@@ -71,11 +71,8 @@ from safescan_engines.schemas import (
 logger = logging.getLogger(__name__)
 
 _SEARCH_TIMEOUT_SECONDS = 4.5
-<<<<<<< HEAD
-=======
 _TAVILY_TIMEOUT_SECONDS = 4.5
 _TAVILY_MAX_RESULTS = 3
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 _PAGE_FETCH_TIMEOUT_SECONDS = 2.5
 _LLM_WEB_TIMEOUT_SECONDS = GEMINI_PRIMARY_TIMEOUT_SECONDS
 _MAX_SNIPPETS_FOR_LLM = 3
@@ -760,11 +757,7 @@ async def _search_tavily(
     max_results: int = _TAVILY_MAX_RESULTS,
     include_raw_content: Any = "markdown",
 ) -> list[dict[str, str]]:
-<<<<<<< HEAD
-    capped_results = max(1, min(int(max_results), 3))
-=======
     capped_results = max(1, min(int(max_results), _TAVILY_MAX_RESULTS))
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     payload = {
         "api_key": api_key.strip(),
         "query": query,
@@ -1184,12 +1177,9 @@ async def extract_web_product_with_llm(
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -1207,17 +1197,11 @@ async def extract_web_product_with_llm(
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
-<<<<<<< HEAD
-    """Extract and confidence-check product data from compact web snippets via Gemini."""
-=======
     """Extract and confidence-check product data from top web snippets via Gemini 2.5 Flash -> 2.0 Flash."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     if not snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
         return None
     targets = build_provider_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
@@ -1234,20 +1218,14 @@ async def extract_web_product_with_llm(
         cloudflare_base_url=cloudflare_base_url,
         primary_timeout_seconds=primary_timeout_seconds,
         fallback_timeout_seconds=fallback_timeout_seconds,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
     if not targets:
         return None
 
     safe_snippets = sanitize_web_snippets(
         snippets,
-<<<<<<< HEAD
-        max_snippets=4,
-        max_body_chars=400,
-=======
         max_snippets=_TAVILY_MAX_RESULTS,
         max_body_chars=_MAX_SNIPPET_BODY_CHARS,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
     )
     if not safe_snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
@@ -1696,11 +1674,6 @@ async def lookup_product_on_web_async(
     diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
-<<<<<<< HEAD
-    effective_gemini_key = gemini_api_key
-    targets = build_provider_targets(
-        gemini_api_key=effective_gemini_key,
-=======
     effective_api_key = gemini_api_key if gemini_api_key is not None else openrouter_api_key
     targets = build_provider_targets(
         gemini_api_key=effective_api_key,
@@ -1716,7 +1689,6 @@ async def lookup_product_on_web_async(
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model,
         cloudflare_base_url=cloudflare_base_url,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
     if not targets:
         return None
@@ -1779,9 +1751,6 @@ async def lookup_product_on_web_async(
         catalog_context=catalog_context,
         ocr_text=ocr_text,
         snippets=enriched_snippets,
-<<<<<<< HEAD
-        gemini_api_key=effective_gemini_key,
-=======
         gemini_api_key=effective_api_key,
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
@@ -1795,7 +1764,6 @@ async def lookup_product_on_web_async(
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model,
         cloudflare_base_url=cloudflare_base_url,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
     llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
     logger.info(
@@ -1917,9 +1885,6 @@ async def discover_missing_ingredients_async(
     diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Run India-targeted web + domain-LLM lookup to discover missing/truncated ingredients & metadata."""
-<<<<<<< HEAD
-    targets = build_provider_targets(gemini_api_key=gemini_api_key)
-=======
     targets = build_provider_targets(
         gemini_api_key=gemini_api_key,
         gemini_base_url=gemini_base_url,
@@ -1933,7 +1898,6 @@ async def discover_missing_ingredients_async(
         cloudflare_model=cloudflare_model,
         cloudflare_base_url=cloudflare_base_url,
     )
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     if not targets:
         return None
 
@@ -1999,8 +1963,6 @@ async def discover_missing_ingredients_async(
         ocr_text=ocr_text,
         snippets=enriched_snippets,
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model,
         gemini_fallback_model=gemini_fallback_model,
@@ -2011,7 +1973,6 @@ async def discover_missing_ingredients_async(
         cloudflare_api_token=cloudflare_api_token,
         cloudflare_model=cloudflare_model,
         cloudflare_base_url=cloudflare_base_url,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         budget=budget,
     )
     llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
@@ -2635,12 +2596,9 @@ async def resolve_product_by_name_with_llm(
     catalog_records: list[dict[str, Any]],
     web_snippets: Sequence[Mapping[str, Any]],
     gemini_api_key: Optional[str] = None,
-<<<<<<< HEAD
-=======
     gemini_base_url: Optional[str] = None,
     gemini_primary_model: Optional[str] = None,
     gemini_fallback_model: Optional[str] = None,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -2670,13 +2628,8 @@ async def resolve_product_by_name_with_llm(
     snippet_budget = max(1200, _MAX_TOTAL_LLM_CONTEXT_CHARS - catalog_chars)
     safe_snippets = sanitize_web_snippets(
         web_snippets,
-<<<<<<< HEAD
-        max_snippets=4,
-        max_body_chars=400,
-=======
         max_snippets=_TAVILY_MAX_RESULTS,
         max_body_chars=_MAX_SNIPPET_BODY_CHARS,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         max_total_chars=snippet_budget,
     )
     if not compact_catalog and not safe_snippets:
@@ -2684,8 +2637,6 @@ async def resolve_product_by_name_with_llm(
 
     targets = build_provider_targets(
         gemini_api_key=gemini_api_key,
-<<<<<<< HEAD
-=======
         gemini_base_url=gemini_base_url,
         gemini_primary_model=gemini_primary_model or primary_model,
         gemini_fallback_model=gemini_fallback_model or fallback_model,
@@ -2702,7 +2653,6 @@ async def resolve_product_by_name_with_llm(
         cloudflare_base_url=cloudflare_base_url,
         primary_timeout_seconds=primary_timeout_seconds,
         fallback_timeout_seconds=fallback_timeout_seconds,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
     if not targets:
         return None

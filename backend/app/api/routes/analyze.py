@@ -155,16 +155,11 @@ async def analyze(
                     tavily_api_key=settings.TAVILY_API_KEY,
                     serper_api_key=settings.SERPER_API_KEY,
                     gemini_api_key=settings.GEMINI_API_KEY,
-<<<<<<< HEAD
-                ),
-                timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
-=======
                     gemini_base_url=settings.GEMINI_BASE_URL,
                     gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
                     gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
                 ),
-                timeout=16.0,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
+                timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             discovered_web = None

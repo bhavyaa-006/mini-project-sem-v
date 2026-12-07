@@ -49,11 +49,7 @@ _CORE_FOOD_MACROS = (
     "fiber_g",
 )
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
-<<<<<<< HEAD
 _WEB_ENRICHMENT_BUDGET_SECONDS = settings.LLM_ENRICHMENT_TIMEOUT_SECONDS
-=======
-_WEB_ENRICHMENT_BUDGET_SECONDS = 16.0
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 _HOT_CACHE_MAX_SIZE = 512
 _HOT_CACHE_TTL_SECONDS = 3600.0
 _HOT_CACHE_LOCK = threading.Lock()
@@ -179,11 +175,7 @@ def needs_web_enrichment(
     record: Optional[Mapping[str, Any]],
     product_type: Optional[str] = None,
 ) -> bool:
-<<<<<<< HEAD
-    """Request enrichment only when identity or ingredients are incomplete, or core data is absent."""
-=======
     """Return True only when product identity, ingredients, or food nutrition are missing."""
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     if not record:
         return True
 
@@ -201,9 +193,6 @@ def needs_web_enrichment(
     resolved_type = normalize_product_type(product_type) or classify_product_type(record)
     if ingredients_need_discovery(ing_tokens, product_name=name, category=resolved_type):
         return True
-
-    if name and brand and resolved_type and ing_tokens:
-        return False
 
     if resolved_type == "food":
         nutriments = record.get("nutriments") or record.get("nutrition_per_100g") or {}
@@ -296,12 +285,9 @@ async def _enrich_with_web_search(
                 tavily_api_key=settings.TAVILY_API_KEY,
                 serper_api_key=settings.SERPER_API_KEY,
                 gemini_api_key=settings.GEMINI_API_KEY,
-<<<<<<< HEAD
-=======
                 gemini_base_url=settings.GEMINI_BASE_URL,
                 gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
                 gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 use_cache=True,
             ),
             timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,

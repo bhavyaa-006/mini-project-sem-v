@@ -45,10 +45,7 @@ def normalize_image_upload_to_jpeg(
     raw_bytes: bytes,
     *,
     max_bytes: int = 10 * 1024 * 1024,
-<<<<<<< HEAD
-=======
     max_width: int = 1400,
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     jpeg_quality: int = 85,
 ) -> tuple[bool, Optional[str], Optional[tuple[int, int]], bytes]:
     """Verify via Pillow regardless of MIME type, resize to max_width, and normalize to RGB JPEG."""
@@ -76,13 +73,6 @@ def normalize_image_upload_to_jpeg(
             oriented.load()
             if width < 16 or height < 16:
                 return False, "Uploaded image dimensions are too small", None, b""
-<<<<<<< HEAD
-            if (
-                img_format == "JPEG"
-                and exif_orientation == 1
-                and oriented.mode in {"RGB", "L"}
-                and width <= 1400
-=======
             needs_resize = max_width > 0 and width > max_width
             # Preserve already-upright RGB/grayscale JPEG bytes within max_width without re-compression.
             if (
@@ -90,12 +80,8 @@ def normalize_image_upload_to_jpeg(
                 and img_format == "JPEG"
                 and exif_orientation == 1
                 and oriented.mode in {"RGB", "L"}
->>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             ):
                 return True, None, (width, height), raw_bytes
-            if width > 1400:
-                height = max(1, round(height * 1400 / width))
-                oriented = oriented.resize((1400, height), Image.Resampling.LANCZOS)
             rgb = oriented.convert("RGB")
             if needs_resize:
                 scale = max_width / float(width)
