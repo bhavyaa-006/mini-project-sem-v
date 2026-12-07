@@ -117,9 +117,26 @@ async def analyze(
     else:
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
 
+    ing_diag = dict(getattr(product, "_ingredient_lookup_diag", None) or {})
+    if not ing_diag:
+        ing_diag = {
+            "source": (
+                "ocr"
+                if (payload.ocr_text and split_ingredients(payload.ocr_text))
+                else ("catalog" if split_ingredients(product.ingredients_text) else "none")
+            ),
+            "query": "",
+            "hits": 0,
+        }
+
+    initial_ing_tokens = (
+        list(getattr(product, "ingredients", None) or [])
+        if getattr(product, "ingredients", None)
+        else split_ingredients(product.ingredients_text)
+    )
     if (
         ingredients_need_discovery(
-            split_ingredients(product.ingredients_text),
+            [str(x) for x in initial_ing_tokens],
             product_name=product.name,
             category=product.category,
         )
@@ -144,13 +161,17 @@ async def analyze(
                     cloudflare_model=settings.CLOUDFLARE_MODEL,
                     cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
                 ),
-                timeout=5.0,
+                timeout=7.5,
             )
         except asyncio.TimeoutError:
             discovered_web = None
         except Exception:
             discovered_web = None
         if discovered_web is not None:
+            disc_diag = getattr(discovered_web, "_diag", None) or {}
+            if disc_diag:
+                ing_diag["query"] = str(disc_diag.get("query") or "")
+                ing_diag["hits"] = int(disc_diag.get("hits") or 0)
             existing_off: dict = {}
             if product.off_data:
                 try:
@@ -177,6 +198,8 @@ async def analyze(
                 merged_off,
                 category_hint=requested_category,
             )
+            if merged_off.get("ingredients_text"):
+                ing_diag["source"] = "web_llm"
 
             def _save_enriched_product() -> None:
                 if merged_off.get("ingredients_text") and not (product.ingredients_text and len(split_ingredients(product.ingredients_text)) > 1):
@@ -188,14 +211,21 @@ async def analyze(
                 product.off_data = json.dumps(merged_off)
                 product._off_data_refreshed = True
                 db.add(product)
-                db.flush()
+                db.commit()
 
             await asyncio.to_thread(_save_enriched_product)
 
     timings: dict[str, float] = {"ai_ms": 0.0, "db_ms": 0.0}
-    if not payload.ocr_text and not getattr(product, "_off_data_refreshed", False):
+    has_product_ingredients = bool(
+        split_ingredients(product.ingredients_text) or getattr(product, "ingredients", None)
+    )
+    if (
+        not payload.ocr_text
+        and not getattr(product, "_off_data_refreshed", False)
+        and has_product_ingredients
+    ):
         existing = await asyncio.to_thread(get_latest_product_analysis, db, current_user, product)
-        if existing is not None:
+        if existing is not None and bool(existing.ingredients):
             stage = getattr(product, "_stage_timings", {}) or {}
             logger.info(
                 "[TIMING] endpoint=POST /analyze/ cached_analysis=True catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
@@ -204,6 +234,13 @@ async def analyze(
                 float(stage.get("llm_ms", 0.0)),
                 float(stage.get("db_ms", 0.0)),
                 round((time.perf_counter() - t_total) * 1000, 1),
+            )
+            logger.info(
+                '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+                ing_diag.get("source") or "catalog",
+                str(ing_diag.get("query") or ""),
+                int(ing_diag.get("hits") or 0),
+                len(existing.ingredients),
             )
             return existing
     result = await asyncio.to_thread(
@@ -222,5 +259,13 @@ async def analyze(
         round(float(stage.get("llm_ms", 0.0)) + timings["ai_ms"], 1),
         round(float(stage.get("db_ms", 0.0)) + timings["db_ms"], 1),
         round((time.perf_counter() - t_total) * 1000, 1),
+    )
+    final_count = len(result.ingredients)
+    logger.info(
+        '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+        (ing_diag.get("source") or "catalog") if final_count > 0 else "none",
+        str(ing_diag.get("query") or ""),
+        int(ing_diag.get("hits") or 0),
+        final_count,
     )
     return result

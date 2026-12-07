@@ -480,9 +480,13 @@ def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt
     async def fake_search_web_snippets(queries, **kwargs):
         return [
             {
-                "title": "Amul Taaza Toned Milk - Blinkit",
-                "url": "https://blinkit.com/prn/amul-taaza-toned-milk",
-                "snippet": "Amul Taaza Toned Milk. Ingredients: Pasteurized Toned Milk. Energy 58 kcal, Protein 3g, Carbs 4.7g, Sugars 4.7g, Fat 3g, Saturated Fat 2g.",
+                "title": "Amul Taaza Toned Milk - BigBasket",
+                "url": "https://www.bigbasket.com/pd/amul-taaza-toned-milk",
+                "snippet": (
+                    "Amul Taaza Toned Milk 1 L. Ingredients: Pasteurized Toned Milk. "
+                    "Nutrition per 100ml: Energy 58 kcal, Protein 3.0g, Carbohydrates 4.7g, "
+                    "Total Sugars 4.7g, Total Fat 3.0g, Saturated Fat 2.0g. Veg. FSSAI 10012021000071."
+                ),
             }
         ]
 
@@ -511,7 +515,7 @@ def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt
                     '"legal_block": "MRP Rs 74.00", '
                     '"detected_product_type": "food", "image_quality_ok": true}'
                 )
-            if "Blinkit" in str(user_prompt):
+            if "BigBasket" in str(user_prompt):
                 return _fake_chat_resp(
                     json_lib.dumps(
                         {
@@ -667,3 +671,124 @@ def test_front_panel_cosmetic_scan_discovers_inci_and_omits_nutrition(
     assert body["nutrition_per_100g"] is None
     assert body["nutrition_facts"] == {}
     assert body["nutri_score"] is None
+
+
+def test_empty_cached_postgres_product_not_short_circuited_and_logs_diagnostics(
+    client, db_session, monkeypatch, caplog
+):
+    import logging
+    from app.models.product import Product
+
+    clear_product_hot_cache()
+    clear_web_lookup_cache()
+    get_name_search_cache().clear()
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-empty-cache")
+    monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-empty-cache")
+
+    # Pre-seed an incomplete PostgreSQL Product row marked _safescan_web_enriched=True with empty ingredients
+    seeded = Product(
+        barcode="8901058999999",
+        name="Maggi Rich Tomato Ketchup",
+        brand="Maggi",
+        category="food",
+        ingredients_text="",
+        off_data=json.dumps(
+            {
+                "product_name": "Maggi Rich Tomato Ketchup",
+                "brands": "Maggi",
+                "nutriments": {"energy-kcal_100g": 120.0, "sugars_100g": 24.0},
+                "_safescan_web_enriched": True,
+            }
+        ),
+    )
+    db_session.add(seeded)
+    db_session.commit()
+
+    async def fake_fetch_catalog(barcode: str, category: str = "auto"):
+        return None
+
+    monkeypatch.setattr("app.services.product_service.fetch_product", fake_fetch_catalog)
+
+    class KetchupWebClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            req = httpx.Request("POST", str(url))
+            if "tavily.com" in str(url):
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "results": [
+                            {
+                                "title": "Blinkit JS Shell",
+                                "url": "https://blinkit.com/prn/maggi-ketchup",
+                                "content": "Enable JavaScript to view Blinkit",
+                            },
+                            {
+                                "title": "Maggi Rich Tomato Ketchup 500g - BigBasket",
+                                "url": "https://www.bigbasket.com/pd/maggi-tomato-ketchup",
+                                "content": "Tomato Ketchup",
+                                "raw_content": (
+                                    "Ingredients: Water, Tomato Paste (28%), Sugar, Salt, Acetic Acid (INS 260), "
+                                    "Stabilizer (INS 415), Spices and Condiments. Per 100g: Energy 120 kcal, Sugars 24g, Sodium 900mg. "
+                                    "MRP Rs 110. Net Qty 500 g."
+                                ),
+                            },
+                        ]
+                    },
+                )
+            return _fake_chat_resp(
+                json_lib.dumps(
+                    {
+                        "product_type": "food",
+                        "product_name": "Maggi Rich Tomato Ketchup",
+                        "brand": "Maggi",
+                        "category": "Tomato Ketchup",
+                        "ingredients": [
+                            "Water",
+                            "Tomato Paste (28%)",
+                            "Sugar",
+                            "Salt",
+                            "Acetic Acid (INS 260)",
+                        ],
+                        "ingredients_raw": "Water, Tomato Paste (28%), Sugar, Salt, Acetic Acid (INS 260)",
+                        "nutrition_per_100g": {"energy_kcal": 120.0, "total_sugars_g": 24.0, "sodium_mg": 900.0},
+                        "food_compliance": {"mrp": "₹110.00", "net_quantity": "500 g", "veg_non_veg_mark": "veg"},
+                        "match_confidence": "high",
+                    }
+                )
+            )
+
+    json_lib = json
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", KetchupWebClient)
+
+    headers = _auth_headers(client, "empty-cache")
+    with caplog.at_level(logging.INFO):
+        res_prod = client.get("/api/v1/products/8901058999999")
+    assert res_prod.status_code == 200, res_prod.text
+    prod_body = res_prod.json()
+    assert "Tomato Paste (28%)" in prod_body["ingredients"]
+    assert any("[INGREDIENT_LOOKUP] source=web_llm" in rec.message for rec in caplog.records)
+
+    db_session.expire_all()
+    refreshed = db_session.query(Product).filter(Product.barcode == "8901058999999").first()
+    assert refreshed is not None and "Tomato Paste (28%)" in (refreshed.ingredients_text or "")
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        res_an = client.post(
+            "/api/v1/analyze/",
+            headers=headers,
+            json={"barcode": "8901058999999"},
+        )
+    assert res_an.status_code == 200, res_an.text
+    assert "Tomato Paste (28%)" in res_an.json()["ingredients"]
+    assert any("[INGREDIENT_LOOKUP]" in rec.message and "ingredients_found=5" in rec.message for rec in caplog.records)

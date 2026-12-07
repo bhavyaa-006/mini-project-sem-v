@@ -456,6 +456,82 @@ async def enrich_snippets_with_full_pages(
     return enriched
 
 
+_BLOCKED_PAGE_MARKERS_RE = re.compile(
+    r"access\s+denied|enable\s+javascript|just\s+a\s+moment\.{0,3}|"
+    r"checking\s+your\s+browser|attention\s+required|javascript\s+is\s+disabled|"
+    r"verify\s+you\s+are\s+human|please\s+turn\s+javascript\s+on|"
+    r"pardon\s+our\s+interruption",
+    re.IGNORECASE,
+)
+_INGREDIENT_SIGNAL_RE = re.compile(
+    r"\b(?:ingredients?|inci|composition|contains|active\s+ingredients?|nutrients?|nutrition|"
+    r"kcal|energy|protein|saturated\s+fat|sugars?|sodium|fssai|mrp)\b",
+    re.IGNORECASE,
+)
+_JS_SHELL_DOMAINS = (
+    "blinkit.com",
+    "zepto.com",
+    "zeptonow.com",
+    "swiggy.com/instamart",
+)
+
+
+def is_blocked_search_result(item: Mapping[str, Any]) -> bool:
+    """Return True if a search hit or fetched page contains anti-bot or JS-only block markers."""
+    combined = " ".join(
+        str(item.get(k) or "")
+        for k in ("title", "content", "snippet", "raw_content")
+    ).strip()
+    return bool(combined and _BLOCKED_PAGE_MARKERS_RE.search(combined))
+
+
+def _snippet_body_length(item: Mapping[str, Any]) -> int:
+    raw_content = str(item.get("raw_content") or "").strip()
+    content = str(item.get("content") or item.get("snippet") or "").strip()
+    if raw_content and content and raw_content == content:
+        return len(raw_content)
+    return len(raw_content) + len(content)
+
+
+def filter_ingredient_search_results(
+    snippets: Sequence[Mapping[str, Any]],
+    *,
+    min_chars: int = 150,
+) -> list[dict[str, str]]:
+    """Filter out anti-bot blocked shells and low-value thin pages (<150 chars without ingredient content)."""
+    candidates: list[tuple[dict[str, str], int, bool]] = []
+    has_rich = False
+    for item in snippets or ():
+        if is_blocked_search_result(item):
+            continue
+        url = str(item.get("url") or "").strip()
+        lower_url = url.casefold()
+        body_len = _snippet_body_length(item)
+        raw_text = " ".join(
+            str(item.get(k) or "") for k in ("raw_content", "snippet", "content")
+        )
+        is_js_shell_host = any(host in lower_url for host in _JS_SHELL_DOMAINS)
+        has_ing_signal = bool(_INGREDIENT_SIGNAL_RE.search(raw_text))
+
+        if body_len < min_chars:
+            if is_js_shell_host and not str(item.get("raw_content") or "").strip():
+                continue
+            if not has_ing_signal:
+                continue
+
+        if body_len >= min_chars:
+            has_rich = True
+        copied = {str(k): str(v) for k, v in item.items() if v is not None}
+        candidates.append((copied, body_len, is_js_shell_host))
+
+    if has_rich:
+        # Prefer dense >=150-char pages so thin stubs don't consume the 4,500-char LLM context.
+        rich_only = [entry for entry, length, _ in candidates if length >= min_chars]
+        if rich_only:
+            return rich_only
+    return [entry for entry, _, _ in candidates]
+
+
 def sanitize_web_snippets(
     snippets: Sequence[Mapping[str, Any]],
     *,
@@ -464,12 +540,15 @@ def sanitize_web_snippets(
     max_body_chars: int = _MAX_SNIPPET_BODY_CHARS,
     max_total_chars: Optional[int] = None,
 ) -> list[dict[str, str]]:
-    """Strip HTML/scripts, focus product spec windows, enforce char cap, and drop prompt injections."""
+    """Strip HTML/scripts, focus product spec windows, enforce char cap, and drop prompt injections/blocks."""
     safe_snippets: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     dropped = 0
     total_chars = 0
     for item in snippets or ():
+        if is_blocked_search_result(item):
+            dropped += 1
+            continue
         url = str(item.get("url") or "").strip()
         if not url or url in seen_urls:
             continue
@@ -669,6 +748,7 @@ async def _search_tavily(
     api_key: str,
     *,
     max_results: int = 4,
+    include_raw_content: Any = "markdown",
 ) -> list[dict[str, str]]:
     capped_results = max(1, min(int(max_results), 4))
     payload = {
@@ -678,7 +758,7 @@ async def _search_tavily(
         "search_depth": "basic",
         "country": "india",
         "include_answer": False,
-        "include_raw_content": "markdown",
+        "include_raw_content": include_raw_content,
     }
     try:
         async with borrow_async_client(timeout=_SEARCH_TIMEOUT_SECONDS) as client:
@@ -795,6 +875,7 @@ async def search_web_snippets(
     serper_api_key: Optional[str] = None,
     max_results: int = 5,
     max_tavily_queries: int = 1,
+    include_raw_content: Any = "markdown",
 ) -> list[dict[str, str]]:
     """Run web search across Tavily -> Serper -> ddgs with fall-through on provider failures."""
     collected: list[dict[str, str]] = []
@@ -811,7 +892,10 @@ async def search_web_snippets(
         if has_tavily and tavily_calls < tavily_cap:
             tavily_calls += 1
             batch = await _search_tavily(
-                query, tavily_api_key, max_results=max_results
+                query,
+                tavily_api_key,
+                max_results=max_results,
+                include_raw_content=include_raw_content,
             )
         if not batch and has_serper:
             batch = await _search_serper(
@@ -821,6 +905,8 @@ async def search_web_snippets(
             batch = await asyncio.to_thread(_ddgs_search_sync, query, max_results)
 
         for item in batch:
+            if is_blocked_search_result(item):
+                continue
             url = item.get("url", "")
             if url and url not in seen_urls:
                 seen_urls.add(url)
@@ -1367,6 +1453,170 @@ def web_extraction_to_off_payload(
     return {k: v for k, v in payload.items() if v not in (None, "", [], {})}
 
 
+def _clean_product_name_candidate(product_name: Optional[str]) -> str:
+    clean_name = (product_name or "").strip()
+    if clean_name.casefold() in {"unknown", "unknown product", "unidentified", "null", "none"}:
+        return ""
+    return clean_name
+
+
+_BARCODE_DIR_TITLE_RE = re.compile(
+    r"^(?:barcode|ean|gtin|upc)?\s*\d{8,14}\b|barcode\s+lookup|ean\s+search|product\s+not\s+found",
+    re.IGNORECASE,
+)
+
+
+def _extract_identity_from_stage1_snippets(
+    snippets: Sequence[Mapping[str, Any]],
+    *,
+    barcode: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Extract candidate (brand, product_name) from Stage 1 barcode-identification snippets."""
+    clean_code = (barcode or "").strip()
+    for item in snippets or ():
+        if is_blocked_search_result(item):
+            continue
+        raw_title = str(item.get("title") or "").strip()
+        if not raw_title or _BARCODE_DIR_TITLE_RE.search(raw_title):
+            continue
+        cleaned_title, _ = clean_product_title_and_brand(raw_title, None)
+        if not cleaned_title:
+            continue
+        if clean_code:
+            cleaned_title = re.sub(rf"\b{re.escape(clean_code)}\b", "", cleaned_title).strip(" |-–:,")
+        if len(cleaned_title) < 3 or cleaned_title.isdigit():
+            continue
+        resolved_brand: Optional[str] = None
+        body = str(item.get("snippet") or item.get("content") or "")
+        brand_match = re.search(r"\bBrand\s*:\s*([A-Za-z0-9'&.\- ]{2,30})", body, re.IGNORECASE)
+        if brand_match:
+            resolved_brand = clean_nullable_scalar(brand_match.group(1).strip(" .,|;-"))
+        return resolved_brand, cleaned_title
+    return None, None
+
+
+async def _search_two_stage_if_barcode_only(
+    *,
+    barcode: Optional[str],
+    brand: Optional[str],
+    product_name: Optional[str],
+    category_hint: Optional[str],
+    pre_domain: Optional[str],
+    tavily_api_key: Optional[str],
+    serper_api_key: Optional[str],
+    fallback_queries: list[str],
+    diagnostics: Optional[dict[str, Any]] = None,
+) -> tuple[list[dict[str, str]], Optional[str], Optional[str], str]:
+    """Run Stage 1 (barcode -> product name) + Stage 2 (name -> ingredients markdown) when name is unknown."""
+    clean_code = (barcode or "").strip()
+    clean_brand = (brand or "").strip() or None
+    clean_name = _clean_product_name_candidate(product_name) or None
+
+    if clean_code and not clean_name:
+        stage1_query = f'"{clean_code}"'
+        stage1_snippets = await search_web_snippets(
+            [stage1_query],
+            tavily_api_key=tavily_api_key,
+            serper_api_key=serper_api_key,
+            max_results=3,
+            max_tavily_queries=1,
+            include_raw_content=False,
+        )
+        has_stage1_raw_ingredients = any(
+            len(str(s.get("raw_content") or "").strip()) >= 80
+            and _INGREDIENT_SIGNAL_RE.search(str(s.get("raw_content") or ""))
+            for s in stage1_snippets
+        )
+        s1_brand, s1_name = _extract_identity_from_stage1_snippets(stage1_snippets, barcode=clean_code)
+        eff_brand = clean_brand or s1_brand
+        eff_name = s1_name
+        if eff_name and not has_stage1_raw_ingredients:
+            inferred_domain = (
+                normalize_product_type(pre_domain)
+                or normalize_product_type(category_hint)
+                or detect_domain_from_inputs(
+                    category_hint=category_hint,
+                    brand=eff_brand,
+                    product_name=eff_name,
+                    snippets=stage1_snippets,
+                )
+            )
+            stage2_query = build_ingredient_discovery_query(
+                brand=eff_brand,
+                product_name=eff_name,
+                barcode=None,
+                domain=inferred_domain,
+                category_hint=category_hint,
+            )
+            stage2_raw = await search_web_snippets(
+                [stage2_query],
+                tavily_api_key=tavily_api_key,
+                serper_api_key=serper_api_key,
+                max_results=4,
+                max_tavily_queries=1,
+                include_raw_content="markdown",
+            )
+            enriched_s2 = await enrich_snippets_with_full_pages(
+                stage2_raw,
+                max_pages=_MAX_PAGES_TO_FETCH,
+                timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
+                max_chars=_MAX_PAGE_BODY_CHARS,
+            )
+            filtered_s2 = filter_ingredient_search_results(enriched_s2, min_chars=150)
+            if filtered_s2:
+                if diagnostics is not None:
+                    diagnostics["query"] = stage2_query
+                    diagnostics["hits"] = len(filtered_s2)
+                return filtered_s2, eff_brand, eff_name, stage2_query
+
+        enriched_s1 = await enrich_snippets_with_full_pages(
+            stage1_snippets,
+            max_pages=_MAX_PAGES_TO_FETCH,
+            timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
+            max_chars=_MAX_PAGE_BODY_CHARS,
+        )
+        filtered_s1 = filter_ingredient_search_results(enriched_s1, min_chars=150)
+        used_query = stage1_query
+        if filtered_s1:
+            if diagnostics is not None:
+                diagnostics["query"] = used_query
+                diagnostics["hits"] = len(filtered_s1)
+            return filtered_s1, eff_brand, eff_name, used_query
+        # Final fallback to fallback_queries if Stage 1 returned nothing usable
+        if not fallback_queries:
+            if diagnostics is not None:
+                diagnostics["query"] = used_query
+                diagnostics["hits"] = 0
+            return [], eff_brand, eff_name, used_query
+
+    used_query = fallback_queries[0] if fallback_queries else ""
+    snippets = await search_web_snippets(
+        fallback_queries,
+        tavily_api_key=tavily_api_key,
+        serper_api_key=serper_api_key,
+        max_results=4,
+        max_tavily_queries=1,
+        include_raw_content="markdown",
+    )
+    if not snippets:
+        if diagnostics is not None:
+            diagnostics["query"] = used_query
+            diagnostics["hits"] = 0
+        return [], clean_brand, clean_name, used_query
+
+    enriched = await enrich_snippets_with_full_pages(
+        snippets,
+        max_pages=_MAX_PAGES_TO_FETCH,
+        timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
+        max_chars=_MAX_PAGE_BODY_CHARS,
+    )
+    filtered = filter_ingredient_search_results(enriched, min_chars=150)
+    if diagnostics is not None:
+        diagnostics["query"] = used_query
+        diagnostics["hits"] = len(filtered)
+    return filtered, clean_brand, clean_name, used_query
+
+
 async def lookup_product_on_web_async(
     *,
     barcode: Optional[str] = None,
@@ -1388,6 +1638,7 @@ async def lookup_product_on_web_async(
     openrouter_model: Optional[str] = None,
     openrouter_base_url: Optional[str] = None,
     use_cache: bool = False,
+    diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
     effective_groq_key = groq_api_key if groq_api_key is not None else openrouter_api_key
@@ -1417,6 +1668,10 @@ async def lookup_product_on_web_async(
         cached_ext = _WEB_LOOKUP_CACHE.get(cache_key)
         if cached_ext is not None:
             logger.info("[SEARCH] step=web_lookup_cache_hit key=%s", cache_key[1] or cache_key[3])
+            if diagnostics is not None:
+                cached_diag = getattr(cached_ext, "_diag", None)
+                if isinstance(cached_diag, Mapping):
+                    diagnostics.update(cached_diag)
             return cached_ext
     pre_domain = detect_domain_from_inputs(
         category_hint=category_hint,
@@ -1435,27 +1690,26 @@ async def lookup_product_on_web_async(
     if not queries:
         return None
     t_web_start = time.perf_counter()
-    snippets = await search_web_snippets(
-        queries,
+    enriched_snippets, resolved_brand, resolved_name, active_query = await _search_two_stage_if_barcode_only(
+        barcode=barcode,
+        brand=brand,
+        product_name=product_name,
+        category_hint=category_hint,
+        pre_domain=pre_domain,
         tavily_api_key=tavily_api_key,
         serper_api_key=serper_api_key,
-        max_results=4,
+        fallback_queries=queries,
+        diagnostics=diagnostics,
     )
-    if not snippets:
+    if not enriched_snippets:
         return None
-    enriched_snippets = await enrich_snippets_with_full_pages(
-        snippets,
-        max_pages=_MAX_PAGES_TO_FETCH,
-        timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
-        max_chars=_MAX_PAGE_BODY_CHARS,
-    )
     web_search_ms = round((time.perf_counter() - t_web_start) * 1000, 1)
 
     t_llm_start = time.perf_counter()
     extraction = await extract_web_product_with_llm(
         barcode=barcode,
-        brand=brand,
-        product_name=product_name,
+        brand=resolved_brand or brand,
+        product_name=resolved_name or product_name,
         category_hint=category_hint or pre_domain,
         catalog_context=catalog_context,
         ocr_text=ocr_text,
@@ -1480,6 +1734,11 @@ async def lookup_product_on_web_async(
             extraction,
             "_timings",
             {"web_search_ms": web_search_ms, "llm_ms": llm_ms},
+        )
+        object.__setattr__(
+            extraction,
+            "_diag",
+            {"query": active_query, "hits": len(enriched_snippets)},
         )
         if use_cache and cache_key is not None:
             _WEB_LOOKUP_CACHE.set(cache_key, extraction)
@@ -1528,11 +1787,9 @@ def build_ingredient_discovery_query(
     domain: Optional[str] = None,
     category_hint: Optional[str] = None,
 ) -> str:
-    """Build India-targeted ingredient & specification search query for missing/truncated ingredients."""
+    """Build India-targeted, ingredient-dense query prioritizing static sites over raw EAN strings."""
     clean_brand = (brand or "").strip()
-    clean_name = (product_name or "").strip()
-    if clean_name.casefold() in {"unknown", "unknown product", "unidentified", "null", "none"}:
-        clean_name = ""
+    clean_name = _clean_product_name_candidate(product_name)
     clean_code = (barcode or "").strip()
 
     parts: list[str] = []
@@ -1540,10 +1797,8 @@ def build_ingredient_discovery_query(
         parts.append(clean_brand)
     if clean_name:
         parts.append(clean_name)
-    if clean_code:
-        parts.append(clean_code)
     if not parts:
-        return ""
+        return f'"{clean_code}"' if clean_code else ""
 
     resolved_domain = (
         normalize_product_type(domain)
@@ -1556,8 +1811,8 @@ def build_ingredient_discovery_query(
     )
     base = " ".join(parts)
     if resolved_domain == "cosmetics":
-        return f"{base} India INCI ingredients composition"
-    return f"{base} India ingredients nutrition facts fssai"
+        return f"{base} ingredients INCI"
+    return f"{base} ingredients nutrition India"
 
 
 async def discover_missing_ingredients_async(
@@ -1579,6 +1834,7 @@ async def discover_missing_ingredients_async(
     cloudflare_base_url: Optional[str] = None,
     budget: Optional[ScanCallBudget] = None,
     use_cache: bool = True,
+    diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Run India-targeted web + domain-LLM lookup to discover missing/truncated ingredients & metadata."""
     targets = build_provider_targets(
@@ -1613,6 +1869,10 @@ async def discover_missing_ingredients_async(
         cached_ext = _WEB_LOOKUP_CACHE.get(cache_key)
         if cached_ext is not None:
             logger.info("[SEARCH] step=ingredient_discovery_cache_hit key=%s", cache_key[3] or cache_key[1])
+            if diagnostics is not None:
+                cached_diag = getattr(cached_ext, "_diag", None)
+                if isinstance(cached_diag, Mapping):
+                    diagnostics.update(cached_diag)
             return cached_ext
 
     query = build_ingredient_discovery_query(
@@ -1626,29 +1886,26 @@ async def discover_missing_ingredients_async(
         return None
 
     t_web_start = time.perf_counter()
-    snippets = await search_web_snippets(
-        [query],
+    enriched_snippets, resolved_brand, resolved_name, active_query = await _search_two_stage_if_barcode_only(
+        barcode=barcode,
+        brand=brand,
+        product_name=product_name,
+        category_hint=category_hint,
+        pre_domain=pre_domain,
         tavily_api_key=tavily_api_key,
         serper_api_key=serper_api_key,
-        max_results=4,
-        max_tavily_queries=1,
+        fallback_queries=[query],
+        diagnostics=diagnostics,
     )
-    if not snippets:
+    if not enriched_snippets:
         return None
-
-    enriched_snippets = await enrich_snippets_with_full_pages(
-        snippets,
-        max_pages=_MAX_PAGES_TO_FETCH,
-        timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
-        max_chars=_MAX_PAGE_BODY_CHARS,
-    )
     web_search_ms = round((time.perf_counter() - t_web_start) * 1000, 1)
 
     t_llm_start = time.perf_counter()
     extraction = await extract_web_product_with_llm(
         barcode=barcode,
-        brand=brand,
-        product_name=product_name,
+        brand=resolved_brand or brand,
+        product_name=resolved_name or product_name,
         category_hint=category_hint or pre_domain,
         catalog_context=catalog_context,
         ocr_text=ocr_text,
@@ -1665,7 +1922,7 @@ async def discover_missing_ingredients_async(
     llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
     logger.info(
         "[TIMING] pipeline=ingredient_discovery product=%s web_search_ms=%.1f llm_ms=%.1f",
-        product_name or barcode or "-",
+        resolved_name or product_name or barcode or "-",
         web_search_ms,
         llm_ms,
     )
@@ -1679,6 +1936,11 @@ async def discover_missing_ingredients_async(
                     ]
                 }
             )
+        object.__setattr__(
+            extraction,
+            "_diag",
+            {"query": active_query, "hits": len(enriched_snippets)},
+        )
         if use_cache and cache_key is not None:
             _WEB_LOOKUP_CACHE.set(cache_key, extraction)
     return extraction

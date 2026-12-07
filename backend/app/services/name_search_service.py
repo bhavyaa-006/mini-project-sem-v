@@ -430,8 +430,25 @@ def _upsert_deduplicated_web_product(
             except (TypeError, ValueError):
                 existing_off = {}
         existing_src = str(existing_off.get("_safescan_source") or "").strip().casefold()
-        # NEVER overwrite an OFF/OBF/OPF-verified record with unverified web extraction.
+        # Never overwrite verified OFF/OBF/OPF identity/nutrients, but DO fill missing ingredients!
         if existing_src in {"off", "obf", "opf"} or existing_off.get("_safescan_has_off_base"):
+            has_existing_ing = bool(
+                split_ingredients(existing.ingredients_text)
+                or getattr(existing, "ingredients", None)
+            )
+            if has_existing_ing or not payload.get("ingredients_text"):
+                return existing
+            existing.ingredients_text = str(payload["ingredients_text"])
+            existing_off["ingredients_text"] = existing.ingredients_text
+            if payload.get("_safescan_ingredients_raw") and not existing_off.get("_safescan_ingredients_raw"):
+                existing_off["_safescan_ingredients_raw"] = payload["_safescan_ingredients_raw"]
+            notes = list(existing_off.get("_safescan_extraction_notes") or [])
+            if "Ingredients enriched via Indian product lookup" not in notes:
+                notes.append("Ingredients enriched via Indian product lookup")
+            existing_off["_safescan_extraction_notes"] = notes
+            existing.off_data = json.dumps(existing_off)
+            db.commit()
+            db.refresh(existing)
             return existing
 
         existing.brand = brand or existing.brand
@@ -605,21 +622,34 @@ async def resolve_and_analyze_by_name(
             except ValueError:
                 stored_prod = None
             if stored_prod is not None:
-                resp = persist_analysis(
-                    db,
-                    current_user,
-                    stored_prod,
-                    ocr_text=ocr_text,
-                    structured_extraction=cached.extraction,
+                has_cached_ing = bool(
+                    split_ingredients(stored_prod.ingredients_text)
+                    or getattr(stored_prod, "ingredients", None)
+                    or (cached.extraction and cached.extraction.ingredients.value)
                 )
-                resp = _forced_name_search_legal(resp)
-                return _annotate_name_search_response(
-                    resp,
-                    sources=cached.sources,
-                    notes=cached.notes,
-                    product=stored_prod,
-                    extraction_path="name_search_llm_cache",
-                )
+                if has_cached_ing:
+                    resp = persist_analysis(
+                        db,
+                        current_user,
+                        stored_prod,
+                        ocr_text=ocr_text,
+                        structured_extraction=cached.extraction,
+                    )
+                    resp = _forced_name_search_legal(resp)
+                    logger.info(
+                        '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+                        "web_llm" if len(resp.ingredients) > 0 else "none",
+                        product_name,
+                        len(cached.sources),
+                        len(resp.ingredients),
+                    )
+                    return _annotate_name_search_response(
+                        resp,
+                        sources=cached.sources,
+                        notes=cached.notes,
+                        product=stored_prod,
+                        extraction_path="name_search_llm_cache",
+                    )
 
     # Cache miss -> check raw retrieval cache (3600s TTL, maxsize=512) before running OFF/Tavily search.
     from safescan_engines.web_lookup import get_web_lookup_cache
@@ -798,6 +828,8 @@ async def resolve_and_analyze_by_name(
             sources=resolution.sources,
         )
 
+    disc_query = ""
+    disc_hits = len(web_snippets)
     if resolution.extraction is not None:
         ext = resolution.extraction
         cur_ing = (
@@ -810,7 +842,7 @@ async def resolve_and_analyze_by_name(
         if (
             ingredients_need_discovery(cur_ing, product_name=target_name, category=target_cat)
             and settings.has_llm_configured
-            and budget.calls_used < budget.max_calls
+            and (not cur_ing or budget.calls_used < budget.max_calls)
         ):
             try:
                 discovered_web = await asyncio.wait_for(
@@ -829,15 +861,19 @@ async def resolve_and_analyze_by_name(
                         cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                         cloudflare_model=settings.CLOUDFLARE_MODEL,
                         cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
-                        budget=budget,
+                        budget=budget if budget.calls_used < budget.max_calls else None,
                     ),
-                    timeout=5.0,
+                    timeout=7.5,
                 )
             except asyncio.TimeoutError:
                 discovered_web = None
             except Exception:
                 discovered_web = None
             if discovered_web is not None:
+                disc_diag = getattr(discovered_web, "_diag", None) or {}
+                if disc_diag:
+                    disc_query = str(disc_diag.get("query") or "")
+                    disc_hits = int(disc_diag.get("hits") or disc_hits)
                 updated_ext, _, enriched_ing = coalesce_web_extraction_into_product_extraction(
                     ext, discovered_web
                 )
@@ -883,6 +919,14 @@ async def resolve_and_analyze_by_name(
         structured_extraction=resolution.extraction,
     )
     resp = _forced_name_search_legal(resp)
+    final_ing_len = len(resp.ingredients)
+    logger.info(
+        '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+        "web_llm" if final_ing_len > 0 else "none",
+        disc_query or effective_query,
+        disc_hits,
+        final_ing_len,
+    )
     return _annotate_name_search_response(
         resp,
         sources=resolution.sources,

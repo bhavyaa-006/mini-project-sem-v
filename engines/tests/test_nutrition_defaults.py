@@ -14,7 +14,9 @@ from safescan_engines.web_lookup import (
     build_ingredient_discovery_query,
     clear_web_lookup_cache,
     discover_missing_ingredients_async,
+    filter_ingredient_search_results,
     ingredients_need_discovery,
+    lookup_product_on_web_async,
 )
 
 
@@ -249,11 +251,14 @@ async def test_ingredient_discovery_triggers_queries_and_caches(monkeypatch):
     food_q = build_ingredient_discovery_query(
         brand="Maggi", product_name="Masala Noodles", barcode="8901058000290", category_hint="food"
     )
-    assert "India ingredients nutrition facts fssai" in food_q
+    assert food_q == "Maggi Masala Noodles ingredients nutrition India"
+    assert "8901058000290" not in food_q
     cosmetic_q = build_ingredient_discovery_query(
         brand="L'Oreal", product_name="Hyaluron Shampoo", category_hint="cosmetics"
     )
-    assert "India INCI ingredients composition" in cosmetic_q
+    assert cosmetic_q == "L'Oreal Hyaluron Shampoo ingredients INCI"
+    barcode_only_q = build_ingredient_discovery_query(barcode="8901058000290")
+    assert barcode_only_q == '"8901058000290"'
 
     search_calls = 0
 
@@ -323,3 +328,121 @@ async def test_ingredient_discovery_triggers_queries_and_caches(monkeypatch):
     assert second.ingredients == ["Pasteurized Toned Milk"]
     assert search_calls == 1
     assert llm_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_two_stage_barcode_search_and_blocked_shell_filtering(monkeypatch):
+    import json as json_lib
+    import httpx
+
+    clear_web_lookup_cache()
+    tavily_calls: list[dict] = []
+    llm_payloads: list[str] = []
+
+    # Direct filter unit checks: blocked + <150 char non-ingredient results dropped
+    all_block_cases = [
+        {"title": "Blinkit", "url": "https://blinkit.com/p/1", "content": "Please Enable JavaScript to continue on Blinkit"},
+        {"title": "Cloudflare", "url": "https://shop.in/p/2", "content": "Just a moment... Checking your browser"},
+        {"title": "Blocked", "url": "https://site.in/p/3", "content": "Access Denied by WAF"},
+        {"title": "Zepto", "url": "https://zeptonow.com/p/4", "content": "Buy L'Oreal Shampoo in 10 mins"},
+        {
+            "title": "INCIDecoder - L'Oreal Paris Hyaluron Shampoo",
+            "url": "https://incidecoder.com/products/loreal-hyaluron-shampoo",
+            "content": "Full INCI list on INCIDecoder",
+            "raw_content": (
+                "Ingredients: Aqua / Water, Sodium Laureth Sulfate, Glycol Distearate, "
+                "Sodium Hyaluronate, Salicylic Acid, Cocamidopropyl Betaine, Parfum / Fragrance. "
+                "MRP Rs 349. Net Qty 180 ml."
+            ),
+        },
+    ]
+    filtered = filter_ingredient_search_results(all_block_cases, min_chars=150)
+    assert len(filtered) == 1
+    assert filtered[0]["url"] == "https://incidecoder.com/products/loreal-hyaluron-shampoo"
+    raw_hits = [all_block_cases[0], all_block_cases[1], all_block_cases[3], all_block_cases[4]]
+
+    class TwoStageClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            req = httpx.Request("POST", str(url))
+            if "tavily.com" in str(url):
+                tavily_calls.append(dict(json or {}))
+                if len(tavily_calls) == 1:
+                    # Stage 1: barcode -> product name resolution
+                    assert json["max_results"] == 3
+                    assert json["include_raw_content"] is False
+                    assert "8901526200010" in json["query"]
+                    return httpx.Response(
+                        200,
+                        request=req,
+                        json={
+                            "results": [
+                                {
+                                    "title": "Buy L'Oreal Paris Hyaluron Moisture Shampoo 180ml Online | Nykaa",
+                                    "url": "https://www.nykaa.com/loreal-hyaluron",
+                                    "content": "Shop L'Oreal Paris Hyaluron Moisture Shampoo 180ml",
+                                }
+                            ]
+                        },
+                    )
+                # Stage 2: name -> ingredients with markdown, without barcode constraint
+                assert json["include_raw_content"] == "markdown"
+                assert "8901526200010" not in json["query"]
+                assert "ingredients" in json["query"].casefold()
+                return httpx.Response(200, request=req, json={"results": raw_hits})
+
+            user_msg = json["messages"][1]["content"]
+            llm_payloads.append(user_msg)
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json_lib.dumps(
+                                    {
+                                        "product_type": "cosmetics",
+                                        "product_name": "L'Oreal Paris Hyaluron Moisture Shampoo",
+                                        "brand": "L'Oreal Paris",
+                                        "category": "Shampoo",
+                                        "ingredients": [
+                                            "Aqua / Water",
+                                            "Sodium Laureth Sulfate",
+                                            "Sodium Hyaluronate",
+                                            "Salicylic Acid",
+                                            "Parfum / Fragrance",
+                                        ],
+                                        "cosmetic_compliance": {"mrp": "₹349.00", "net_quantity": "180 ml"},
+                                        "match_confidence": "high",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr("safescan_engines.web_lookup.httpx.AsyncClient", TwoStageClient)
+
+    res = await lookup_product_on_web_async(
+        barcode="8901526200010",
+        tavily_api_key="tvly-test",
+        groq_api_key="gsk-test",
+    )
+    assert res is not None
+    assert len(tavily_calls) == 2
+    assert len(llm_payloads) == 1
+    assert "Access Denied" not in llm_payloads[0]
+    assert "Enable JavaScript" not in llm_payloads[0]
+    assert "Just a moment" not in llm_payloads[0]
+    assert "zeptonow.com" not in llm_payloads[0]
+    assert "Sodium Hyaluronate" in res.ingredients

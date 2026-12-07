@@ -88,6 +88,8 @@ def _read_hot_product(db: Session, barcode: str, category: str) -> Optional[Prod
     # Respect requested category override if it conflicts with cached classification.
     if category in {"food", "cosmetic"} and snap_copy.get("category") != category:
         return None
+    if not split_ingredients(snap_copy.get("ingredients_text")):
+        return None
     cached_off = _read_off_data(snap_copy.get("off_data"))
     if product_data_needs_refresh(cached_off, category=category):
         return None
@@ -108,7 +110,7 @@ def _read_hot_product(db: Session, barcode: str, category: str) -> Optional[Prod
 def _write_hot_product(db: Session, product: Product) -> None:
     if product.id is None or not (product.barcode or "").strip():
         return
-    if not (product.ingredients_text or "").strip():
+    if not split_ingredients(product.ingredients_text) and not bool(getattr(product, "ingredients", None)):
         return
     db_key = _db_bind_key(db)
     cache_key = (db_key, str(product.barcode))
@@ -140,6 +142,25 @@ def _read_off_data(raw: object) -> dict[str, object]:
             return {}
         return dict(data) if isinstance(data, Mapping) else {}
     return {}
+
+
+def _has_populated_ingredients(
+    product: Optional[Product],
+    record: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    if product is not None:
+        if split_ingredients(product.ingredients_text):
+            return True
+        rel_ing = getattr(product, "ingredients", None)
+        if isinstance(rel_ing, list) and len(rel_ing) > 0:
+            return True
+    if record:
+        raw_list = record.get("ingredients")
+        if isinstance(raw_list, list) and any(str(item).strip() for item in raw_list):
+            return True
+        if split_ingredients(_non_empty_text(record, "ingredients_text", "ingredients_text_en")):
+            return True
+    return False
 
 
 def _non_empty_text(record: Mapping[str, Any], *keys: str) -> str:
@@ -301,6 +322,9 @@ async def _enrich_with_web_search(
     if extraction is None:
         return None
     payload = web_extraction_to_off_payload(extraction, barcode=barcode)
+    diag = getattr(extraction, "_diag", None)
+    if isinstance(diag, Mapping):
+        payload["_safescan_web_diag"] = dict(diag)
     if payload.get("ingredients_text"):
         seed_ing_text = _non_empty_text(seed, "ingredients_text", "ingredients_text_en") if seed else ""
         seed_tokens = split_ingredients(seed_ing_text) if seed_ing_text else []
@@ -346,7 +370,7 @@ async def get_or_fetch_product(
         )
         return hot_product
 
-    # 1. Try DB cache first — re-classify and enrich if stale, misclassified, or missing fields.
+    # 1. Try DB cache first — re-classify and enrich if stale, misclassified, or missing ingredients/fields.
     t_db = time.perf_counter()
     product = db.query(Product).filter(Product.barcode == barcode).first()
     db_ms = (time.perf_counter() - t_db) * 1000
@@ -363,25 +387,43 @@ async def get_or_fetch_product(
         reclassified_type = classify_product_type(cached_record)
         expected_category = to_internal_category(reclassified_type) or "food"
         category_drifted = expected_category != (product.category or "").strip().casefold()
-        missing_ingredients = not bool((product.ingredients_text or "").strip())
+        has_cached_ingredients = _has_populated_ingredients(product, cached_record)
+        missing_ingredients = not has_cached_ingredients
+        ing_tokens = split_ingredients(cached_record.get("ingredients_text"))
+        truncated_ingredients = ingredients_need_discovery(
+            ing_tokens,
+            product_name=cached_record.get("name"),
+            category=reclassified_type,
+        )
         cache_needs_refresh = product_data_needs_refresh(cached_data, category=category)
         needs_web_cache_bypass = (
             enable_web_lookup
-            and not cached_data.get(WEB_ENRICHED_KEY)
             and settings.has_llm_configured
-            and needs_web_enrichment(cached_record, reclassified_type)
+            and (
+                missing_ingredients
+                or truncated_ingredients
+                or (
+                    not cached_data.get(WEB_ENRICHED_KEY)
+                    and needs_web_enrichment(cached_record, reclassified_type)
+                )
+            )
         )
 
-        if category_drifted or missing_ingredients or cache_needs_refresh or needs_web_cache_bypass:
+        ing_source = "catalog" if has_cached_ingredients else "none"
+        ing_query = ""
+        ing_hits = 0
+        if category_drifted or missing_ingredients or truncated_ingredients or cache_needs_refresh or needs_web_cache_bypass:
             fetched = None
             if category_drifted or missing_ingredients or cache_needs_refresh:
                 t_cat = time.perf_counter()
                 fetched = await fetch_product(barcode, category)
                 catalog_ms += (time.perf_counter() - t_cat) * 1000
+                if fetched and split_ingredients(str(fetched.get("ingredients_text") or "")):
+                    ing_source = "catalog"
             candidate = merge_product_data(cached_record, fetched) if fetched else dict(cached_record)
             candidate_type = classify_product_type(candidate)
             web_ran = False
-            if enable_web_lookup and needs_web_enrichment(candidate, candidate_type):
+            if enable_web_lookup and (missing_ingredients or truncated_ingredients or needs_web_enrichment(candidate, candidate_type)):
                 web_ran = settings.has_llm_configured
                 t_web = time.perf_counter()
                 web_payload = await _enrich_with_web_search(
@@ -397,6 +439,12 @@ async def get_or_fetch_product(
                         llm_ms += float(sub_t.get("llm_ms") or 0.0)
                     else:
                         web_search_ms += elapsed_web
+                    web_diag = web_payload.pop("_safescan_web_diag", None)
+                    if isinstance(web_diag, Mapping):
+                        ing_query = str(web_diag.get("query") or "")
+                        ing_hits = int(web_diag.get("hits") or 0)
+                    if web_payload.get("ingredients_text"):
+                        ing_source = "web_llm"
                     fetched = merge_product_data(fetched or {}, web_payload)
                 elif web_ran:
                     web_search_ms += elapsed_web
@@ -443,6 +491,13 @@ async def get_or_fetch_product(
 
         if not (category_drifted and not (product.ingredients_text or "").strip()):
             _write_hot_product(db, product)
+        final_ing_count = len(split_ingredients(product.ingredients_text))
+        product._ingredient_lookup_diag = {
+            "source": "none" if final_ing_count == 0 else ing_source,
+            "query": ing_query,
+            "hits": ing_hits,
+            "ingredients_found": final_ing_count,
+        }
         total_ms = round((time.perf_counter() - t_total) * 1000, 1)
         timings = {
             "catalog_ms": round(catalog_ms, 1),
@@ -470,6 +525,11 @@ async def get_or_fetch_product(
     catalog_ms = (time.perf_counter() - t_cat) * 1000
     # 3. Tier 2 Open-Web Product Search whenever DB result is missing or incomplete
     probed_type = classify_product_type(raw) if raw else None
+    cold_ing_source = (
+        "catalog" if (raw and split_ingredients(str(raw.get("ingredients_text") or ""))) else "none"
+    )
+    cold_ing_query = ""
+    cold_ing_hits = 0
     web_ran = False
     if enable_web_lookup and needs_web_enrichment(raw, probed_type):
         web_ran = settings.has_llm_configured
@@ -487,6 +547,12 @@ async def get_or_fetch_product(
                 llm_ms += float(sub_t.get("llm_ms") or 0.0)
             else:
                 web_search_ms += elapsed_web
+            web_diag = web_payload.pop("_safescan_web_diag", None)
+            if isinstance(web_diag, Mapping):
+                cold_ing_query = str(web_diag.get("query") or "")
+                cold_ing_hits = int(web_diag.get("hits") or 0)
+            if web_payload.get("ingredients_text"):
+                cold_ing_source = "web_llm"
             raw = merge_product_data(raw, web_payload) if raw else web_payload
         elif web_ran:
             web_search_ms += elapsed_web
@@ -516,6 +582,13 @@ async def get_or_fetch_product(
     db.refresh(product)
     db_ms += (time.perf_counter() - t_db_write) * 1000
     _write_hot_product(db, product)
+    cold_ing_count = len(split_ingredients(product.ingredients_text))
+    product._ingredient_lookup_diag = {
+        "source": "none" if cold_ing_count == 0 else cold_ing_source,
+        "query": cold_ing_query,
+        "hits": cold_ing_hits,
+        "ingredients_found": cold_ing_count,
+    }
 
     total_ms = round((time.perf_counter() - t_total) * 1000, 1)
     timings = {

@@ -27,6 +27,7 @@ from safescan_engines.schemas import (
 )
 from safescan_engines.web_lookup import (
     _coerce_ingredients_list,
+    build_ingredient_discovery_query,
     coalesce_web_extraction_into_product_extraction,
     discover_missing_ingredients_async,
     ingredients_need_discovery,
@@ -988,30 +989,77 @@ async def scan_label(
             }
         )
 
-    known_ingredients = _coerce_ingredients_list(
+    ocr_known_ingredients = _coerce_ingredients_list(
         merged_structured.ingredients.value if merged_structured is not None else None
     )
-    if not known_ingredients and enriched_product is not None and getattr(enriched_product, "ingredients_text", None):
-        known_ingredients = split_ingredients(enriched_product.ingredients_text)
-    if not known_ingredients and isinstance(precomputed_ai_fields, dict):
-        known_ingredients = _coerce_ingredients_list(
+    if not ocr_known_ingredients and isinstance(precomputed_ai_fields, dict):
+        ocr_known_ingredients = _coerce_ingredients_list(
             precomputed_ai_fields.get("ingredients") or precomputed_ai_fields.get("ingredients_text")
         )
+    elif not ocr_known_ingredients and isinstance(precomputed_ai_fields, VisionLabelExtraction):
+        ocr_known_ingredients = list(precomputed_ai_fields.ingredients or [])
+
+    existing_scan_prod = None
+    if scan_id:
+        existing_scan = _resolve_target_scan(db, current_user, scan_id=scan_id, barcode=barcode)
+        if existing_scan is not None:
+            existing_scan_prod = existing_scan.product
+    prod_for_ing = enriched_product or existing_scan_prod
+
+    catalog_known_ingredients: list[str] = []
+    if prod_for_ing is not None:
+        if getattr(prod_for_ing, "ingredients_text", None):
+            catalog_known_ingredients = split_ingredients(prod_for_ing.ingredients_text)
+        elif getattr(prod_for_ing, "ingredients", None):
+            catalog_known_ingredients = [
+                str(item).strip() for item in prod_for_ing.ingredients if str(item).strip()
+            ]
+
+    known_ingredients = list(ocr_known_ingredients or catalog_known_ingredients)
+    if enrichment_status == "applied" and "ingredients" in field_provenance:
+        ing_source = "web_llm"
+    elif ocr_known_ingredients:
+        ing_source = "ocr"
+    elif catalog_known_ingredients:
+        ing_source = "catalog"
+    else:
+        ing_source = "none"
+
+    pre_brand = (
+        precomputed_ai_fields.get("brand")
+        if isinstance(precomputed_ai_fields, dict)
+        else (precomputed_ai_fields.brand if isinstance(precomputed_ai_fields, VisionLabelExtraction) else None)
+    )
+    pre_name = (
+        precomputed_ai_fields.get("product_name")
+        if isinstance(precomputed_ai_fields, dict)
+        else (precomputed_ai_fields.product_name if isinstance(precomputed_ai_fields, VisionLabelExtraction) else None)
+    )
+    pre_cat = (
+        precomputed_ai_fields.get("category")
+        if isinstance(precomputed_ai_fields, dict)
+        else (precomputed_ai_fields.category if isinstance(precomputed_ai_fields, VisionLabelExtraction) else None)
+    )
     known_brand = (
         (merged_structured.brand.value if merged_structured is not None else None)
-        or (getattr(enriched_product, "brand", None) if enriched_product is not None else None)
+        or pre_brand
+        or (getattr(prod_for_ing, "brand", None) if prod_for_ing is not None else None)
     )
     known_name = (
         (merged_structured.product_name.value if merged_structured is not None else None)
         or clean_product_hint
-        or (getattr(enriched_product, "name", None) if enriched_product is not None else None)
+        or pre_name
+        or (getattr(prod_for_ing, "name", None) if prod_for_ing is not None else None)
     )
     known_cat = (
         (merged_structured.category.value if merged_structured is not None else None)
-        or category
-        or (getattr(enriched_product, "category", None) if enriched_product is not None else None)
+        or (category if category and category != "auto" else None)
+        or pre_cat
+        or (getattr(prod_for_ing, "category", None) if prod_for_ing is not None else None)
     )
     discovered_listed_price: Optional[str] = None
+    ing_lookup_query = ""
+    ing_lookup_hits = 0
     if (
         ingredients_need_discovery(
             known_ingredients,
@@ -1020,8 +1068,14 @@ async def scan_label(
         )
         and (known_name or candidate_barcode)
         and settings.has_llm_configured
-        and llm_budget.calls_used < llm_budget.max_calls
+        and (len(known_ingredients) == 0 or llm_budget.calls_used < llm_budget.max_calls)
     ):
+        ing_lookup_query = build_ingredient_discovery_query(
+            brand=known_brand,
+            product_name=known_name,
+            barcode=candidate_barcode,
+            category_hint=known_cat,
+        )
         try:
             discovered_web = await asyncio.wait_for(
                 discover_missing_ingredients_async(
@@ -1039,9 +1093,9 @@ async def scan_label(
                     cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
                     cloudflare_model=settings.CLOUDFLARE_MODEL,
                     cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
-                    budget=llm_budget,
+                    budget=llm_budget if llm_budget.calls_used < llm_budget.max_calls else None,
                 ),
-                timeout=5.0,
+                timeout=7.5,
             )
         except asyncio.TimeoutError:
             logger.info("[SCAN] step=ingredient_discovery status=timeout")
@@ -1053,6 +1107,10 @@ async def scan_label(
             )
             discovered_web = None
         if discovered_web is not None:
+            disc_diag = getattr(discovered_web, "_diag", None) or {}
+            if disc_diag:
+                ing_lookup_query = str(disc_diag.get("query") or ing_lookup_query)
+                ing_lookup_hits = int(disc_diag.get("hits") or 0)
             if merged_structured is None:
                 merged_structured = ProductExtractionResult(
                     brand=ExtractedField(value=known_brand, confidence="medium", source="session_hint")
@@ -1065,11 +1123,13 @@ async def scan_label(
                     if candidate_barcode
                     else ExtractedField(),
                 )
-            merged_structured, disc_prov, _ = coalesce_web_extraction_into_product_extraction(
+            merged_structured, disc_prov, enriched_ing_flag = coalesce_web_extraction_into_product_extraction(
                 merged_structured,
                 discovered_web,
                 skip_if_truthy=precomputed_ai_fields if isinstance(precomputed_ai_fields, dict) else None,
             )
+            if enriched_ing_flag or disc_prov.get("ingredients"):
+                ing_source = "web_llm"
             if disc_prov:
                 field_provenance = {**field_provenance, **disc_prov}
                 enrichment_status = "applied"
@@ -1232,4 +1292,12 @@ async def scan_label(
         persisted_scan.result.score_assumptions_json = json.dumps(response.score_assumptions)
         db.add(persisted_scan.result)
         db.commit()
+    final_ing_found = len(response.ingredients)
+    logger.info(
+        '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+        ing_source if final_ing_found > 0 else "none",
+        ing_lookup_query,
+        ing_lookup_hits,
+        final_ing_found,
+    )
     return response

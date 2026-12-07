@@ -37,4 +37,14 @@ async def get_product(
         float(stage.get("db_ms", 0.0)),
         round((time.perf_counter() - t0) * 1000, 1),
     )
-    return product_to_response(product)
+    resp = product_to_response(product)
+    diag = getattr(product, "_ingredient_lookup_diag", None) or {}
+    ing_count = len(resp.ingredients)
+    logger.info(
+        '[INGREDIENT_LOOKUP] source=%s query="%s" hits=%d ingredients_found=%d',
+        (diag.get("source") or "catalog") if ing_count > 0 else "none",
+        str(diag.get("query") or ""),
+        int(diag.get("hits") or 0),
+        ing_count,
+    )
+    return resp
