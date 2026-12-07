@@ -8,7 +8,14 @@ from safescan_engines.extraction_schema import (
     FoodExtractionSchema,
     schema_to_product_extraction_result,
 )
+from safescan_engines.llm_client import LLMCallResult
 from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
+from safescan_engines.web_lookup import (
+    build_ingredient_discovery_query,
+    clear_web_lookup_cache,
+    discover_missing_ingredients_async,
+    ingredients_need_discovery,
+)
 
 
 def test_plain_milk_curd_paneer_imputes_fiber_and_salt_without_overwriting_printed_sodium():
@@ -229,3 +236,90 @@ def test_cosmetic_never_runs_food_nutrition_defaults_and_prompts_updated():
     assert "Category-Based Nutrient Imputation" in INDIAN_FOOD_LOOKUP_PROMPT
     assert "score_assumptions" in INDIAN_FOOD_LOOKUP_PROMPT
     assert "Strictly exclude food-only fields" in INDIAN_COSMETIC_LOOKUP_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_ingredient_discovery_triggers_queries_and_caches(monkeypatch):
+    clear_web_lookup_cache()
+    assert ingredients_need_discovery([], product_name="Maggi Masala Noodles", category="food")
+    assert ingredients_need_discovery(["Wheat Flour"], product_name="Britannia Good Day Biscuits", category="food")
+    assert not ingredients_need_discovery(["Pasteurized Toned Milk"], product_name="Amul Taaza Toned Milk", category="food")
+    assert not ingredients_need_discovery(["Wheat Flour", "Sugar", "Salt"], product_name="Marie Gold", category="food")
+
+    food_q = build_ingredient_discovery_query(
+        brand="Maggi", product_name="Masala Noodles", barcode="8901058000290", category_hint="food"
+    )
+    assert "India ingredients nutrition facts fssai" in food_q
+    cosmetic_q = build_ingredient_discovery_query(
+        brand="L'Oreal", product_name="Hyaluron Shampoo", category_hint="cosmetics"
+    )
+    assert "India INCI ingredients composition" in cosmetic_q
+
+    search_calls = 0
+
+    async def fake_search_web_snippets(queries, **kwargs):
+        nonlocal search_calls
+        search_calls += 1
+        return [
+            {
+                "title": "Amul Taaza Toned Milk Ingredients",
+                "url": "https://www.bigbasket.com/pd/amul-taaza-milk",
+                "snippet": "Ingredients: Pasteurized Toned Milk. Nutrition per 100ml: Energy 58 kcal, Protein 3g, Fat 3g.",
+            }
+        ]
+
+    async def fake_enrich_snippets(snippets, **kwargs):
+        return snippets
+
+    llm_calls = 0
+
+    async def fake_post_chat_json_async(*args, **kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        raw_obj = {
+            "product_type": "food",
+            "product_name": "Amul Taaza Toned Milk",
+            "brand": "Amul",
+            "category": "Toned Milk",
+            "ingredients": ["Pasteurized Toned Milk"],
+            "ingredients_raw": "Pasteurized Toned Milk",
+            "nutrition_per_100g": {"energy_kcal": 58.0, "protein_g": 3.0, "total_fat_g": 3.0},
+            "match_confidence": "high",
+        }
+        repair_fn = kwargs.get("repair_validator")
+        parsed = repair_fn(raw_obj) if callable(repair_fn) else raw_obj
+        return LLMCallResult(
+            parsed=parsed,
+            provider_used="groq",
+            model_used="qwen/qwen3.8-27b",
+        )
+
+    monkeypatch.setattr("safescan_engines.web_lookup.search_web_snippets", fake_search_web_snippets)
+    monkeypatch.setattr("safescan_engines.web_lookup.enrich_snippets_with_full_pages", fake_enrich_snippets)
+    monkeypatch.setattr("safescan_engines.web_lookup.post_chat_json_async", fake_post_chat_json_async)
+
+    first = await discover_missing_ingredients_async(
+        brand="Amul",
+        product_name="Amul Taaza Toned Milk",
+        category_hint="food",
+        groq_api_key="gsk-test",
+    )
+    assert first is not None
+    assert first.ingredients == ["Pasteurized Toned Milk"]
+    assert first.nutrition_per_100g["fiber_g"] == 0.0
+    assert first.nutrition_per_100g["salt_g"] == 0.0
+    assert "Ingredients enriched via Indian product lookup" in first.extraction_notes
+    assert search_calls == 1
+    assert llm_calls == 1
+
+    # Second call with identical identity hits TTL cache
+    second = await discover_missing_ingredients_async(
+        brand="Amul",
+        product_name="Amul Taaza Toned Milk",
+        category_hint="food",
+        groq_api_key="gsk-test",
+    )
+    assert second is not None
+    assert second.ingredients == ["Pasteurized Toned Milk"]
+    assert search_calls == 1
+    assert llm_calls == 1

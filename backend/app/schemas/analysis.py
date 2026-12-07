@@ -163,6 +163,7 @@ class ProductAnalysisResponse(BaseModel):
     summary: str
     image_url: Optional[str] = None
     ingredients_text: Optional[str] = None
+    ingredients_raw: Optional[str] = None
     ingredients_list: Optional[List[str]] = None
     ingredients: List[str] = Field(default_factory=list)
     allergens: List[str] = Field(default_factory=list)
@@ -279,8 +280,14 @@ class ProductAnalysisResponse(BaseModel):
                 self.ingredients_list = list(resolved_ingredients)
             if not self.ingredients_text:
                 self.ingredients_text = ", ".join(resolved_ingredients)
+            if not self.ingredients_raw:
+                self.ingredients_raw = (
+                    _clean_scalar_text(ext.ingredients_raw) if ext is not None else None
+                ) or self.ingredients_text
         else:
             self.ingredients = []
+            if not self.ingredients_raw and ext is not None:
+                self.ingredients_raw = _clean_scalar_text(ext.ingredients_raw)
 
         if self.product_type != "cosmetics" and self.category != "cosmetic":
             ext_nutr = (

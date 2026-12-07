@@ -16,6 +16,7 @@ from safescan_engines.extraction_schema import (
     INDIAN_FOOD_LOOKUP_PROMPT,
 )
 from safescan_engines.legal_metrology.ai_parser import get_vision_cache
+from safescan_engines.web_lookup import clear_web_lookup_cache
 
 
 def _auth_headers(client, prefix: str = "imp") -> dict[str, str]:
@@ -347,3 +348,322 @@ def test_cosmetic_sunscreen_does_not_run_food_nutrition_defaults(client, monkeyp
     assert body["nutri_score"] is None
     assert body["score_assumptions"] == []
     assert body["cdsco_license"] == "M-COS/2023/90"
+
+
+def test_front_panel_food_scan_auto_discovers_ingredients_preserving_mrp_and_batch(
+    client, monkeypatch, tmp_path
+):
+    get_vision_cache().clear()
+    clear_web_lookup_cache()
+    get_name_search_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-maggi")
+    headers = _auth_headers(client, "maggi-front")
+
+    async def fake_search_web_snippets(queries, **kwargs):
+        return [
+            {
+                "title": "Maggi 2-Minute Masala Noodles - BigBasket",
+                "url": "https://www.bigbasket.com/pd/maggi-masala-noodles",
+                "snippet": (
+                    "Ingredients: Refined Wheat Flour (Maida), Palm Oil, Salt, "
+                    "Flavour Enhancer (INS 635), Spices. Energy 427 kcal, Protein 8g, Sodium 820mg."
+                ),
+            }
+        ]
+
+    async def fake_enrich(snippets, **kwargs):
+        return snippets
+
+    monkeypatch.setattr("safescan_engines.web_lookup.search_web_snippets", fake_search_web_snippets)
+    monkeypatch.setattr("safescan_engines.web_lookup.enrich_snippets_with_full_pages", fake_enrich)
+
+    class MaggiClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            sys_prompt = json["messages"][0]["content"]
+            user_prompt = json["messages"][1]["content"]
+            if "verbatim packaging label transcriber" in sys_prompt:
+                return _fake_chat_resp(
+                    '{"front_panel": "Maggi 2-Minute Masala Noodles", '
+                    '"legal_block": "MRP Rs 14.00 Batch No B2026X", '
+                    '"detected_product_type": "food", "image_quality_ok": true}'
+                )
+            if "BigBasket" in str(user_prompt):
+                return _fake_chat_resp(
+                    json_lib.dumps(
+                        {
+                            "product_type": "food",
+                            "product_name": "Maggi 2-Minute Masala Noodles",
+                            "brand": "Maggi",
+                            "category": "Instant Noodles",
+                            "ingredients": [
+                                "Refined Wheat Flour (Maida)",
+                                "Palm Oil",
+                                "Salt",
+                                "Flavour Enhancer (INS 635)",
+                            ],
+                            "ingredients_raw": "Refined Wheat Flour (Maida), Palm Oil, Salt, Flavour Enhancer (INS 635)",
+                            "allergens": ["Wheat"],
+                            "nutrition_per_100g": {
+                                "energy_kcal": 427.0,
+                                "protein_g": 8.0,
+                                "carbohydrates_g": 63.5,
+                                "total_sugars_g": 2.0,
+                                "total_fat_g": 15.7,
+                                "saturated_fat_g": 6.8,
+                                "sodium_mg": 820.0,
+                            },
+                            "food_compliance": {
+                                "mrp": "₹15.00",
+                                "net_quantity": "70 g",
+                                "fssai_license": "10012011000168",
+                                "veg_non_veg_mark": "veg",
+                            },
+                            "match_confidence": "high",
+                        }
+                    )
+                )
+            # Vision Pass 2 front-panel extraction (no variant/net_quantity, no ingredients, photo MRP=₹14.00, batch=B2026X)
+            return _fake_chat_resp(
+                json_lib.dumps(
+                    {
+                        "product_name": {"value": "Maggi 2-Minute Masala Noodles", "confidence": "high"},
+                        "brand": {"value": "Maggi", "confidence": "high"},
+                        "category": {"value": "food", "confidence": "high"},
+                        "mrp": {"value": "₹14.00", "confidence": "high"},
+                        "batch_number": {"value": "B2026X", "confidence": "high"},
+                    }
+                )
+            )
+
+    json_lib = json
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", MaggiClient)
+
+    res = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[("files", ("maggi_front.jpg", _make_jpeg_bytes(350, 260), "image/jpeg"))],
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert "Refined Wheat Flour (Maida)" in body["ingredients"]
+    assert "Flavour Enhancer (INS 635)" in body["ingredients"]
+    assert body["ingredients_raw"] == "Refined Wheat Flour (Maida), Palm Oil, Salt, Flavour Enhancer (INS 635)"
+    assert "Ingredients enriched via Indian product lookup" in body["extraction_notes"]
+    # Photo-extracted MRP and batch number must NEVER be overwritten by web lookup's ₹15.00
+    assert body["legal_metrology"]["mrp"] is not None
+    assert "14" in body["legal_metrology"]["mrp"]
+    assert "15" not in body["legal_metrology"]["mrp"]
+    assert body["legal_metrology"]["batch_number"] == "B2026X"
+    assert body["fssai_license"] == "10012011000168"
+
+
+def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt(
+    client, monkeypatch, tmp_path
+):
+    get_vision_cache().clear()
+    clear_web_lookup_cache()
+    get_name_search_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-amul-disc")
+    headers = _auth_headers(client, "amul-front")
+
+    async def fake_search_web_snippets(queries, **kwargs):
+        return [
+            {
+                "title": "Amul Taaza Toned Milk - Blinkit",
+                "url": "https://blinkit.com/prn/amul-taaza-toned-milk",
+                "snippet": "Amul Taaza Toned Milk. Ingredients: Pasteurized Toned Milk. Energy 58 kcal, Protein 3g, Carbs 4.7g, Sugars 4.7g, Fat 3g, Saturated Fat 2g.",
+            }
+        ]
+
+    async def fake_enrich(snippets, **kwargs):
+        return snippets
+
+    monkeypatch.setattr("safescan_engines.web_lookup.search_web_snippets", fake_search_web_snippets)
+    monkeypatch.setattr("safescan_engines.web_lookup.enrich_snippets_with_full_pages", fake_enrich)
+
+    class AmulDiscClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            sys_prompt = json["messages"][0]["content"]
+            user_prompt = json["messages"][1]["content"]
+            if "verbatim packaging label transcriber" in sys_prompt:
+                return _fake_chat_resp(
+                    '{"front_panel": "Amul Taaza Toned Milk", '
+                    '"legal_block": "MRP Rs 74.00", '
+                    '"detected_product_type": "food", "image_quality_ok": true}'
+                )
+            if "Blinkit" in str(user_prompt):
+                return _fake_chat_resp(
+                    json_lib.dumps(
+                        {
+                            "product_type": "food",
+                            "product_name": "Amul Taaza Toned Milk",
+                            "brand": "Amul",
+                            "category": "Toned Milk",
+                            "ingredients": ["Pasteurized Toned Milk"],
+                            "ingredients_raw": "Pasteurized Toned Milk",
+                            "allergens": ["Milk"],
+                            "nutrition_per_100g": {
+                                "energy_kcal": 58.0,
+                                "protein_g": 3.0,
+                                "carbohydrates_g": 4.7,
+                                "total_sugars_g": 4.7,
+                                "total_fat_g": 3.0,
+                                "saturated_fat_g": 2.0,
+                            },
+                            "food_compliance": {
+                                "fssai_license": "10012021000071",
+                                "veg_non_veg_mark": "veg",
+                            },
+                            "match_confidence": "high",
+                        }
+                    )
+                )
+            return _fake_chat_resp(
+                json_lib.dumps(
+                    {
+                        "product_name": {"value": "Amul Taaza Toned Milk", "confidence": "high"},
+                        "brand": {"value": "Amul", "confidence": "high"},
+                        "category": {"value": "food", "confidence": "high"},
+                        "mrp": {"value": "₹74.00", "confidence": "high"},
+                    }
+                )
+            )
+
+    json_lib = json
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", AmulDiscClient)
+
+    res = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[("files", ("amul_front.jpg", _make_jpeg_bytes(355, 260), "image/jpeg"))],
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ingredients"] == ["Pasteurized Toned Milk"]
+    assert body["nutrition_facts"]["fiber_g"] == 0.0
+    assert body["nutrition_facts"]["salt_g"] == 0.0
+    assert body["nutrition_facts"]["sodium_mg"] == 0.0
+    assert body["nutri_score"] in {"A", "B", "C", "D", "E"}
+    assert "Ingredients enriched via Indian product lookup" in body["extraction_notes"]
+    assert any("fiber = 0g" in note for note in body["score_assumptions"])
+
+
+def test_front_panel_cosmetic_scan_discovers_inci_and_omits_nutrition(
+    client, monkeypatch, tmp_path
+):
+    get_vision_cache().clear()
+    clear_web_lookup_cache()
+    get_name_search_cache().clear()
+    monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-loreal")
+    headers = _auth_headers(client, "loreal-front")
+
+    async def fake_search_web_snippets(queries, **kwargs):
+        return [
+            {
+                "title": "L'Oreal Paris Hyaluron Moisture Shampoo - Nykaa",
+                "url": "https://www.nykaa.com/loreal-hyaluron-moisture-shampoo",
+                "snippet": "INCI: Aqua, Sodium Laureth Sulfate, Sodium Hyaluronate, Salicylic Acid, Parfum. MRP Rs 349.",
+            }
+        ]
+
+    async def fake_enrich(snippets, **kwargs):
+        return snippets
+
+    monkeypatch.setattr("safescan_engines.web_lookup.search_web_snippets", fake_search_web_snippets)
+    monkeypatch.setattr("safescan_engines.web_lookup.enrich_snippets_with_full_pages", fake_enrich)
+
+    class LorealClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            sys_prompt = json["messages"][0]["content"]
+            user_prompt = json["messages"][1]["content"]
+            if "verbatim packaging label transcriber" in sys_prompt:
+                return _fake_chat_resp(
+                    '{"front_panel": "L\'Oreal Paris Hyaluron Moisture 72H Shampoo", '
+                    '"detected_product_type": "cosmetics", "image_quality_ok": true}'
+                )
+            if "Nykaa" in str(user_prompt):
+                return _fake_chat_resp(
+                    json_lib.dumps(
+                        {
+                            "product_type": "cosmetics",
+                            "product_name": "Hyaluron Moisture 72H Shampoo",
+                            "brand": "L'Oreal Paris",
+                            "category": "Shampoo",
+                            "ingredients": [
+                                "Aqua",
+                                "Sodium Laureth Sulfate",
+                                "Sodium Hyaluronate",
+                                "Salicylic Acid",
+                                "Parfum",
+                            ],
+                            "ingredients_raw": "Aqua, Sodium Laureth Sulfate, Sodium Hyaluronate, Salicylic Acid, Parfum",
+                            "active_ingredients": ["Sodium Hyaluronate", "Salicylic Acid"],
+                            "fragrance_and_allergens": ["Parfum"],
+                            "cosmetic_compliance": {
+                                "cdsco_license": "COS-123/2024",
+                                "mrp": "₹349.00",
+                                "net_quantity": "180 ml",
+                            },
+                            "match_confidence": "high",
+                        }
+                    )
+                )
+            return _fake_chat_resp(
+                json_lib.dumps(
+                    {
+                        "product_name": {"value": "Hyaluron Moisture 72H Shampoo", "confidence": "high"},
+                        "brand": {"value": "L'Oreal Paris", "confidence": "high"},
+                        "category": {"value": "cosmetic", "confidence": "high"},
+                    }
+                )
+            )
+
+    json_lib = json
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", LorealClient)
+
+    res = client.post(
+        "/api/v1/scan/upload",
+        headers=headers,
+        files=[("files", ("loreal_front.jpg", _make_jpeg_bytes(360, 260), "image/jpeg"))],
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["product_type"] == "cosmetics"
+    assert "Sodium Hyaluronate" in body["ingredients"]
+    assert body["ingredients_raw"] == "Aqua, Sodium Laureth Sulfate, Sodium Hyaluronate, Salicylic Acid, Parfum"
+    assert body["cdsco_license"] == "COS-123/2024"
+    assert body["legal_metrology"]["mrp"] == "₹349.00"
+    assert "Ingredients enriched via Indian product lookup" in body["extraction_notes"]
+    assert body["nutrition_per_100g"] is None
+    assert body["nutrition_facts"] == {}
+    assert body["nutri_score"] is None

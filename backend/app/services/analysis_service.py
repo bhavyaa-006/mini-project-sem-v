@@ -112,6 +112,7 @@ def _build_product_snapshot(
 def _build_extraction_snapshot(response: ProductAnalysisResponse) -> str:
     payload = {
         "ingredients_text": response.ingredients_text,
+        "ingredients_raw": response.ingredients_raw,
         "ingredients_list": response.ingredients_list,
         "nutrition_facts": response.nutrition_facts,
         "nutrition_per_serving": response.nutrition_per_serving,
@@ -493,11 +494,11 @@ def _coalesce_ocr_into_product(
 
     eff_structured = structured_extraction or getattr(precomputed_ai_fields, "_structured_extraction", None)
     vision = (
-        precomputed_ai_fields
-        if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+        product_extraction_to_vision_extraction(eff_structured)
+        if eff_structured is not None
         else (
-            product_extraction_to_vision_extraction(eff_structured)
-            if eff_structured is not None
+            precomputed_ai_fields
+            if isinstance(precomputed_ai_fields, VisionLabelExtraction)
             else None
         )
     )

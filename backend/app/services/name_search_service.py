@@ -1,5 +1,6 @@
 """Stage 8 LLM-grounded product search by name, with TTL caching, disambiguation & deduplication."""
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from app.services.product_service import get_or_fetch_product
 from safescan_engines.classifier import classify_product_type, to_internal_category
 from safescan_engines.data_sources.normalizer import is_indian_market_product
 from safescan_engines.extraction_schema import detect_domain_from_inputs
+from safescan_engines.health.ingredient_matcher import split_ingredients
 from safescan_engines.legal_metrology import prompts as prompts_module
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
@@ -33,7 +35,10 @@ from safescan_engines.schemas import ProductExtractionResult, SearchCandidate
 from safescan_engines.web_lookup import (
     NameSearchResolution,
     build_web_search_queries,
+    coalesce_web_extraction_into_product_extraction,
+    discover_missing_ingredients_async,
     enrich_snippets_with_full_pages,
+    ingredients_need_discovery,
     name_resolution_to_off_payload,
     resolve_product_by_name_with_llm,
     sanitize_snippet_text,
@@ -792,6 +797,65 @@ async def resolve_and_analyze_by_name(
             candidates=resolution.candidates,
             sources=resolution.sources,
         )
+
+    if resolution.extraction is not None:
+        ext = resolution.extraction
+        cur_ing = (
+            list(ext.ingredients.value or [])
+            if isinstance(ext.ingredients.value, list)
+            else (split_ingredients(ext.ingredients_raw) if ext.ingredients_raw else [])
+        )
+        target_name = ext.product_name.value or effective_query
+        target_cat = ext.category.value or norm_cat
+        if (
+            ingredients_need_discovery(cur_ing, product_name=target_name, category=target_cat)
+            and settings.has_llm_configured
+            and budget.calls_used < budget.max_calls
+        ):
+            try:
+                discovered_web = await asyncio.wait_for(
+                    discover_missing_ingredients_async(
+                        barcode=ext.barcode.value,
+                        brand=ext.brand.value,
+                        product_name=target_name,
+                        category_hint=target_cat,
+                        ocr_text=ocr_text,
+                        tavily_api_key=settings.TAVILY_API_KEY,
+                        serper_api_key=settings.SERPER_API_KEY,
+                        groq_api_key=settings.GROQ_API_KEY,
+                        groq_model=settings.GROQ_MODEL,
+                        groq_base_url=settings.GROQ_BASE_URL,
+                        cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                        cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                        cloudflare_model=settings.CLOUDFLARE_MODEL,
+                        cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                        budget=budget,
+                    ),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                discovered_web = None
+            except Exception:
+                discovered_web = None
+            if discovered_web is not None:
+                updated_ext, _, enriched_ing = coalesce_web_extraction_into_product_extraction(
+                    ext, discovered_web
+                )
+                if updated_ext is not ext:
+                    resolution = resolution.model_copy(
+                        update={
+                            "extraction": updated_ext,
+                            "sources": list(
+                                dict.fromkeys([*resolution.sources, *(discovered_web.sources or [])])
+                            ),
+                            "listed_price": resolution.listed_price or discovered_web.mrp,
+                        }
+                    )
+                    if (
+                        enriched_ing
+                        and "Ingredients enriched via Indian product lookup" not in extra_notes
+                    ):
+                        extra_notes.append("Ingredients enriched via Indian product lookup")
 
     stored_product = _upsert_deduplicated_web_product(
         db,

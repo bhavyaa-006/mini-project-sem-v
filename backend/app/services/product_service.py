@@ -21,6 +21,7 @@ from safescan_engines.data_sources.normalizer import normalize_nutrition_units
 from safescan_engines.health.ingredient_matcher import split_ingredients
 from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
 from safescan_engines.web_lookup import (
+    ingredients_need_discovery,
     lookup_product_on_web_async,
     web_extraction_to_off_payload,
 )
@@ -164,13 +165,15 @@ def needs_web_enrichment(
 
     raw_ing_list = record.get("ingredients")
     ing_text = _non_empty_text(record, "ingredients_text", "ingredients_text_en")
-    has_ingredients = (
-        isinstance(raw_ing_list, list) and len(raw_ing_list) > 0
-    ) or len(split_ingredients(ing_text)) > 0
-    if not has_ingredients:
+    ing_tokens = (
+        [str(item).strip() for item in raw_ing_list if str(item).strip()]
+        if isinstance(raw_ing_list, list) and raw_ing_list
+        else split_ingredients(ing_text)
+    )
+    resolved_type = normalize_product_type(product_type) or classify_product_type(record)
+    if ingredients_need_discovery(ing_tokens, product_name=name, category=resolved_type):
         return True
 
-    resolved_type = normalize_product_type(product_type) or classify_product_type(record)
     if resolved_type == "food":
         nutriments = record.get("nutriments") or record.get("nutrition_per_100g") or {}
         normalized_macros = (
@@ -297,7 +300,17 @@ async def _enrich_with_web_search(
         return None
     if extraction is None:
         return None
-    return web_extraction_to_off_payload(extraction, barcode=barcode)
+    payload = web_extraction_to_off_payload(extraction, barcode=barcode)
+    if payload.get("ingredients_text"):
+        seed_ing_text = _non_empty_text(seed, "ingredients_text", "ingredients_text_en") if seed else ""
+        seed_tokens = split_ingredients(seed_ing_text) if seed_ing_text else []
+        seed_name = _non_empty_text(seed, "product_name", "product_name_en", "name") if seed else ""
+        if ingredients_need_discovery(seed_tokens, product_name=seed_name, category=category_hint):
+            notes = list(payload.get("_safescan_extraction_notes") or [])
+            if "Ingredients enriched via Indian product lookup" not in notes:
+                notes.append("Ingredients enriched via Indian product lookup")
+            payload["_safescan_extraction_notes"] = notes
+    return payload
 
 
 async def get_or_fetch_product(

@@ -36,7 +36,7 @@ from safescan_engines.extraction_schema import (
     parse_domain_extraction_dict,
     select_domain_prompt_and_schema,
 )
-from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens
+from safescan_engines.health.ingredient_matcher import filter_ingredient_tokens, split_ingredients
 from safescan_engines.data_sources.normalizer import (
     is_indian_market_product,
     normalize_nutrition_units,
@@ -1085,6 +1085,7 @@ async def extract_web_product_with_llm(
     fallback_timeout_seconds: float = _LLM_WEB_TIMEOUT_SECONDS,
     max_retries: int = 1,
     backoff_base_seconds: float = 0.5,
+    budget: Optional[ScanCallBudget] = None,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
     base_url: Optional[str] = None,
@@ -1144,6 +1145,7 @@ async def extract_web_product_with_llm(
             user_payload=user_payload,
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
+            budget=budget,
         )
 
     parsed: Optional[WebProductExtraction] = None
@@ -1166,6 +1168,7 @@ async def extract_web_product_with_llm(
             repair_validator=lambda obj: _parse_web_domain_or_legacy(
                 obj, domain=domain, fallback_urls=snippet_urls
             ),
+            budget=budget,
             http_client_cls=httpx.AsyncClient,
         )
         parsed = res.parsed
@@ -1189,6 +1192,7 @@ async def extract_web_product_with_llm(
             repair_validator=lambda obj: _parse_web_domain_or_legacy(
                 obj, domain=flipped_domain, fallback_urls=snippet_urls
             ),
+            budget=budget,
             http_client_cls=httpx.AsyncClient,
         )
         if res_flip.parsed is not None:
@@ -1480,6 +1484,370 @@ async def lookup_product_on_web_async(
         if use_cache and cache_key is not None:
             _WEB_LOOKUP_CACHE.set(cache_key, extraction)
     return extraction
+
+
+_SINGLE_INGREDIENT_RE = re.compile(
+    r"\b(?:"
+    r"toned\s+milk|double\s+toned\s+milk|full\s+cream\s+milk|skimmed\s+milk|pasteuri[sz]ed.*milk|cow\s+milk|buffalo\s+milk|"
+    r"curd|dahi|paneer|ghee|clarified\s+butter|honey|sugar|jaggery|gur|gud|"
+    r"water|mineral\s+water|drinking\s+water|tea\s+leaves|coffee|rolled\s+oats|"
+    r"roasted\s+peanuts|peanuts|almonds|cashews|olive\s+oil|mustard\s+oil|sunflower\s+oil|"
+    r"coconut\s+oil|groundnut\s+oil|rice\s+bran\s+oil|atta|whole\s+wheat\s+flour|salt|eggs?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def ingredients_need_discovery(
+    ingredients: Optional[Sequence[str]],
+    *,
+    product_name: Optional[str] = None,
+    category: Optional[str] = None,
+) -> bool:
+    """Return True if ingredients are missing or suspiciously truncated (<=1 item on multi-ingredient goods)."""
+    items = [str(item).strip() for item in (ingredients or ()) if str(item).strip()]
+    if not items:
+        return True
+    if len(items) > 1:
+        return False
+    # Single-ingredient item: allow genuine pure single-ingredient foods, trigger for packaged multi-ingredient goods.
+    norm_cat = normalize_product_type(category)
+    if norm_cat == "cosmetics":
+        return True
+    blob = f"{product_name or ''} {items[0]}".strip()
+    if _SINGLE_INGREDIENT_RE.search(blob):
+        return False
+    return True
+
+
+def build_ingredient_discovery_query(
+    *,
+    brand: Optional[str] = None,
+    product_name: Optional[str] = None,
+    barcode: Optional[str] = None,
+    domain: Optional[str] = None,
+    category_hint: Optional[str] = None,
+) -> str:
+    """Build India-targeted ingredient & specification search query for missing/truncated ingredients."""
+    clean_brand = (brand or "").strip()
+    clean_name = (product_name or "").strip()
+    if clean_name.casefold() in {"unknown", "unknown product", "unidentified", "null", "none"}:
+        clean_name = ""
+    clean_code = (barcode or "").strip()
+
+    parts: list[str] = []
+    if clean_brand and (not clean_name or clean_brand.casefold() not in clean_name.casefold()):
+        parts.append(clean_brand)
+    if clean_name:
+        parts.append(clean_name)
+    if clean_code:
+        parts.append(clean_code)
+    if not parts:
+        return ""
+
+    resolved_domain = (
+        normalize_product_type(domain)
+        or normalize_product_type(category_hint)
+        or detect_domain_from_inputs(
+            category_hint=category_hint,
+            brand=clean_brand,
+            product_name=clean_name,
+        )
+    )
+    base = " ".join(parts)
+    if resolved_domain == "cosmetics":
+        return f"{base} India INCI ingredients composition"
+    return f"{base} India ingredients nutrition facts fssai"
+
+
+async def discover_missing_ingredients_async(
+    *,
+    barcode: Optional[str] = None,
+    brand: Optional[str] = None,
+    product_name: Optional[str] = None,
+    category_hint: Optional[str] = None,
+    catalog_context: Optional[Mapping[str, Any]] = None,
+    ocr_text: Optional[str] = None,
+    tavily_api_key: Optional[str] = None,
+    serper_api_key: Optional[str] = None,
+    groq_api_key: Optional[str] = None,
+    groq_model: Optional[str] = None,
+    groq_base_url: Optional[str] = None,
+    cloudflare_account_id: Optional[str] = None,
+    cloudflare_api_token: Optional[str] = None,
+    cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
+    cloudflare_base_url: Optional[str] = None,
+    budget: Optional[ScanCallBudget] = None,
+    use_cache: bool = True,
+) -> Optional[WebProductExtraction]:
+    """Run India-targeted web + domain-LLM lookup to discover missing/truncated ingredients & metadata."""
+    targets = build_provider_targets(
+        groq_api_key=groq_api_key,
+        groq_base_url=groq_base_url or DEFAULT_GROQ_BASE_URL,
+        groq_model=groq_model or DEFAULT_GROQ_MODEL,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+    )
+    if not targets:
+        return None
+
+    pre_domain = detect_domain_from_inputs(
+        category_hint=category_hint,
+        brand=brand,
+        product_name=product_name,
+        raw_text=ocr_text,
+        catalog_records=([catalog_context] if catalog_context else None),
+    )
+    cache_key: Optional[tuple[str, ...]] = None
+    if use_cache:
+        cache_key = (
+            "ing_discovery",
+            _norm_cache_token(barcode),
+            _norm_cache_token(brand),
+            _norm_cache_token(product_name),
+            _norm_cache_token(pre_domain or category_hint),
+            targets[0].namespace,
+        )
+        cached_ext = _WEB_LOOKUP_CACHE.get(cache_key)
+        if cached_ext is not None:
+            logger.info("[SEARCH] step=ingredient_discovery_cache_hit key=%s", cache_key[3] or cache_key[1])
+            return cached_ext
+
+    query = build_ingredient_discovery_query(
+        brand=brand,
+        product_name=product_name,
+        barcode=barcode,
+        domain=pre_domain,
+        category_hint=category_hint,
+    )
+    if not query:
+        return None
+
+    t_web_start = time.perf_counter()
+    snippets = await search_web_snippets(
+        [query],
+        tavily_api_key=tavily_api_key,
+        serper_api_key=serper_api_key,
+        max_results=4,
+        max_tavily_queries=1,
+    )
+    if not snippets:
+        return None
+
+    enriched_snippets = await enrich_snippets_with_full_pages(
+        snippets,
+        max_pages=_MAX_PAGES_TO_FETCH,
+        timeout_seconds=_PAGE_FETCH_TIMEOUT_SECONDS,
+        max_chars=_MAX_PAGE_BODY_CHARS,
+    )
+    web_search_ms = round((time.perf_counter() - t_web_start) * 1000, 1)
+
+    t_llm_start = time.perf_counter()
+    extraction = await extract_web_product_with_llm(
+        barcode=barcode,
+        brand=brand,
+        product_name=product_name,
+        category_hint=category_hint or pre_domain,
+        catalog_context=catalog_context,
+        ocr_text=ocr_text,
+        snippets=enriched_snippets,
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        groq_base_url=groq_base_url,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
+        cloudflare_model=cloudflare_model,
+        cloudflare_base_url=cloudflare_base_url,
+        budget=budget,
+    )
+    llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
+    logger.info(
+        "[TIMING] pipeline=ingredient_discovery product=%s web_search_ms=%.1f llm_ms=%.1f",
+        product_name or barcode or "-",
+        web_search_ms,
+        llm_ms,
+    )
+    if extraction is not None:
+        if "Ingredients enriched via Indian product lookup" not in extraction.extraction_notes:
+            extraction = extraction.model_copy(
+                update={
+                    "extraction_notes": [
+                        *extraction.extraction_notes,
+                        "Ingredients enriched via Indian product lookup",
+                    ]
+                }
+            )
+        if use_cache and cache_key is not None:
+            _WEB_LOOKUP_CACHE.set(cache_key, extraction)
+    return extraction
+
+
+def _brands_compatible(label_brand: Optional[str], web_brand: Optional[str]) -> bool:
+    norm_a = " ".join((label_brand or "").casefold().split())
+    norm_b = " ".join((web_brand or "").casefold().split())
+    if not norm_a or not norm_b:
+        return True
+    if norm_a in norm_b or norm_b in norm_a:
+        return True
+    tokens_a = {tok for tok in norm_a.split() if len(tok) > 1}
+    tokens_b = {tok for tok in norm_b.split() if len(tok) > 1}
+    return bool(tokens_a and tokens_b and (tokens_a & tokens_b))
+
+
+def _coerce_ingredients_list(raw_val: Any) -> list[str]:
+    if isinstance(raw_val, list):
+        return [str(item).strip() for item in raw_val if str(item).strip()]
+    if isinstance(raw_val, str) and raw_val.strip():
+        return split_ingredients(raw_val)
+    return []
+
+
+def coalesce_web_extraction_into_product_extraction(
+    extraction: ProductExtractionResult,
+    web_ext: Optional[WebProductExtraction],
+    *,
+    skip_if_truthy: Optional[Mapping[str, Any]] = None,
+) -> tuple[ProductExtractionResult, dict[str, dict[str, Any]], bool]:
+    """Non-destructively coalesce Indian web/LLM discovery into ProductExtractionResult."""
+    if web_ext is None or not _brands_compatible(extraction.brand.value, web_ext.brand):
+        return extraction, {}, False
+
+    updates: dict[str, Any] = {}
+    provenance: dict[str, dict[str, Any]] = {}
+    source_url = (
+        web_ext.sources[0]
+        if web_ext.sources
+        else (web_ext.source_urls[0] if web_ext.source_urls else None)
+    )
+    confidence: ConfidenceLevel = (
+        web_ext.match_confidence
+        if web_ext.match_confidence in {"high", "medium", "low"}
+        else "medium"
+    )
+    guarded = skip_if_truthy or {}
+
+    def _set_if_missing(field_name: str, web_val: Any, *, guard_existing: bool = False) -> None:
+        if web_val is None or web_val == [] or web_val == {}:
+            return
+        current = getattr(extraction, field_name)
+        cur_val = getattr(current, "value", None)
+        if cur_val is not None and cur_val != [] and cur_val != {}:
+            return
+        if guard_existing and guarded.get(field_name):
+            return
+        updates[field_name] = ExtractedField(
+            value=web_val,
+            confidence=confidence,
+            source="web_search",
+            source_url=source_url,
+        )
+        provenance[field_name] = {
+            "source": "web_search",
+            "confidence": confidence,
+            "source_url": source_url,
+        }
+
+    web_cat_raw = web_ext.category or web_ext.product_type
+    web_cat = (
+        "cosmetic"
+        if isinstance(web_cat_raw, str) and "cosmetic" in web_cat_raw.casefold()
+        else ("food" if isinstance(web_cat_raw, str) and "food" in web_cat_raw.casefold() else None)
+    )
+    _set_if_missing("category", web_cat)
+    effective_cat = extraction.category.value or web_cat or "food"
+    is_cosmetic = effective_cat == "cosmetic"
+
+    _set_if_missing("brand", web_ext.brand)
+    _set_if_missing("product_name", web_ext.product_name)
+    _set_if_missing("sub_category", web_ext.sub_category)
+    _set_if_missing("net_quantity", web_ext.net_quantity, guard_existing=True)
+    _set_if_missing("mrp", web_ext.mrp, guard_existing=True)
+    _set_if_missing("manufacturer_name", web_ext.manufacturer_name, guard_existing=True)
+
+    current_ing = _coerce_ingredients_list(extraction.ingredients.value)
+    web_ing = list(web_ext.ingredients or [])
+    enriched_ingredients = False
+    if web_ing and (not current_ing or (len(current_ing) <= 1 and len(web_ing) > len(current_ing))):
+        updates["ingredients"] = ExtractedField(
+            value=web_ing,
+            confidence=confidence,
+            source="web_search",
+            source_url=source_url,
+        )
+        provenance["ingredients"] = {
+            "source": "web_search",
+            "confidence": confidence,
+            "source_url": source_url,
+        }
+        enriched_ingredients = True
+        if web_ext.ingredients_raw:
+            updates["ingredients_raw"] = web_ext.ingredients_raw
+    elif not extraction.ingredients_raw and web_ext.ingredients_raw:
+        updates["ingredients_raw"] = web_ext.ingredients_raw
+
+    if is_cosmetic:
+        _set_if_missing("active_ingredients", web_ext.active_ingredients)
+        _set_if_missing("fragrance_and_allergens", web_ext.fragrance_and_allergens)
+        _set_if_missing("skin_or_hair_type", web_ext.skin_or_hair_type)
+        _set_if_missing("spf_or_pa_rating", web_ext.spf_or_pa_rating)
+        _set_if_missing("cdsco_license_number", web_ext.cdsco_license, guard_existing=True)
+        _set_if_missing("pao_months", web_ext.pao_months, guard_existing=True)
+        _set_if_missing("directions_for_use", web_ext.directions_for_use)
+        _set_if_missing("warnings", web_ext.warnings_and_precautions)
+    else:
+        web_nutr = dict(web_ext.nutrition_per_100g or {})
+        if web_nutr:
+            cur_nutr = (
+                dict(extraction.nutrition_per_100g.value)
+                if isinstance(extraction.nutrition_per_100g.value, dict)
+                else {}
+            )
+            merged_nutr = {**web_nutr, **cur_nutr}
+            if merged_nutr != cur_nutr:
+                updates["nutrition_per_100g"] = ExtractedField(
+                    value=merged_nutr,
+                    confidence=confidence,
+                    source="web_search" if not cur_nutr else (extraction.nutrition_per_100g.source or "web_search"),
+                    source_url=source_url,
+                )
+                if not cur_nutr:
+                    provenance["nutrition_per_100g"] = {
+                        "source": "web_search",
+                        "confidence": confidence,
+                        "source_url": source_url,
+                    }
+        _set_if_missing("serving_size", web_ext.serving_size)
+        _set_if_missing("servings_per_pack", web_ext.servings_per_pack)
+        _set_if_missing("allergens", web_ext.allergens)
+        _set_if_missing("fssai_license_number", web_ext.fssai_license, guard_existing=True)
+        _set_if_missing("veg_non_veg_mark", web_ext.veg_non_veg_mark, guard_existing=True)
+        _set_if_missing("warnings", web_ext.warnings_and_precautions)
+
+    if web_ext.food_compliance and not extraction.food_compliance and not is_cosmetic:
+        updates["food_compliance"] = web_ext.food_compliance
+    if web_ext.cosmetic_compliance and not extraction.cosmetic_compliance and is_cosmetic:
+        updates["cosmetic_compliance"] = web_ext.cosmetic_compliance
+
+    notes = list(extraction.extraction_notes)
+    for note in web_ext.extraction_notes or []:
+        if note and note not in notes:
+            notes.append(note)
+    if enriched_ingredients and "Ingredients enriched via Indian product lookup" not in notes:
+        notes.append("Ingredients enriched via Indian product lookup")
+    if notes != extraction.extraction_notes:
+        updates["extraction_notes"] = notes
+
+    web_assumptions = list(web_ext.score_assumptions or [])
+    if web_assumptions:
+        merged_assumptions = list(dict.fromkeys([*extraction.score_assumptions, *web_assumptions]))
+        if merged_assumptions != extraction.score_assumptions:
+            updates["score_assumptions"] = merged_assumptions
+
+    if not updates:
+        return extraction, {}, False
+    return extraction.model_copy(update=updates), provenance, enriched_ingredients
 
 
 class NameSearchResolution(BaseModel):

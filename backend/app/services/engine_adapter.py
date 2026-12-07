@@ -3055,6 +3055,13 @@ def _apply_structured_extraction_fields(
         resolved_ings = [str(item).strip() for item in effective_structured.ingredients.value if str(item).strip()]
     if not resolved_ings and response.ingredients_text:
         resolved_ings = split_ingredients(response.ingredients_text)
+    resolved_ingredients_raw = (
+        (effective_structured.ingredients_raw if effective_structured is not None else None)
+        or _off_text(product.off_data if product is not None else None, "_safescan_ingredients_raw")
+        or response.ingredients_raw
+        or response.ingredients_text
+        or (", ".join(resolved_ings) if resolved_ings else None)
+    )
 
     base_updates: dict[str, Any] = {
         "name": resolved_top_name,
@@ -3064,6 +3071,7 @@ def _apply_structured_extraction_fields(
         "product_type": resolved_top_type,
         "ingredients_list": resolved_ings,
         "ingredients": resolved_ings,
+        "ingredients_raw": resolved_ingredients_raw,
         "ingredients_text": response.ingredients_text or (", ".join(resolved_ings) if resolved_ings else None),
         "barcode": response.barcode or (effective_structured.barcode.value if effective_structured else None),
         "sub_category": (
@@ -3303,11 +3311,11 @@ class EngineAdapter:
             evidence_text
         )
         vision = (
-            precomputed_ai_fields
-            if isinstance(precomputed_ai_fields, VisionLabelExtraction)
+            product_extraction_to_vision_extraction(structured_extraction)
+            if structured_extraction is not None
             else (
-                product_extraction_to_vision_extraction(structured_extraction)
-                if structured_extraction is not None
+                precomputed_ai_fields
+                if isinstance(precomputed_ai_fields, VisionLabelExtraction)
                 else None
             )
         )

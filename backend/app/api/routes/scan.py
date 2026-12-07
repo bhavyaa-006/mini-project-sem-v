@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from safescan_engines.health.ingredient_matcher import split_ingredients
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import (
     is_valid_gs1_checksum,
@@ -23,6 +24,12 @@ from safescan_engines.schemas import (
     ExtractionConflict,
     ProductExtractionResult,
     SearchCandidate,
+)
+from safescan_engines.web_lookup import (
+    _coerce_ingredients_list,
+    coalesce_web_extraction_into_product_extraction,
+    discover_missing_ingredients_async,
+    ingredients_need_discovery,
 )
 from app.api.deps import get_db, get_current_user
 from app.core.config import settings
@@ -981,6 +988,97 @@ async def scan_label(
             }
         )
 
+    known_ingredients = _coerce_ingredients_list(
+        merged_structured.ingredients.value if merged_structured is not None else None
+    )
+    if not known_ingredients and enriched_product is not None and getattr(enriched_product, "ingredients_text", None):
+        known_ingredients = split_ingredients(enriched_product.ingredients_text)
+    if not known_ingredients and isinstance(precomputed_ai_fields, dict):
+        known_ingredients = _coerce_ingredients_list(
+            precomputed_ai_fields.get("ingredients") or precomputed_ai_fields.get("ingredients_text")
+        )
+    known_brand = (
+        (merged_structured.brand.value if merged_structured is not None else None)
+        or (getattr(enriched_product, "brand", None) if enriched_product is not None else None)
+    )
+    known_name = (
+        (merged_structured.product_name.value if merged_structured is not None else None)
+        or clean_product_hint
+        or (getattr(enriched_product, "name", None) if enriched_product is not None else None)
+    )
+    known_cat = (
+        (merged_structured.category.value if merged_structured is not None else None)
+        or category
+        or (getattr(enriched_product, "category", None) if enriched_product is not None else None)
+    )
+    discovered_listed_price: Optional[str] = None
+    if (
+        ingredients_need_discovery(
+            known_ingredients,
+            product_name=known_name,
+            category=known_cat,
+        )
+        and (known_name or candidate_barcode)
+        and settings.has_llm_configured
+        and llm_budget.calls_used < llm_budget.max_calls
+    ):
+        try:
+            discovered_web = await asyncio.wait_for(
+                discover_missing_ingredients_async(
+                    barcode=candidate_barcode,
+                    brand=known_brand,
+                    product_name=known_name,
+                    category_hint=known_cat,
+                    ocr_text=ocr_text,
+                    tavily_api_key=settings.TAVILY_API_KEY,
+                    serper_api_key=settings.SERPER_API_KEY,
+                    groq_api_key=settings.GROQ_API_KEY,
+                    groq_model=settings.GROQ_MODEL,
+                    groq_base_url=settings.GROQ_BASE_URL,
+                    cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                    cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                    cloudflare_model=settings.CLOUDFLARE_MODEL,
+                    cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                    budget=llm_budget,
+                ),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            logger.info("[SCAN] step=ingredient_discovery status=timeout")
+            discovered_web = None
+        except Exception as exc:
+            logger.info(
+                "[SCAN] step=ingredient_discovery status=failed error_class=%s",
+                type(exc).__name__,
+            )
+            discovered_web = None
+        if discovered_web is not None:
+            if merged_structured is None:
+                merged_structured = ProductExtractionResult(
+                    brand=ExtractedField(value=known_brand, confidence="medium", source="session_hint")
+                    if known_brand
+                    else ExtractedField(),
+                    product_name=ExtractedField(value=known_name, confidence="medium", source="session_hint")
+                    if known_name
+                    else ExtractedField(),
+                    barcode=ExtractedField(value=candidate_barcode, confidence="high", source="session_hint")
+                    if candidate_barcode
+                    else ExtractedField(),
+                )
+            merged_structured, disc_prov, _ = coalesce_web_extraction_into_product_extraction(
+                merged_structured,
+                discovered_web,
+                skip_if_truthy=precomputed_ai_fields if isinstance(precomputed_ai_fields, dict) else None,
+            )
+            if disc_prov:
+                field_provenance = {**field_provenance, **disc_prov}
+                enrichment_status = "applied"
+                enrichment_sources = list(
+                    dict.fromkeys([*enrichment_sources, *(discovered_web.sources or [])])
+                )
+            if discovered_web.mrp:
+                discovered_listed_price = discovered_web.mrp
+
     timings: dict[str, float] = {"ai_ms": vision_ms, "db_ms": 0.0}
     response = await asyncio.to_thread(
         _merge_or_create_scan_analysis,
@@ -1078,6 +1176,10 @@ async def scan_label(
         and _web_identity_matches(merged_structured, web_resolution)
     ):
         response.listed_price = web_resolution.listed_price
+        response.listed_price_label = "listed price (unverified)"
+        response.is_unverified_web_data = True
+    elif discovered_listed_price and not response.listed_price:
+        response.listed_price = discovered_listed_price
         response.listed_price_label = "listed price (unverified)"
         response.is_unverified_web_data = True
 

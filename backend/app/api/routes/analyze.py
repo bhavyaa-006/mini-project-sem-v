@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 
@@ -7,15 +8,21 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from safescan_engines.classifier import classify_product_type, to_internal_category
+from safescan_engines.health.ingredient_matcher import split_ingredients
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
+from safescan_engines.web_lookup import (
+    discover_missing_ingredients_async,
+    ingredients_need_discovery,
+    web_extraction_to_off_payload,
+)
 from app.api.deps import get_db, get_current_user
 from app.core.config import settings
 from app.core.rate_limit import name_search_user_limiter
 from app.schemas.analysis import ProductAnalysisResponse
 from app.schemas.scan import AnalyzeRequest
 from app.services.name_search_service import resolve_and_analyze_by_name
-from app.services.off_client import normalize_category_value
-from app.services.product_service import get_or_fetch_product
+from app.services.off_client import merge_product_data, normalize_category_value
+from app.services.product_service import _apply_food_defaults_to_off_record, get_or_fetch_product
 from app.services.analysis_service import (
     get_latest_product_analysis,
     persist_analysis,
@@ -109,6 +116,81 @@ async def analyze(
         await asyncio.to_thread(_flush_inline_product)
     else:
         raise HTTPException(status_code=422, detail="Provide barcode or product_name")
+
+    if (
+        ingredients_need_discovery(
+            split_ingredients(product.ingredients_text),
+            product_name=product.name,
+            category=product.category,
+        )
+        and ((product.name and product.name != "Unknown Product") or product.barcode)
+        and settings.has_llm_configured
+    ):
+        try:
+            discovered_web = await asyncio.wait_for(
+                discover_missing_ingredients_async(
+                    barcode=product.barcode,
+                    brand=product.brand,
+                    product_name=None if product.name == "Unknown Product" else product.name,
+                    category_hint=requested_category if requested_category != "auto" else product.category,
+                    ocr_text=payload.ocr_text,
+                    tavily_api_key=settings.TAVILY_API_KEY,
+                    serper_api_key=settings.SERPER_API_KEY,
+                    groq_api_key=settings.GROQ_API_KEY,
+                    groq_model=settings.GROQ_MODEL,
+                    groq_base_url=settings.GROQ_BASE_URL,
+                    cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
+                    cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
+                    cloudflare_model=settings.CLOUDFLARE_MODEL,
+                    cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                ),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            discovered_web = None
+        except Exception:
+            discovered_web = None
+        if discovered_web is not None:
+            existing_off: dict = {}
+            if product.off_data:
+                try:
+                    loaded = json.loads(product.off_data)
+                    if isinstance(loaded, dict):
+                        existing_off = loaded
+                except (TypeError, ValueError):
+                    existing_off = {}
+            seed_off = {
+                **existing_off,
+                **({"product_name": product.name} if product.name and product.name != "Unknown Product" else {}),
+                **({"brands": product.brand} if product.brand else {}),
+                **({"category": product.category} if product.category else {}),
+                **({"ingredients_text": product.ingredients_text} if product.ingredients_text else {}),
+            }
+            disc_payload = web_extraction_to_off_payload(discovered_web, barcode=product.barcode)
+            notes = list(disc_payload.get("_safescan_extraction_notes") or [])
+            if disc_payload.get("ingredients_text") and "Ingredients enriched via Indian product lookup" not in notes:
+                notes.append("Ingredients enriched via Indian product lookup")
+            if notes:
+                disc_payload["_safescan_extraction_notes"] = notes
+            merged_off = merge_product_data(seed_off, disc_payload)
+            merged_off = _apply_food_defaults_to_off_record(
+                merged_off,
+                category_hint=requested_category,
+            )
+
+            def _save_enriched_product() -> None:
+                if merged_off.get("ingredients_text") and not (product.ingredients_text and len(split_ingredients(product.ingredients_text)) > 1):
+                    product.ingredients_text = str(merged_off["ingredients_text"])
+                if not product.brand and merged_off.get("brands"):
+                    product.brand = str(merged_off["brands"])
+                if (not product.name or product.name == "Unknown Product") and merged_off.get("product_name"):
+                    product.name = str(merged_off["product_name"])
+                product.off_data = json.dumps(merged_off)
+                product._off_data_refreshed = True
+                db.add(product)
+                db.flush()
+
+            await asyncio.to_thread(_save_enriched_product)
 
     timings: dict[str, float] = {"ai_ms": 0.0, "db_ms": 0.0}
     if not payload.ocr_text and not getattr(product, "_off_data_refreshed", False):
