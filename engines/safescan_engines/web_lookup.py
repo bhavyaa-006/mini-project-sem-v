@@ -1,4 +1,4 @@
-"""Tier 2 open-web product search (Tavily -> Serper -> ddgs) and grounded OpenRouter extraction."""
+"""Tier 2 open-web product search and grounded Gemini extraction."""
 
 import asyncio
 from collections import OrderedDict
@@ -65,12 +65,12 @@ from safescan_engines.schemas import (
 
 logger = logging.getLogger(__name__)
 
-_SEARCH_TIMEOUT_SECONDS = 4.0
+_SEARCH_TIMEOUT_SECONDS = 4.5
 _PAGE_FETCH_TIMEOUT_SECONDS = 2.5
 _LLM_WEB_TIMEOUT_SECONDS = 8.0
 _MAX_SNIPPETS_FOR_LLM = 4
 _MAX_SNIPPET_TITLE_CHARS = 160
-_MAX_SNIPPET_BODY_CHARS = 500
+_MAX_SNIPPET_BODY_CHARS = 400
 _MAX_PAGE_BODY_CHARS = 12000
 _MAX_PAGE_WINDOW_CHARS = 1800
 _MAX_TOTAL_LLM_CONTEXT_CHARS = 4500
@@ -750,7 +750,7 @@ async def _search_tavily(
     max_results: int = 4,
     include_raw_content: Any = "markdown",
 ) -> list[dict[str, str]]:
-    capped_results = max(1, min(int(max_results), 4))
+    capped_results = max(1, min(int(max_results), 3))
     payload = {
         "api_key": api_key.strip(),
         "query": query,
@@ -1160,6 +1160,7 @@ async def extract_web_product_with_llm(
     category_hint: Optional[str] = None,
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -1176,20 +1177,11 @@ async def extract_web_product_with_llm(
     model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
-    """Extract and confidence-check product data from top web snippets via domain-aware Groq -> Cloudflare router."""
+    """Extract and confidence-check product data from compact web snippets via Gemini."""
     if not snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
         return None
-    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
     targets = build_provider_targets(
-        groq_api_key=effective_groq_key,
-        groq_base_url=groq_base_url or base_url or DEFAULT_GROQ_BASE_URL,
-        groq_model=groq_model or model or DEFAULT_GROQ_MODEL,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
-        primary_timeout_seconds=primary_timeout_seconds,
-        fallback_timeout_seconds=fallback_timeout_seconds,
+        gemini_api_key=gemini_api_key,
     )
     if not targets:
         return None
@@ -1197,7 +1189,7 @@ async def extract_web_product_with_llm(
     safe_snippets = sanitize_web_snippets(
         snippets,
         max_snippets=4,
-        max_body_chars=_MAX_PAGE_WINDOW_CHARS,
+        max_body_chars=400,
         max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
     )
     if not safe_snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
@@ -1625,6 +1617,7 @@ async def lookup_product_on_web_async(
     category_hint: Optional[str] = None,
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
@@ -1641,17 +1634,9 @@ async def lookup_product_on_web_async(
     diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Search the open web and extract grounded product metadata with strict confidence checks."""
-    effective_groq_key = groq_api_key if groq_api_key is not None else openrouter_api_key
-    effective_groq_model = groq_model or openrouter_model or DEFAULT_GROQ_MODEL
-    effective_groq_base = groq_base_url or openrouter_base_url or DEFAULT_GROQ_BASE_URL
+    effective_gemini_key = gemini_api_key
     targets = build_provider_targets(
-        groq_api_key=effective_groq_key,
-        groq_base_url=effective_groq_base,
-        groq_model=effective_groq_model,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
+        gemini_api_key=effective_gemini_key,
     )
     if not targets:
         return None
@@ -1714,13 +1699,7 @@ async def lookup_product_on_web_async(
         catalog_context=catalog_context,
         ocr_text=ocr_text,
         snippets=enriched_snippets,
-        groq_api_key=effective_groq_key,
-        groq_model=effective_groq_model,
-        groq_base_url=effective_groq_base,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
+        gemini_api_key=effective_gemini_key,
     )
     llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
     logger.info(
@@ -1823,6 +1802,7 @@ async def discover_missing_ingredients_async(
     category_hint: Optional[str] = None,
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
@@ -1837,15 +1817,7 @@ async def discover_missing_ingredients_async(
     diagnostics: Optional[dict[str, Any]] = None,
 ) -> Optional[WebProductExtraction]:
     """Run India-targeted web + domain-LLM lookup to discover missing/truncated ingredients & metadata."""
-    targets = build_provider_targets(
-        groq_api_key=groq_api_key,
-        groq_base_url=groq_base_url or DEFAULT_GROQ_BASE_URL,
-        groq_model=groq_model or DEFAULT_GROQ_MODEL,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
-    )
+    targets = build_provider_targets(gemini_api_key=gemini_api_key)
     if not targets:
         return None
 
@@ -1910,13 +1882,7 @@ async def discover_missing_ingredients_async(
         catalog_context=catalog_context,
         ocr_text=ocr_text,
         snippets=enriched_snippets,
-        groq_api_key=groq_api_key,
-        groq_model=groq_model,
-        groq_base_url=groq_base_url,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
+        gemini_api_key=gemini_api_key,
         budget=budget,
     )
     llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 1)
@@ -2539,6 +2505,7 @@ async def resolve_product_by_name_with_llm(
     category_hint: Optional[str],
     catalog_records: list[dict[str, Any]],
     web_snippets: Sequence[Mapping[str, Any]],
+    gemini_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -2559,7 +2526,7 @@ async def resolve_product_by_name_with_llm(
     require_provider_params: bool = False,
     use_cache: bool = False,
 ) -> Optional[NameSearchResolution]:
-    """Resolve and structure retrieved catalog/web data into NameSearchResolution via Groq -> Cloudflare."""
+    """Resolve and structure retrieved catalog/web data into NameSearchResolution via Gemini."""
     del require_provider_params
     compact_catalog = list(catalog_records or [])
     while compact_catalog and len(json.dumps(compact_catalog, ensure_ascii=False)) > 2000:
@@ -2569,25 +2536,14 @@ async def resolve_product_by_name_with_llm(
     safe_snippets = sanitize_web_snippets(
         web_snippets,
         max_snippets=4,
-        max_body_chars=_MAX_PAGE_WINDOW_CHARS,
+        max_body_chars=400,
         max_total_chars=snippet_budget,
     )
     if not compact_catalog and not safe_snippets:
         return NameSearchResolution(resolution_status="not_found", match_confidence="low")
 
-    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
-    effective_groq_model = groq_model or primary_model or DEFAULT_GROQ_MODEL
     targets = build_provider_targets(
-        groq_api_key=effective_groq_key,
-        groq_base_url=groq_base_url or base_url or DEFAULT_GROQ_BASE_URL,
-        groq_model=effective_groq_model,
-        cloudflare_account_id=cloudflare_account_id,
-        cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model,
-        cloudflare_base_url=cloudflare_base_url,
-        primary_timeout_seconds=primary_timeout_seconds,
-        fallback_timeout_seconds=fallback_timeout_seconds,
-        fallback_model=fallback_model,
+        gemini_api_key=gemini_api_key,
     )
     if not targets:
         return None

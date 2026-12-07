@@ -36,6 +36,7 @@ from safescan_engines.health.ingredient_matcher import (
     match_ingredients,
     split_ingredients,
 )
+from safescan_engines.llm_client import GEMINI_PRIMARY_MODEL
 from safescan_engines.health.fvl import FvlResolution, resolve_fvl_percent
 from safescan_engines.health.nutri_score import (
     calculate_nutri_score,
@@ -1531,7 +1532,7 @@ def _apply_openrouter_enrichment(
         if not effective_text or not settings.has_llm_configured:
             return False, missing_fields
 
-        active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
+        active_model = GEMINI_PRIMARY_MODEL if settings.has_gemini_configured else "local fallback"
         logger.info(
             "Calling OCR structuring LLM model=%s text_len=%d",
             active_model,
@@ -1542,22 +1543,14 @@ def _apply_openrouter_enrichment(
             parsed = parse_ocr_text_with_openrouter(
                 effective_text,
                 existing_fields=legal_values,
-                api_key=settings.GROQ_API_KEY,
-                model=settings.GROQ_MODEL,
-                base_url=settings.GROQ_BASE_URL,
+                gemini_api_key=settings.GEMINI_API_KEY,
             )
         else:
             parsed = parse_ocr_text_with_llm(
                 effective_text,
                 existing_fields=legal_values,
                 category_hint=category_hint,
-                groq_api_key=settings.GROQ_API_KEY,
-                groq_model=settings.GROQ_MODEL,
-                groq_base_url=settings.GROQ_BASE_URL,
-                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                gemini_api_key=settings.GEMINI_API_KEY,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,
@@ -1580,7 +1573,7 @@ def _apply_openrouter_enrichment(
         for key, value in legal_payload.items()
         if value is not None
     }
-    logger.info("OpenRouter structured legal fields=%s", returned_non_null)
+    logger.info("Gemini structured legal fields=%s", returned_non_null)
 
     changed = False
     resolved_fields: set[str] = set()

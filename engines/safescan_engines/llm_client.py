@@ -1,4 +1,4 @@
-"""Shared OpenAI-compatible LLM & Vision provider router (Groq primary -> Cloudflare Workers AI fallback)."""
+"""Shared Gemini OpenAI-compatible JSON LLM and Vision client."""
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
@@ -8,32 +8,30 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 
 import httpx
 
 from safescan_engines.http_pool import borrow_async_client
-from safescan_engines.legal_metrology.prompts import (
-    JSON_REPAIR_SYSTEM_PROMPT,
-    build_json_repair_user_prompt,
-)
-
 logger = logging.getLogger(__name__)
 
-GROQ_PROVIDER = "groq"
-CLOUDFLARE_PROVIDER = "cloudflare"
-
-DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
-DEFAULT_CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-DEFAULT_CLOUDFLARE_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
-CLOUDFLARE_STRICT_TIMEOUT_SECONDS = 10.0
+GEMINI_PROVIDER = "gemini"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
+GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
+GEMINI_PRIMARY_TIMEOUT_SECONDS = 12.0
+GEMINI_FALLBACK_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_TOKENS = 900
 
-GROQ_MAX_IMAGES_PER_REQUEST = 3
-CLOUDFLARE_MAX_IMAGES_PER_REQUEST = 1
-GROQ_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
-
+GEMINI_MAX_IMAGES_PER_REQUEST = 1
+# Deprecated import aliases retained for internal callers migrating from the old router.
+GROQ_PROVIDER = "groq"
+CLOUDFLARE_PROVIDER = "cloudflare"
+DEFAULT_GROQ_BASE_URL = GEMINI_BASE_URL
+DEFAULT_GROQ_MODEL = GEMINI_PRIMARY_MODEL
+DEFAULT_CLOUDFLARE_MODEL = GEMINI_FALLBACK_MODEL
+DEFAULT_CLOUDFLARE_VISION_MODEL = GEMINI_FALLBACK_MODEL
+GROQ_MAX_IMAGES_PER_REQUEST = GEMINI_MAX_IMAGES_PER_REQUEST
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "na", "not found", "unknown", "-"}
 _CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "none": 0}
 _CONCAT_TEXT_KEYS = {
@@ -104,96 +102,40 @@ class LLMCallResult:
     error: Optional[str] = None
 
 
-def derive_cloudflare_ai_base_url(account_id: Optional[str]) -> Optional[str]:
-    """Derive Cloudflare Workers AI OpenAI-compatible base URL from account ID."""
-    acct = (account_id or "").strip()
-    if not acct:
-        return None
-    return f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/v1"
-
-
 def build_provider_targets(
     *,
-    groq_api_key: Optional[str] = None,
-    groq_base_url: Optional[str] = None,
-    groq_model: Optional[str] = None,
-    cloudflare_account_id: Optional[str] = None,
-    cloudflare_api_token: Optional[str] = None,
-    cloudflare_model: Optional[str] = None,
-    cloudflare_vision_model: Optional[str] = None,
-    cloudflare_base_url: Optional[str] = None,
-    primary_timeout_seconds: float = 18.0,
-    fallback_timeout_seconds: float = 10.0,
-    fallback_model: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
     max_tokens: Optional[int] = DEFAULT_MAX_TOKENS,
 ) -> list[LLMProviderTarget]:
-    """Build ordered provider targets: Groq primary followed by Cloudflare Workers AI fallback."""
-    targets: list[LLMProviderTarget] = []
+    """Build the fixed Gemini primary/fallback sequence when a Google API key is configured."""
+    clean_key = (gemini_api_key or "").strip()
+    if not clean_key:
+        return []
+    return [
+        LLMProviderTarget(
+            provider=GEMINI_PROVIDER,
+            base_url=GEMINI_BASE_URL,
+            api_key=clean_key,
+            model=GEMINI_PRIMARY_MODEL,
+            timeout_seconds=GEMINI_PRIMARY_TIMEOUT_SECONDS,
+            max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
+            max_tokens=max_tokens,
+        ),
+        LLMProviderTarget(
+            provider=GEMINI_PROVIDER,
+            base_url=GEMINI_BASE_URL,
+            api_key=clean_key,
+            model=GEMINI_FALLBACK_MODEL,
+            timeout_seconds=GEMINI_FALLBACK_TIMEOUT_SECONDS,
+            max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
+            max_tokens=max_tokens,
+        ),
+    ]
 
-    clean_groq_key = (groq_api_key or "").strip()
-    clean_groq_base = (groq_base_url or DEFAULT_GROQ_BASE_URL).strip() or DEFAULT_GROQ_BASE_URL
-    clean_groq_model = (groq_model or DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
 
-    if clean_groq_key:
-        targets.append(
-            LLMProviderTarget(
-                provider=GROQ_PROVIDER,
-                base_url=clean_groq_base,
-                api_key=clean_groq_key,
-                model=clean_groq_model,
-                timeout_seconds=primary_timeout_seconds,
-                reasoning_effort="none",
-                max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
-                max_tokens=max_tokens,
-            )
-        )
-        clean_alt_model = (fallback_model or "").strip()
-        if clean_alt_model and clean_alt_model != clean_groq_model:
-            targets.append(
-                LLMProviderTarget(
-                    provider=GROQ_PROVIDER,
-                    base_url=clean_groq_base,
-                    api_key=clean_groq_key,
-                    model=clean_alt_model,
-                    timeout_seconds=fallback_timeout_seconds,
-                    reasoning_effort="none",
-                    max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
-                    max_tokens=max_tokens,
-                )
-            )
-
-    cf_base = (cloudflare_base_url or "").strip() or derive_cloudflare_ai_base_url(
-        cloudflare_account_id
-    )
-    clean_cf_token = (cloudflare_api_token or "").strip()
-    clean_cf_model = (cloudflare_model or DEFAULT_CLOUDFLARE_MODEL).strip() or DEFAULT_CLOUDFLARE_MODEL
-    clean_cf_vision_model = (
-        (cloudflare_vision_model or "").strip()
-        or (
-            clean_cf_model
-            if ("vision" in clean_cf_model.casefold() or "qwen3" in clean_cf_model.casefold())
-            else DEFAULT_CLOUDFLARE_VISION_MODEL
-        )
-    )
-    if cf_base and clean_cf_token:
-        targets.append(
-            LLMProviderTarget(
-                provider=CLOUDFLARE_PROVIDER,
-                base_url=cf_base,
-                api_key=clean_cf_token,
-                model=clean_cf_model,
-                timeout_seconds=min(
-                    max(0.1, float(fallback_timeout_seconds)),
-                    CLOUDFLARE_STRICT_TIMEOUT_SECONDS,
-                ),
-                reasoning_effort=None,
-                max_images_per_request=CLOUDFLARE_MAX_IMAGES_PER_REQUEST,
-                vision_model=clean_cf_vision_model,
-                max_tokens=max_tokens,
-            )
-        )
-
-    return targets
+def derive_cloudflare_ai_base_url(_account_id: Optional[str]) -> Optional[str]:
+    """Deprecated compatibility helper; no Cloudflare endpoint is used."""
+    return None
 
 
 def strip_markdown_fences(content: str) -> str:
@@ -267,7 +209,7 @@ def count_message_images(messages: Sequence[Mapping[str, Any]]) -> int:
 
 def split_messages_by_image_limit(
     messages: list[dict[str, Any]],
-    max_images: int = GROQ_MAX_IMAGES_PER_REQUEST,
+    max_images: int = GEMINI_MAX_IMAGES_PER_REQUEST,
 ) -> list[list[dict[str, Any]]]:
     """Chunk multi-image user messages so no single request exceeds max_images."""
     if max_images <= 0 or count_message_images(messages) <= max_images:
@@ -446,7 +388,7 @@ async def _send_with_retry_async(
     temperature: float,
     budget: Optional[ScanCallBudget],
     http_client_cls: Any,
-    has_cloudflare_fallback: bool = False,
+    has_fallback: bool = False,
 ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
     resolved_target = target_for_messages(target, messages)
     headers = {
@@ -454,8 +396,7 @@ async def _send_with_retry_async(
         "Content-Type": "application/json",
     }
     body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-    # Cloudflare fallback allows at most 1 attempt (zero retries); Groq fails over immediately on 429/TimeoutError.
-    attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
+    attempts = 1
     last_error: Optional[str] = None
     last_retryable = False
     is_vision = _is_image_message(messages)
@@ -505,7 +446,7 @@ async def _send_with_retry_async(
             last_retryable = status == 429 or status >= 500
             if not last_retryable:
                 return None, False, last_error
-            if status == 429 and resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+            if status == 429 and has_fallback:
                 return None, True, last_error
         except asyncio.TimeoutError:
             logger.info(
@@ -515,7 +456,7 @@ async def _send_with_retry_async(
             )
             last_error = "timeout:TimeoutError"
             last_retryable = True
-            if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+            if has_fallback:
                 return None, True, last_error
         except httpx.TimeoutException as exc:
             logger.info(
@@ -526,7 +467,7 @@ async def _send_with_retry_async(
             )
             last_error = f"timeout:{type(exc).__name__}"
             last_retryable = True
-            if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+            if has_fallback:
                 return None, True, last_error
         except ValueError as exc:
             logger.info(
@@ -563,7 +504,7 @@ async def _run_target_batch_async(
     repair_validator: Optional[Callable[[Any], Any]],
     budget: Optional[ScanCallBudget],
     http_client_cls: Any,
-    has_cloudflare_fallback: bool = False,
+    has_fallback: bool = False,
 ) -> tuple[Optional[Any], bool, Optional[str]]:
     data, retryable, err = await _send_with_retry_async(
         target=target,
@@ -573,7 +514,7 @@ async def _run_target_batch_async(
         temperature=temperature,
         budget=budget,
         http_client_cls=http_client_cls,
-        has_cloudflare_fallback=has_cloudflare_fallback,
+        has_fallback=has_fallback,
     )
     if data is None:
         return None, retryable, err
@@ -588,36 +529,8 @@ async def _run_target_batch_async(
         if repair_validator is not None:
             return repair_validator(parsed_obj), False, None
         return parsed_obj, False, None
-    except Exception as first_exc:
-        repair_msgs = [
-            {"role": "system", "content": JSON_REPAIR_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": build_json_repair_user_prompt(raw_content, str(first_exc)),
-            },
-        ]
-        repair_data, _, rep_err = await _send_with_retry_async(
-            target=target,
-            messages=repair_msgs,
-            max_retries=0,
-            backoff_base_seconds=0.0,
-            temperature=temperature,
-            budget=budget,
-            http_client_cls=http_client_cls,
-            has_cloudflare_fallback=has_cloudflare_fallback,
-        )
-        if repair_data is None:
-            return None, True, rep_err or f"schema_validation:{type(first_exc).__name__}"
-        repair_content = extract_message_text(repair_data)
-        if not repair_content:
-            return None, True, f"repair_empty:{type(first_exc).__name__}"
-        try:
-            repaired_obj = json.loads(strip_markdown_fences(repair_content))
-            if repair_validator is not None:
-                return repair_validator(repaired_obj), False, None
-            return repaired_obj, False, None
-        except Exception as repair_exc:
-            return None, True, f"schema_validation:{type(repair_exc).__name__}"
+    except Exception as exc:
+        return None, True, f"schema_validation:{type(exc).__name__}"
 
 
 async def post_chat_json_async(
@@ -639,9 +552,7 @@ async def post_chat_json_async(
     last_retryable = False
 
     for idx, target in enumerate(targets):
-        has_cloudflare_fallback = any(
-            t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 1 :]
-        )
+        has_fallback = idx + 1 < len(targets)
         image_batches = (
             split_messages_by_image_limit(messages, target.max_images_per_request)
             if target.max_images_per_request
@@ -659,7 +570,7 @@ async def post_chat_json_async(
                 repair_validator=repair_validator,
                 budget=budget,
                 http_client_cls=http_client_cls,
-                has_cloudflare_fallback=has_cloudflare_fallback,
+                has_fallback=has_fallback,
             )
             if parsed is not None:
                 return LLMCallResult(
@@ -686,7 +597,7 @@ async def post_chat_json_async(
                     repair_validator=None,
                     budget=budget,
                     http_client_cls=http_client_cls,
-                    has_cloudflare_fallback=has_cloudflare_fallback,
+                    has_fallback=has_fallback,
                 )
                 if isinstance(b_obj, Mapping):
                     batch_objs.append(b_obj)
@@ -704,9 +615,7 @@ async def post_chat_json_async(
             used_fb = idx > 0
             if failed_batches and idx < len(targets) - 1 and err != "budget_exhausted" and retryable:
                 next_target = targets[idx + 1]
-                next_has_cf = any(
-                    t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 2 :]
-                )
+                next_has_cf = idx + 2 < len(targets)
                 resolved_next = target_for_messages(next_target, failed_batches[0])
                 logger.warning(
                     "[LLM] provider=%s model=%s partial batch failed (%s); failing over %d batch(es) to provider=%s model=%s",
@@ -736,7 +645,7 @@ async def post_chat_json_async(
                         repair_validator=None,
                         budget=budget,
                         http_client_cls=http_client_cls,
-                        has_cloudflare_fallback=next_has_cf,
+                        has_fallback=next_has_cf,
                     )
                     if isinstance(fb_obj, Mapping):
                         batch_objs.append(fb_obj)
@@ -812,15 +721,13 @@ def post_chat_json_sync(
 
     for idx, target in enumerate(targets):
         resolved_target = target_for_messages(target, messages)
-        has_cloudflare_fallback = any(
-            t.provider == CLOUDFLARE_PROVIDER for t in targets[idx + 1 :]
-        )
+        has_fallback = idx + 1 < len(targets)
         headers = {
             "Authorization": f"Bearer {resolved_target.api_key}",
             "Content-Type": "application/json",
         }
         body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-        attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
+        attempts = 1
         data: Optional[dict[str, Any]] = None
         err: Optional[str] = None
         retryable = False
@@ -852,12 +759,12 @@ def post_chat_json_sync(
                 retryable = status == 429 or status >= 500
                 if not retryable:
                     break
-                if status == 429 and resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                if status == 429 and has_fallback:
                     break
             except httpx.TimeoutException as exc:
                 err = f"timeout:{type(exc).__name__}"
                 retryable = True
-                if resolved_target.provider == GROQ_PROVIDER and has_cloudflare_fallback:
+                if has_fallback:
                     break
             except ValueError as exc:
                 err = f"invalid_json:{type(exc).__name__}"

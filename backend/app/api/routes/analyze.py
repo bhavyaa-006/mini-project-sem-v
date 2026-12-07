@@ -153,15 +153,9 @@ async def analyze(
                     ocr_text=payload.ocr_text,
                     tavily_api_key=settings.TAVILY_API_KEY,
                     serper_api_key=settings.SERPER_API_KEY,
-                    groq_api_key=settings.GROQ_API_KEY,
-                    groq_model=settings.GROQ_MODEL,
-                    groq_base_url=settings.GROQ_BASE_URL,
-                    cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                    cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                    cloudflare_model=settings.CLOUDFLARE_MODEL,
-                    cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                    gemini_api_key=settings.GEMINI_API_KEY,
                 ),
-                timeout=7.5,
+                timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             discovered_web = None

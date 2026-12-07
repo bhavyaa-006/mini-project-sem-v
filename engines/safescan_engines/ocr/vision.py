@@ -1,4 +1,4 @@
-"""Vision-Direct label extraction & OCR text structuring backed by the shared Groq/Cloudflare LLM router."""
+"""Vision-Direct label extraction and OCR structuring backed by the shared Gemini client."""
 
 from safescan_engines.extraction_schema import (
     COSMETIC_EXTRACTION_PROMPT,

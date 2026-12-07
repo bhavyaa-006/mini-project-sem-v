@@ -49,7 +49,7 @@ _CORE_FOOD_MACROS = (
     "fiber_g",
 )
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
-_WEB_ENRICHMENT_BUDGET_SECONDS = 7.5
+_WEB_ENRICHMENT_BUDGET_SECONDS = settings.LLM_ENRICHMENT_TIMEOUT_SECONDS
 _HOT_CACHE_MAX_SIZE = 512
 _HOT_CACHE_TTL_SECONDS = 3600.0
 _HOT_CACHE_LOCK = threading.Lock()
@@ -175,7 +175,7 @@ def needs_web_enrichment(
     record: Optional[Mapping[str, Any]],
     product_type: Optional[str] = None,
 ) -> bool:
-    """Return True whenever any critical identity, ingredients, nutrition, or metrology field is missing."""
+    """Request enrichment only when identity or ingredients are incomplete, or core data is absent."""
     if not record:
         return True
 
@@ -194,6 +194,9 @@ def needs_web_enrichment(
     resolved_type = normalize_product_type(product_type) or classify_product_type(record)
     if ingredients_need_discovery(ing_tokens, product_name=name, category=resolved_type):
         return True
+
+    if name and brand and resolved_type and ing_tokens:
+        return False
 
     if resolved_type == "food":
         nutriments = record.get("nutriments") or record.get("nutrition_per_100g") or {}
@@ -301,13 +304,7 @@ async def _enrich_with_web_search(
                 catalog_context=_compact_seed_catalog_context(seed),
                 tavily_api_key=settings.TAVILY_API_KEY,
                 serper_api_key=settings.SERPER_API_KEY,
-                groq_api_key=settings.GROQ_API_KEY,
-                groq_model=settings.GROQ_MODEL,
-                groq_base_url=settings.GROQ_BASE_URL,
-                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                gemini_api_key=settings.GEMINI_API_KEY,
                 use_cache=True,
             ),
             timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,

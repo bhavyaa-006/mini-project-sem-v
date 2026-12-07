@@ -1,9 +1,8 @@
 """Standalone live Vision LLM evaluation script (not run during pytest).
 
 Usage:
-    GROQ_API_KEY=... python engines/scripts/eval_vision.py \
+    GEMINI_API_KEY=... python engines/scripts/eval_vision.py \
         --images-dir /path/to/labels \
-        --model qwen/qwen3.8-27b \
         --expected-json /path/to/expected.json
 """
 
@@ -23,10 +22,7 @@ if str(_ENGINES_ROOT) not in sys.path:
 
 from safescan_engines.ocr.vision import extract_label_with_vision_async  # noqa: E402
 from safescan_engines.llm_client import (  # noqa: E402
-    DEFAULT_CLOUDFLARE_MODEL,
-    DEFAULT_GROQ_BASE_URL,
-    DEFAULT_GROQ_MODEL,
-    derive_cloudflare_ai_base_url,
+    GEMINI_PRIMARY_MODEL,
 )
 from safescan_engines.schemas import ProductExtractionResult  # noqa: E402
 
@@ -94,14 +90,8 @@ def _extract_field_value(extraction: Optional[ProductExtractionResult], field: s
 async def _evaluate_folder(
     *,
     images_dir: Path,
-    model: str,
     expected_map: dict[str, dict[str, Any]],
-    groq_api_key: Optional[str],
-    base_url: str,
-    cloudflare_account_id: Optional[str],
-    cloudflare_api_token: Optional[str],
-    cloudflare_model: str,
-    timeout: float,
+    gemini_api_key: str,
 ) -> int:
     images = sorted(
         p for p in images_dir.iterdir()
@@ -113,21 +103,13 @@ async def _evaluate_folder(
 
     totals = {field: [0, 0] for field in _CRITICAL_FIELDS}  # [correct, total]
 
-    print(f"Evaluating {len(images)} image(s) with primary={model}, fallback={cloudflare_model}")
+    print(f"Evaluating {len(images)} image(s) with primary={GEMINI_PRIMARY_MODEL}")
     for img_path in images:
         raw_bytes = img_path.read_bytes()
         t0 = time.perf_counter()
         outcome = await extract_label_with_vision_async(
             raw_bytes,
-            groq_api_key=groq_api_key,
-            groq_model=model,
-            groq_base_url=base_url,
-            cloudflare_account_id=cloudflare_account_id,
-            cloudflare_api_token=cloudflare_api_token,
-            cloudflare_model=cloudflare_model,
-            cloudflare_base_url=derive_cloudflare_ai_base_url(cloudflare_account_id),
-            primary_timeout=timeout,
-            fallback_timeout=timeout,
+            gemini_api_key=gemini_api_key,
             use_cache=False,
         )
         elapsed = round(time.perf_counter() - t0, 2)
@@ -167,33 +149,12 @@ async def _evaluate_folder(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate Vision LLM on label images")
     parser.add_argument("--images-dir", required=True, type=Path, help="Folder of label images")
-    parser.add_argument(
-        "--model",
-        default=os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
-        help="Groq primary model ID",
-    )
-    parser.add_argument(
-        "--cloudflare-model",
-        default=os.environ.get("CLOUDFLARE_MODEL", DEFAULT_CLOUDFLARE_MODEL),
-        help="Cloudflare Workers AI fallback model ID",
-    )
     parser.add_argument("--expected-json", type=Path, default=None, help="Optional expected values JSON")
-    parser.add_argument("--timeout", type=float, default=25.0, help="Timeout per request (seconds)")
-    parser.add_argument(
-        "--base-url",
-        default=os.environ.get("GROQ_BASE_URL", DEFAULT_GROQ_BASE_URL),
-        help="Groq API base URL",
-    )
     args = parser.parse_args()
 
-    groq_api_key = os.environ.get("GROQ_API_KEY", "").strip() or None
-    cf_account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip() or None
-    cf_api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip() or None
-    if not groq_api_key and not (cf_account_id and cf_api_token):
-        print(
-            "Error: Set GROQ_API_KEY or CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN.",
-            file=sys.stderr,
-        )
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_api_key:
+        print("Error: Set GEMINI_API_KEY.", file=sys.stderr)
         return 2
     if not args.images_dir.is_dir():
         print(f"Error: images directory does not exist: {args.images_dir}", file=sys.stderr)
@@ -206,14 +167,8 @@ def main() -> int:
     return asyncio.run(
         _evaluate_folder(
             images_dir=args.images_dir,
-            model=args.model,
             expected_map=expected_map,
-            groq_api_key=groq_api_key,
-            base_url=args.base_url,
-            cloudflare_account_id=cf_account_id,
-            cloudflare_api_token=cf_api_token,
-            cloudflare_model=args.cloudflare_model,
-            timeout=args.timeout,
+            gemini_api_key=gemini_api_key,
         )
     )
 

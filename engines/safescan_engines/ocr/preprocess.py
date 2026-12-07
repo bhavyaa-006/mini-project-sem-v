@@ -45,7 +45,7 @@ def normalize_image_upload_to_jpeg(
     raw_bytes: bytes,
     *,
     max_bytes: int = 10 * 1024 * 1024,
-    jpeg_quality: int = 90,
+    jpeg_quality: int = 85,
 ) -> tuple[bool, Optional[str], Optional[tuple[int, int]], bytes]:
     """Verify via Pillow regardless of MIME type and normalize any valid image to clean RGB JPEG bytes."""
     from PIL import Image, ImageOps
@@ -72,9 +72,16 @@ def normalize_image_upload_to_jpeg(
             oriented.load()
             if width < 16 or height < 16:
                 return False, "Uploaded image dimensions are too small", None, b""
-            # Preserve already-upright RGB/grayscale JPEG bytes without re-compression.
-            if img_format == "JPEG" and exif_orientation == 1 and oriented.mode in {"RGB", "L"}:
+            if (
+                img_format == "JPEG"
+                and exif_orientation == 1
+                and oriented.mode in {"RGB", "L"}
+                and width <= 1400
+            ):
                 return True, None, (width, height), raw_bytes
+            if width > 1400:
+                height = max(1, round(height * 1400 / width))
+                oriented = oriented.resize((1400, height), Image.Resampling.LANCZOS)
             rgb = oriented.convert("RGB")
         buf = BytesIO()
         rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
@@ -103,10 +110,10 @@ def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 82) -> str:
 def prepare_vision_images(
     image_bytes: bytes,
     *,
-    full_max_side: int = 1280,
+    full_max_side: int = 1400,
     tile_min_side: int = 1024,
     tile_threshold: int = 900,
-    jpeg_quality: int = 82,
+    jpeg_quality: int = 85,
 ) -> list[str]:
     """EXIF-orient, resize full panel cleanly, and emit upscaled overlapping tiles for dense labels."""
     from PIL import Image, ImageOps

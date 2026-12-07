@@ -46,25 +46,15 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:3000"
     ALLOWED_ORIGINS: Optional[str] = None
 
-    # Optional Gemini API
+    # Optional Gemini API (deterministic engines remain available without a key)
     GEMINI_API_KEY: str = ""
 
-    # Primary LLM & Vision provider (Groq)
-    GROQ_API_KEY: Optional[str] = None
-    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
-    GROQ_MODEL: str = "qwen/qwen3.8-27b"
-
-    # Automatic fallback LLM & Vision provider (Cloudflare Workers AI)
-    CLOUDFLARE_ACCOUNT_ID: Optional[str] = None
-    CLOUDFLARE_API_TOKEN: Optional[str] = None
-    CLOUDFLARE_MODEL: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-    CLOUDFLARE_VISION_MODEL: str = "@cf/meta/llama-3.2-11b-vision-instruct"
-
     # Shared LLM / Vision timeouts & retry budget
-    LLM_PRIMARY_TIMEOUT_SECONDS: float = 18.0
+    LLM_PRIMARY_TIMEOUT_SECONDS: float = 12.0
     LLM_FALLBACK_TIMEOUT_SECONDS: float = 10.0
-    LLM_MAX_RETRIES: int = 2
-    LLM_BACKOFF_BASE_SECONDS: float = 0.75
+    LLM_MAX_RETRIES: int = 0
+    LLM_BACKOFF_BASE_SECONDS: float = 0.0
+    LLM_ENRICHMENT_TIMEOUT_SECONDS: float = 28.0
     MAX_LLM_CALLS_PER_SCAN: int = 12
 
     # Vision cache & scan upload guardrails
@@ -93,26 +83,12 @@ class Settings(BaseSettings):
     SERPER_API_KEY: Optional[str] = None
 
     @property
-    def CLOUDFLARE_AI_BASE_URL(self) -> Optional[str]:
-        account_id = (self.CLOUDFLARE_ACCOUNT_ID or "").strip()
-        if not account_id:
-            return None
-        return f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-
-    @property
-    def has_groq_configured(self) -> bool:
-        return bool((self.GROQ_API_KEY or "").strip())
-
-    @property
-    def has_cloudflare_configured(self) -> bool:
-        return bool(
-            (self.CLOUDFLARE_ACCOUNT_ID or "").strip()
-            and (self.CLOUDFLARE_API_TOKEN or "").strip()
-        )
+    def has_gemini_configured(self) -> bool:
+        return bool(self.GEMINI_API_KEY.strip())
 
     @property
     def has_llm_configured(self) -> bool:
-        return self.has_groq_configured or self.has_cloudflare_configured
+        return self.has_gemini_configured
 
     @property
     def cors_origins_list(self) -> List[str]:

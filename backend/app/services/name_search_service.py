@@ -28,6 +28,7 @@ from safescan_engines.classifier import classify_product_type, to_internal_categ
 from safescan_engines.data_sources.normalizer import is_indian_market_product
 from safescan_engines.extraction_schema import detect_domain_from_inputs
 from safescan_engines.health.ingredient_matcher import split_ingredients
+from safescan_engines.llm_client import GEMINI_FALLBACK_MODEL, GEMINI_PRIMARY_MODEL
 from safescan_engines.legal_metrology import prompts as prompts_module
 from safescan_engines.legal_metrology.ai_parser import ScanCallBudget
 from safescan_engines.legal_metrology.validators import validate_barcode_query_format
@@ -198,13 +199,7 @@ async def resolve_scan_photo_enrichment(
             category_hint=category_hint or "auto",
             catalog_records=effective_catalog,
             web_snippets=web_snippets,
-            groq_api_key=settings.GROQ_API_KEY,
-            groq_model=settings.GROQ_MODEL,
-            groq_base_url=settings.GROQ_BASE_URL,
-            cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-            cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-            cloudflare_model=settings.CLOUDFLARE_MODEL,
-            cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+            gemini_api_key=settings.GEMINI_API_KEY,
             primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
@@ -254,12 +249,8 @@ def _search_cache_key(
     category: str,
     candidate: Optional[SelectedSearchCandidate],
 ) -> tuple[str, ...]:
-    primary_ns = (
-        f"groq:{settings.GROQ_MODEL}"
-        if settings.has_groq_configured
-        else (f"cloudflare:{settings.CLOUDFLARE_MODEL}" if settings.has_cloudflare_configured else "none")
-    )
-    fallback_ns = f"cloudflare:{settings.CLOUDFLARE_MODEL}" if settings.has_cloudflare_configured else ""
+    primary_ns = f"gemini:{GEMINI_PRIMARY_MODEL}" if settings.has_gemini_configured else "none"
+    fallback_ns = f"gemini:{GEMINI_FALLBACK_MODEL}" if settings.has_gemini_configured else ""
     return (
         norm_query,
         category,
@@ -728,13 +719,7 @@ async def resolve_and_analyze_by_name(
             category_hint=norm_cat,
             catalog_records=catalog_records,
             web_snippets=web_snippets,
-            groq_api_key=settings.GROQ_API_KEY,
-            groq_model=settings.GROQ_MODEL,
-            groq_base_url=settings.GROQ_BASE_URL,
-            cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-            cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-            cloudflare_model=settings.CLOUDFLARE_MODEL,
-            cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+            gemini_api_key=settings.GEMINI_API_KEY,
             selected_candidate=cand_dict,
             primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
@@ -854,16 +839,10 @@ async def resolve_and_analyze_by_name(
                         ocr_text=ocr_text,
                         tavily_api_key=settings.TAVILY_API_KEY,
                         serper_api_key=settings.SERPER_API_KEY,
-                        groq_api_key=settings.GROQ_API_KEY,
-                        groq_model=settings.GROQ_MODEL,
-                        groq_base_url=settings.GROQ_BASE_URL,
-                        cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                        cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                        cloudflare_model=settings.CLOUDFLARE_MODEL,
-                        cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                        gemini_api_key=settings.GEMINI_API_KEY,
                         budget=budget if budget.calls_used < budget.max_calls else None,
                     ),
-                    timeout=7.5,
+                    timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
                 discovered_web = None

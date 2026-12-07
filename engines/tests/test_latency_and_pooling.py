@@ -90,11 +90,11 @@ def test_focused_product_context_and_6000_char_cap():
     assert len(safe) >= 2
 
 
-def test_prepare_vision_images_downscales_to_1280px():
+def test_prepare_vision_images_downscales_to_1400px():
     buf = BytesIO()
     Image.new("RGB", (2400, 1600), (235, 235, 235)).save(buf, format="JPEG", quality=95)
     urls = prepare_vision_images(buf.getvalue(), tile_threshold=10**9)
     assert len(urls) == 1
     b64 = urls[0].split(",", 1)[1]
     with Image.open(BytesIO(base64.b64decode(b64))) as out_img:
-        assert max(out_img.size) == 1280
+        assert max(out_img.size) == 1400
