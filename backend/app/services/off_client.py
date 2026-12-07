@@ -150,7 +150,7 @@ async def _fetch_single_db(
 ) -> Optional[dict]:
     url = f"{base}/{barcode}.json"
     try:
-        resp = await client.get(url)
+        resp = await asyncio.wait_for(client.get(url), timeout=2.5)
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -158,7 +158,7 @@ async def _fetch_single_db(
             return None
         product = data.get("product")
         return dict(product) if isinstance(product, dict) else None
-    except Exception:
+    except (asyncio.TimeoutError, Exception):
         return None
 
 
@@ -173,7 +173,7 @@ async def fetch_product(barcode: str, category: str = "auto") -> Optional[dict]:
                     _fetch_single_db(client, OBF_BASE, barcode),
                     _fetch_single_db(client, OPF_BASE, barcode),
                 ),
-                timeout=2.5,
+                timeout=3.0,
             )
     except (asyncio.TimeoutError, Exception):
         return None

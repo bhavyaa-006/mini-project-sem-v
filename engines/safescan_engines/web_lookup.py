@@ -1653,7 +1653,6 @@ async def lookup_product_on_web_async(
     category_hint: Optional[str] = None,
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
-    gemini_api_key: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
@@ -1866,7 +1865,6 @@ async def discover_missing_ingredients_async(
     category_hint: Optional[str] = None,
     catalog_context: Optional[Mapping[str, Any]] = None,
     ocr_text: Optional[str] = None,
-    gemini_api_key: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
@@ -2252,7 +2250,17 @@ def _coerce_extracted_field(
     conf: ConfidenceLevel = conf_raw if conf_raw in {"high", "medium", "low"} else "medium"  # type: ignore[assignment]
     if src_url and not src_url.lower().startswith(("http://", "https://")):
         src_url = None
-    src = src_raw or ("off" if src_url and "openfoodfacts" in src_url.lower() else default_source)
+    lower_url = src_url.lower() if src_url else ""
+    inferred_src = (
+        "obf"
+        if "openbeautyfacts" in lower_url
+        else (
+            "opf"
+            if "openproductsfacts" in lower_url
+            else ("off" if "openfoodfacts" in lower_url else default_source)
+        )
+    )
+    src = src_raw or inferred_src
     return ExtractedField(value=val, confidence=conf, source=src, source_url=src_url)
 
 
