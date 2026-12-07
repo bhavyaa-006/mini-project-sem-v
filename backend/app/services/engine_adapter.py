@@ -1531,7 +1531,7 @@ def _apply_openrouter_enrichment(
         if not effective_text or not settings.has_llm_configured:
             return False, missing_fields
 
-        active_model = settings.GROQ_MODEL if settings.has_groq_configured else settings.CLOUDFLARE_MODEL
+        active_model = settings.GEMINI_PRIMARY_MODEL
         logger.info(
             "Calling OCR structuring LLM model=%s text_len=%d",
             active_model,
@@ -1542,22 +1542,19 @@ def _apply_openrouter_enrichment(
             parsed = parse_ocr_text_with_openrouter(
                 effective_text,
                 existing_fields=legal_values,
-                api_key=settings.GROQ_API_KEY,
-                model=settings.GROQ_MODEL,
-                base_url=settings.GROQ_BASE_URL,
+                api_key=settings.GEMINI_API_KEY,
+                model=settings.GEMINI_PRIMARY_MODEL,
+                base_url=settings.GEMINI_BASE_URL,
             )
         else:
             parsed = parse_ocr_text_with_llm(
                 effective_text,
                 existing_fields=legal_values,
                 category_hint=category_hint,
-                groq_api_key=settings.GROQ_API_KEY,
-                groq_model=settings.GROQ_MODEL,
-                groq_base_url=settings.GROQ_BASE_URL,
-                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                gemini_api_key=settings.GEMINI_API_KEY,
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,

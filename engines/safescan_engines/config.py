@@ -28,12 +28,16 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
 
-    # Primary LLM & Vision provider (Groq)
+    # Primary LLM & Vision provider (Google Gemini OpenAI-compatible API)
+    gemini_api_key: str | None = None
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    gemini_primary_model: str = "gemini-2.5-flash"
+    gemini_fallback_model: str = "gemini-2.0-flash"
+
+    # Optional legacy provider fields (unused when Gemini is configured)
     groq_api_key: str | None = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = "qwen/qwen3.8-27b"
-
-    # Automatic fallback LLM & Vision provider (Cloudflare Workers AI)
     cloudflare_account_id: str | None = None
     cloudflare_api_token: str | None = None
     cloudflare_model: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"

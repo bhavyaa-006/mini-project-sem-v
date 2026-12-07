@@ -35,7 +35,7 @@ def test_products_analyze_and_scan_upload_expose_top_level_flutter_dto_fields(
 ):
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-contract")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-contract")
     headers = _auth_headers(client, "dto")
 
     async def fake_fetch_product(barcode: str, category: str = "auto"):
@@ -107,39 +107,29 @@ def test_products_analyze_and_scan_upload_expose_top_level_flutter_dto_fields(
 
         async def post(self, url: str, headers=None, json=None):
             req = httpx.Request("POST", url)
-            sys_prompt = json["messages"][0]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                payload = {
-                    "product_type": "food",
-                    "front_panel": "Masala Oats",
-                    "ingredients": "Ingredients: Wholegrain Oats, Salt, Spices.",
-                    "nutrition_facts": "Nutrition Facts: Per 100g - Energy 380 kcal, Protein 12g, Carbohydrates 65g, Sugars 2g, Fat 7g, Saturated Fat 1.5g, Sodium 400mg",
-                    "legal_block": "MRP Rs 99.00 Net Wt 400 g FSSAI Lic. No. 10012011000111",
-                    "image_quality_ok": True,
-                }
-            else:
-                payload = {
-                    "product_type": "food",
-                    "product_name": "Masala Oats",
-                    "brand": "Saffola",
-                    "category": "Oats",
-                    "ingredients": ["Wholegrain Oats", "Salt", "Spices"],
-                    "allergens": ["Oats"],
-                    "nutrition_per_100g": {
-                        "energy_kcal": 380.0,
-                        "protein_g": 12.0,
-                        "carbohydrates_g": 65.0,
-                        "sugars_g": 2.0,
-                        "fat_g": 7.0,
-                        "saturated_fat_g": 1.5,
-                        "sodium_mg": 400.0,
-                    },
-                    "food_compliance": {
-                        "fssai_license": "10012011000111",
-                        "mrp": "₹99.00",
-                        "net_quantity": "400 g",
-                    },
-                }
+            payload = {
+                "image_quality_ok": True,
+                "product_type": "food",
+                "product_name": "Masala Oats",
+                "brand": "Saffola",
+                "category": "Oats",
+                "ingredients": ["Wholegrain Oats", "Salt", "Spices"],
+                "allergens": ["Oats"],
+                "nutrition_per_100g": {
+                    "energy_kcal": 380.0,
+                    "protein_g": 12.0,
+                    "carbohydrates_g": 65.0,
+                    "sugars_g": 2.0,
+                    "fat_g": 7.0,
+                    "saturated_fat_g": 1.5,
+                    "sodium_mg": 400.0,
+                },
+                "food_compliance": {
+                    "fssai_license": "10012011000111",
+                    "mrp": "₹99.00",
+                    "net_quantity": "400 g",
+                },
+            }
             return httpx.Response(
                 200,
                 request=req,
@@ -165,15 +155,16 @@ def test_products_analyze_and_scan_upload_expose_top_level_flutter_dto_fields(
     assert "99.00" in up_json["legal_metrology"]["mrp"]
 
 
-def test_pass2_failure_preserves_pass1_transcription_name_and_ingredients(
+def test_primary_timeout_fails_over_to_fallback_gemini_preserving_dto_fields(
     client, monkeypatch, tmp_path
 ):
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-p1-fallback")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-failover")
     headers = _auth_headers(client, "p1fb")
+    seen_models: list[str] = []
 
-    class Pass1OnlyClient:
+    class FailoverGeminiClient:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -185,32 +176,33 @@ def test_pass2_failure_preserves_pass1_transcription_name_and_ingredients(
 
         async def post(self, url: str, headers=None, json=None):
             req = httpx.Request("POST", url)
-            sys_prompt = json["messages"][0]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return httpx.Response(
-                    200,
-                    request=req,
-                    json={
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": __import__("json").dumps(
-                                        {
-                                            "product_type": "food",
-                                            "front_panel": "Parle-G Gold Biscuits",
-                                            "ingredients": "Wheat Flour, Sugar, Edible Vegetable Oil",
-                                            "legal_block": "MRP Rs 20.00 Net Wt 100 g",
-                                            "image_quality_ok": True,
-                                        }
-                                    )
-                                }
+            seen_models.append(json["model"])
+            if json["model"] == "gemini-2.5-flash":
+                raise httpx.ReadTimeout("gemini-2.5-flash timed out")
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": __import__("json").dumps(
+                                    {
+                                        "image_quality_ok": True,
+                                        "product_type": "food",
+                                        "product_name": "Parle-G Gold Biscuits",
+                                        "brand": "Parle",
+                                        "ingredients": ["Wheat Flour", "Sugar", "Edible Vegetable Oil"],
+                                        "food_compliance": {"mrp": "₹20.00", "net_quantity": "100 g"},
+                                    }
+                                )
                             }
-                        ]
-                    },
-                )
-            raise httpx.ReadTimeout("pass2 timed out")
+                        }
+                    ]
+                },
+            )
 
-    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", Pass1OnlyClient)
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", FailoverGeminiClient)
     resp = client.post(
         "/api/v1/scan/upload",
         headers=headers,
@@ -218,9 +210,12 @@ def test_pass2_failure_preserves_pass1_transcription_name_and_ingredients(
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
+    assert seen_models == ["gemini-2.5-flash", "gemini-2.0-flash"]
     assert body["product_name"] == "Parle-G Gold Biscuits"
     assert body["product_type"] == "food"
     assert "Wheat Flour" in body["ingredients"]
+    assert body["partial_extraction"] is False
+    assert body["offline_extraction"] is False
 
 
 def test_multipanel_upload_accepts_octet_stream_and_populates_flutter_keys(
@@ -228,12 +223,12 @@ def test_multipanel_upload_accepts_octet_stream_and_populates_flutter_keys(
 ):
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-multipanel")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-multipanel")
     headers = _auth_headers(client, "mp")
 
     seen_panel_counts: list[int] = []
 
-    class MultiPanelGroqClient:
+    class MultiPanelGeminiClient:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -246,41 +241,32 @@ def test_multipanel_upload_accepts_octet_stream_and_populates_flutter_keys(
         async def post(self, url: str, headers=None, json=None):
             req = httpx.Request("POST", url)
             msgs = json["messages"]
-            sys_prompt = msgs[0]["content"]
             user_content = msgs[1]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                img_count = sum(
-                    1
-                    for part in (user_content if isinstance(user_content, list) else [])
-                    if isinstance(part, dict) and part.get("type") == "image_url"
-                )
-                seen_panel_counts.append(img_count)
-                payload = {
-                    "product_type": "cosmetics",
-                    "front_panel": "Cetaphil Gentle Skin Cleanser",
-                    "ingredients": "Ingredients: Aqua, Cetyl Alcohol, Propylene Glycol",
-                    "legal_block": "MRP Rs 399.00 Net Qty 125 ml",
-                    "image_quality_ok": True,
-                }
-            else:
-                payload = {
-                    "product_type": "cosmetics",
-                    "product_name": "Cetaphil Gentle Skin Cleanser",
-                    "brand": "Cetaphil",
-                    "category": "Cleanser",
-                    "ingredients": ["Aqua", "Cetyl Alcohol", "Propylene Glycol"],
-                    "cosmetic_compliance": {
-                        "mrp": "₹399.00",
-                        "net_quantity": "125 ml",
-                    },
-                }
+            img_count = sum(
+                1
+                for part in (user_content if isinstance(user_content, list) else [])
+                if isinstance(part, dict) and part.get("type") == "image_url"
+            )
+            seen_panel_counts.append(img_count)
+            payload = {
+                "image_quality_ok": True,
+                "product_type": "cosmetics",
+                "product_name": "Cetaphil Gentle Skin Cleanser",
+                "brand": "Cetaphil",
+                "category": "Cleanser",
+                "ingredients": ["Aqua", "Cetyl Alcohol", "Propylene Glycol"],
+                "cosmetic_compliance": {
+                    "mrp": "₹399.00",
+                    "net_quantity": "125 ml",
+                },
+            }
             return httpx.Response(
                 200,
                 request=req,
                 json={"choices": [{"message": {"content": __import__("json").dumps(payload)}}]},
             )
 
-    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", MultiPanelGroqClient)
+    monkeypatch.setattr("safescan_engines.llm_client.httpx.AsyncClient", MultiPanelGeminiClient)
 
     p1 = _make_jpeg_bytes(320, 240)
     p2 = _make_jpeg_bytes(300, 260)

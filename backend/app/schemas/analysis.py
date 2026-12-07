@@ -217,6 +217,8 @@ class ProductAnalysisResponse(BaseModel):
     unverified_banner: Optional[str] = None
     extraction_path: Optional[str] = None
     extraction_note: Optional[str] = None
+    partial_extraction: bool = False
+    offline_extraction: bool = False
     missing_panels_hint: List[str] = Field(default_factory=list)
     enrichment_status: Literal["not_needed", "applied", "skipped_low_identity", "no_match", "ambiguous"] = "not_needed"
     enrichment_note: Optional[str] = None

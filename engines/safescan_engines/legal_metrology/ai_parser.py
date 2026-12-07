@@ -1,4 +1,4 @@
-"""Vision two-pass extraction, JSON repair, caching, and OCR text structuring via Groq/Cloudflare router."""
+"""Single-call Gemini Vision extraction, JSON repair, caching, and OCR text structuring."""
 
 import asyncio
 from collections import OrderedDict
@@ -33,8 +33,15 @@ from safescan_engines.llm_client import (
     CLOUDFLARE_PROVIDER,
     DEFAULT_CLOUDFLARE_MODEL,
     DEFAULT_CLOUDFLARE_VISION_MODEL,
+    DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_FALLBACK_MODEL,
+    DEFAULT_GEMINI_PRIMARY_MODEL,
     DEFAULT_GROQ_BASE_URL,
     DEFAULT_GROQ_MODEL,
+    GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    GEMINI_MAX_IMAGES_PER_REQUEST,
+    GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    GEMINI_PROVIDER,
     GROQ_MAX_IMAGES_PER_REQUEST,
     GROQ_PROVIDER,
     LLMProviderTarget,
@@ -48,6 +55,8 @@ from safescan_engines.llm_client import (
 )
 from safescan_engines.legal_metrology import prompts as _prompts_module
 from safescan_engines.legal_metrology.prompts import (
+    GEMINI_VISION_LABEL_SYSTEM_PROMPT,
+    GEMINI_VISION_LABEL_USER_PROMPT,
     OCR_TEXT_STRUCTURING_SYSTEM_PROMPT,
     PASS1_TRANSCRIPTION_SYSTEM_PROMPT,
     PASS1_TRANSCRIPTION_USER_PROMPT,
@@ -97,10 +106,10 @@ _RETAKE_GUIDANCE: dict[RetakeReason, str] = {
     "unreadable": "Move closer in good lighting so the small printed text is sharp and legible.",
 }
 
-_DEFAULT_TIMEOUT_SECONDS = 10.0
-_DEFAULT_PRIMARY_MODEL = DEFAULT_GROQ_MODEL
-_DEFAULT_FALLBACK_MODEL = DEFAULT_CLOUDFLARE_MODEL
-_DEFAULT_BASE_URL = DEFAULT_GROQ_BASE_URL
+_DEFAULT_TIMEOUT_SECONDS = GEMINI_PRIMARY_TIMEOUT_SECONDS
+_DEFAULT_PRIMARY_MODEL = DEFAULT_GEMINI_PRIMARY_MODEL
+_DEFAULT_FALLBACK_MODEL = DEFAULT_GEMINI_FALLBACK_MODEL
+_DEFAULT_BASE_URL = DEFAULT_GEMINI_BASE_URL
 
 
 def _clean_scalar(value: Any) -> Optional[str]:
@@ -346,6 +355,10 @@ def build_vision_cache_key(
 
 def _resolve_ocr_targets(
     *,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -358,24 +371,28 @@ def _resolve_ocr_targets(
     model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
-    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
 ) -> list[LLMProviderTarget]:
-    effective_groq_key = groq_api_key if groq_api_key is not None else api_key
-    effective_groq_model = groq_model or model or DEFAULT_GROQ_MODEL
-    effective_groq_base = groq_base_url or base_url or DEFAULT_GROQ_BASE_URL
     return build_provider_targets(
-        groq_api_key=effective_groq_key,
-        groq_base_url=effective_groq_base,
-        groq_model=effective_groq_model,
+        gemini_api_key=gemini_api_key,
+        gemini_base_url=gemini_base_url,
+        gemini_primary_model=gemini_primary_model,
+        gemini_fallback_model=gemini_fallback_model,
+        api_key=api_key,
+        model=model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+        groq_api_key=groq_api_key,
+        groq_base_url=groq_base_url,
+        groq_model=groq_model,
         cloudflare_account_id=cloudflare_account_id,
         cloudflare_api_token=cloudflare_api_token,
-        cloudflare_model=cloudflare_model or DEFAULT_CLOUDFLARE_MODEL,
+        cloudflare_model=cloudflare_model,
         cloudflare_vision_model=cloudflare_vision_model,
         cloudflare_base_url=cloudflare_base_url,
         primary_timeout_seconds=primary_timeout,
         fallback_timeout_seconds=fallback_timeout,
-        fallback_model=fallback_model,
     )
 
 
@@ -500,6 +517,10 @@ def parse_ocr_text_with_llm(
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     *,
     category_hint: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -507,18 +528,23 @@ def parse_ocr_text_with_llm(
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
     cloudflare_base_url: Optional[str] = None,
-    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    max_retries: int = 1,
-    backoff_base_seconds: float = 0.5,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[ParsedLegalMetrologyFields]:
     """Structure noisy Tesseract OCR text using domain-specific Food/Cosmetics prompt & schema."""
     if not ocr_text or not ocr_text.strip():
         return None
     targets = _resolve_ocr_targets(
+        gemini_api_key=gemini_api_key,
+        gemini_base_url=gemini_base_url,
+        gemini_primary_model=gemini_primary_model,
+        gemini_fallback_model=gemini_fallback_model,
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -528,6 +554,7 @@ def parse_ocr_text_with_llm(
         cloudflare_base_url=cloudflare_base_url,
         api_key=api_key,
         model=model,
+        fallback_model=fallback_model,
         base_url=base_url,
         primary_timeout=primary_timeout,
         fallback_timeout=fallback_timeout,
@@ -599,6 +626,10 @@ async def parse_ocr_text_with_llm_async(
     existing_fields: Optional[Mapping[str, Optional[str]]] = None,
     *,
     category_hint: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -606,18 +637,23 @@ async def parse_ocr_text_with_llm_async(
     cloudflare_api_token: Optional[str] = None,
     cloudflare_model: str = DEFAULT_CLOUDFLARE_MODEL,
     cloudflare_base_url: Optional[str] = None,
-    primary_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    fallback_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    max_retries: int = 1,
-    backoff_base_seconds: float = 0.5,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Optional[ParsedLegalMetrologyFields]:
     """Async variant of parse_ocr_text_with_llm using domain-specific Food/Cosmetics prompt & schema."""
     if not ocr_text or not ocr_text.strip():
         return None
     targets = _resolve_ocr_targets(
+        gemini_api_key=gemini_api_key,
+        gemini_base_url=gemini_base_url,
+        gemini_primary_model=gemini_primary_model,
+        gemini_fallback_model=gemini_fallback_model,
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -627,6 +663,7 @@ async def parse_ocr_text_with_llm_async(
         cloudflare_base_url=cloudflare_base_url,
         api_key=api_key,
         model=model,
+        fallback_model=fallback_model,
         base_url=base_url,
         primary_timeout=primary_timeout,
         fallback_timeout=fallback_timeout,
@@ -732,11 +769,10 @@ async def parse_ocr_text_with_openrouter_async(
 
 
 def encode_image_for_vision(image_bytes: bytes) -> str:
-    """EXIF-orient, convert to RGB, resize cleanly, and encode JPEG base64."""
-    from safescan_engines.ocr.preprocess import prepare_vision_images
+    """EXIF-orient, resize to max width 1400px, compress at JPEG quality 85, and base64 encode."""
+    from safescan_engines.ocr.preprocess import prepare_gemini_vision_image
 
-    urls = prepare_vision_images(image_bytes, tile_threshold=10**9)
-    return urls[0]
+    return prepare_gemini_vision_image(image_bytes, max_width=1400, jpeg_quality=85)
 
 
 def _transcription_to_ocr_text(transcription: Optional[LabelRegionTranscription]) -> str:
@@ -1477,11 +1513,163 @@ def _parse_domain_or_legacy_pass2(
     )
 
 
-async def _run_two_pass_single_target_sequence_async(
+def _has_any_populated_extraction_field(extraction: ProductExtractionResult) -> bool:
+    for name in (
+        "product_name",
+        "brand",
+        "ingredients",
+        "nutrition_per_100g",
+        "nutrition_per_serving",
+        "mrp",
+        "net_quantity",
+        "manufacture_date",
+        "expiry_date",
+        "batch_number",
+        "manufacturer_name",
+        "manufacturer_address",
+        "consumer_care_details",
+        "fssai_license_number",
+        "cdsco_license_number",
+        "barcode",
+        "active_ingredients",
+    ):
+        ef = getattr(extraction, name, None)
+        if ef is not None and ef.value not in (None, [], {}):
+            return True
+    return bool(extraction.raw_ocr_text and extraction.raw_ocr_text.strip())
+
+
+def _parse_single_call_vision_payload(
+    raw_obj: Any,
+    *,
+    panel_index: int,
+    image_hashes: Sequence[str],
+    model_used: str,
+    domain_hint: Optional[str] = None,
+) -> tuple[Literal["ok", "retake", "empty"], Optional[ProductExtractionResult], Optional[dict[str, Any]]]:
+    """Validate single-call multimodal Gemini Vision JSON into ProductExtractionResult or retake payload."""
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("Vision output must be a JSON object")
+
+    if raw_obj.get("image_quality_ok") is False:
+        transcription = LabelRegionTranscription.model_validate(raw_obj)
+        return "retake", None, _build_retake_payload(transcription)
+
+    raw_ocr_text = _clean_scalar(raw_obj.get("raw_ocr_text"))
+    image_hash = image_hashes[0] if image_hashes else ""
+
+    if _is_legacy_wrapped_pass2_dict(raw_obj):
+        transcription = LabelRegionTranscription(image_quality_ok=True)
+        structured = _parse_pass2_dict(
+            raw_obj,
+            panel_index=panel_index,
+            transcription=transcription,
+            image_hash=image_hash,
+            model_used=model_used,
+        )
+        if raw_ocr_text:
+            structured = structured.model_copy(update={"raw_ocr_text": raw_ocr_text})
+        if len(image_hashes) > 1:
+            structured = structured.model_copy(update={"image_hashes": list(image_hashes)})
+        if not _has_any_populated_extraction_field(structured):
+            return "empty", None, None
+        return "ok", structured, None
+
+    raw_copy = dict(raw_obj)
+    if not raw_copy.get("match_confidence"):
+        raw_copy["match_confidence"] = "high"
+
+    detected_domain = detect_product_type(
+        {
+            "product_name": raw_copy.get("product_name"),
+            "brand": raw_copy.get("brand"),
+            "category": raw_copy.get("category") or raw_copy.get("sub_category"),
+            "product_type": raw_copy.get("product_type"),
+            "ingredients": raw_copy.get("ingredients"),
+            "raw_ocr_text": raw_ocr_text,
+            "cdsco_license_number": raw_copy.get("cdsco_license_number") or raw_copy.get("cdsco_license"),
+            "fssai_license_number": raw_copy.get("fssai_license_number") or raw_copy.get("fssai_license"),
+            "nutrition_per_100g": raw_copy.get("nutrition_per_100g"),
+        }
+    )
+    resolved_domain: Literal["food", "cosmetics"] = (
+        detected_domain
+        or normalize_product_type(
+            str(raw_copy.get("product_type") or raw_copy.get("category") or domain_hint or "")
+        )
+        or "food"
+    )
+
+    schema_obj = parse_domain_extraction_dict(raw_copy, resolved_domain)
+    structured = schema_to_product_extraction_result(
+        schema_obj,
+        panel_index=panel_index,
+        raw_ocr_text=raw_ocr_text,
+        image_hashes=list(image_hashes),
+        model_used=model_used,
+    )
+
+    # Carry over extra optional fields not directly on FoodExtractionSchema/CosmeticExtractionSchema.
+    extra_updates: dict[str, Any] = {}
+    variant_ef = _coerce_extracted_field(
+        raw_copy.get("variant"),
+        expected_kind="str",
+        panel_index=panel_index,
+        default_region="front_panel",
+    )
+    if variant_ef.value is not None:
+        extra_updates["variant"] = variant_ef
+    claims_ef = _coerce_extracted_field(
+        raw_copy.get("claims"),
+        expected_kind="list",
+        panel_index=panel_index,
+        default_region="front_panel",
+    )
+    if claims_ef.value is not None:
+        extra_updates["claims"] = claims_ef
+    warnings_ef = _coerce_extracted_field(
+        raw_copy.get("warnings"),
+        expected_kind="list",
+        panel_index=panel_index,
+        default_region="other",
+    )
+    if warnings_ef.value is not None and not structured.warnings.value:
+        extra_updates["warnings"] = warnings_ef
+    if resolved_domain == "food" and raw_copy.get("nutrition_per_serving"):
+        serv_ef = _coerce_extracted_field(
+            raw_copy.get("nutrition_per_serving"),
+            expected_kind="dict",
+            panel_index=panel_index,
+            default_region="nutrition_facts",
+        )
+        if serv_ef.value is not None:
+            extra_updates["nutrition_per_serving"] = serv_ef
+    sub_cat_val = _clean_scalar(raw_copy.get("sub_category"))
+    if sub_cat_val:
+        extra_updates["sub_category"] = ExtractedField(
+            value=sub_cat_val,
+            confidence="medium",
+            source=f"panel_{panel_index}:front_panel",
+            image_index=panel_index,
+            region="front_panel",
+        )
+    if extra_updates:
+        structured = validate_extraction(structured.model_copy(update=extra_updates))
+
+    if not _has_any_populated_extraction_field(structured):
+        if raw_copy.get("unusable_reasons"):
+            transcription = LabelRegionTranscription.model_validate(raw_copy)
+            return "retake", None, _build_retake_payload(transcription)
+        return "empty", None, None
+
+    return "ok", structured, None
+
+
+async def _run_single_call_vision_async(
     *,
     targets: Sequence[LLMProviderTarget],
     image_urls: list[str],
-    image_hash: str,
+    image_hashes: Sequence[str],
     panel_index: int,
     max_retries: int,
     backoff_base_seconds: float,
@@ -1496,210 +1684,70 @@ async def _run_two_pass_single_target_sequence_async(
     Optional[str],
     bool,
 ]:
-    """Run Pass 1 (transcription + domain detection) then Pass 2 (domain-specific schema structuring)."""
-    pass1_content: list[dict[str, Any]] = [
-        {"type": "text", "text": PASS1_TRANSCRIPTION_USER_PROMPT}
+    """Run single-call multimodal Gemini Vision extraction with fast failover."""
+    user_content: list[dict[str, Any]] = [
+        {"type": "text", "text": GEMINI_VISION_LABEL_USER_PROMPT}
     ]
     for url in image_urls:
-        pass1_content.append({"type": "image_url", "image_url": {"url": url}})
+        user_content.append({"type": "image_url", "image_url": {"url": url}})
 
-    pass1_messages = [
-        {"role": "system", "content": PASS1_TRANSCRIPTION_SYSTEM_PROMPT},
-        {"role": "user", "content": pass1_content},
+    vision_messages = [
+        {"role": "system", "content": GEMINI_VISION_LABEL_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
     ]
 
-    p1_res = await post_chat_json_async(
+    res = await post_chat_json_async(
         targets=targets,
-        messages=pass1_messages,
+        messages=vision_messages,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
-        repair_validator=LabelRegionTranscription.model_validate,
+        repair_validator=lambda obj: _parse_single_call_vision_payload(
+            obj,
+            panel_index=panel_index,
+            image_hashes=image_hashes,
+            model_used=targets[0].model,
+            domain_hint=domain_hint,
+        ),
         budget=budget,
         http_client_cls=httpx.AsyncClient,
     )
-    if p1_res.parsed is None:
+
+    if res.parsed is None:
         return (
             None,
-            p1_res.retryable,
-            p1_res.error,
+            res.retryable,
+            res.error,
             None,
-            p1_res.provider_used,
-            p1_res.model_used,
-            p1_res.used_fallback,
+            res.provider_used,
+            res.model_used,
+            res.used_fallback,
         )
 
-    transcription: LabelRegionTranscription = p1_res.parsed
-    if not transcription.image_quality_ok:
-        logger.info("[SCAN] step=vision_pass1 image_quality_ok=false")
+    status_kind, structured, retake_payload = res.parsed
+    if status_kind == "retake":
+        logger.info("[SCAN] step=vision_single_call image_quality_ok=false")
         return (
             None,
             False,
             "retake_photo",
-            _build_retake_payload(transcription),
-            p1_res.provider_used,
-            p1_res.model_used,
-            p1_res.used_fallback,
+            retake_payload,
+            res.provider_used,
+            res.model_used,
+            res.used_fallback,
         )
-
-    logger.info("[SCAN] step=vision_pass1 image_quality_ok=true")
-    transcribed_text = _transcription_to_ocr_text(transcription)
-    if not transcribed_text:
-        if transcription.unusable_reasons:
-            return (
-                None,
-                False,
-                "retake_photo",
-                _build_retake_payload(transcription),
-                p1_res.provider_used,
-                p1_res.model_used,
-                p1_res.used_fallback,
-            )
+    if status_kind == "empty" or structured is None:
         return (
             None,
             True,
             "empty_extraction",
             None,
-            p1_res.provider_used,
-            p1_res.model_used,
-            p1_res.used_fallback,
+            res.provider_used,
+            res.model_used,
+            res.used_fallback,
         )
 
-    # Start Pass 2 on the provider/model that succeeded Pass 1 so down primaries aren't retried twice.
-    p2_start_idx = 0
-    for idx, t in enumerate(targets):
-        if t.provider == p1_res.provider_used and (
-            t.model == p1_res.model_used or t.vision_model == p1_res.model_used
-        ):
-            p2_start_idx = idx
-            break
-    pass2_targets = list(targets[p2_start_idx:]) or list(targets)
-
-    # Step 1 domain resolution before Pass 2 structured extraction.
-    resolved_domain: Literal["food", "cosmetics"] = (
-        detect_domain_from_inputs(category_hint=domain_hint, transcription=transcription)
-        or "food"
-    )
-    pass2_system_prompt, _ = select_domain_prompt_and_schema(resolved_domain)
-
-    transcription_json = transcription.model_dump_json(exclude_none=False)
-    pass2_messages = [
-        {"role": "system", "content": pass2_system_prompt},
-        {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
-    ]
-
-    p2_res = await post_chat_json_async(
-        targets=pass2_targets,
-        messages=pass2_messages,
-        max_retries=max_retries,
-        backoff_base_seconds=backoff_base_seconds,
-        repair_validator=lambda obj: _parse_domain_or_legacy_pass2(
-            obj,
-            domain=resolved_domain,
-            panel_index=panel_index,
-            transcription=transcription,
-            image_hash=image_hash,
-            model_used=pass2_targets[0].model,
-        ),
-        budget=budget,
-        http_client_cls=httpx.AsyncClient,
-    )
-    if p2_res.parsed is None:
-        logger.info("[SCAN] step=vision_pass2 non_null_fields=0; using Pass-1 transcription fallback")
-        from safescan_engines.health.ingredient_matcher import split_ingredients as _split_ing
-
-        raw_ing_list = _split_ing(transcription.ingredients or "")
-        front_lines = [
-            ln.strip()
-            for ln in (transcription.front_panel or "").splitlines()
-            if ln.strip() and len(ln.strip()) >= 2
-        ]
-        fallback_name = front_lines[0][:120] if front_lines else None
-        fallback_cat: Optional[Literal["food", "cosmetic"]] = (
-            "cosmetic" if resolved_domain == "cosmetics" else "food"
-        )
-        fallback_structured = ProductExtractionResult(
-            product_name=ExtractedField(
-                value=fallback_name,
-                confidence="low" if fallback_name else None,
-                region="front_panel" if fallback_name else None,
-                source="vision_pass1",
-            ),
-            category=ExtractedField(
-                value=fallback_cat,
-                confidence="low",
-                region="front_panel",
-                source="vision_pass1",
-            ),
-            ingredients=ExtractedField(
-                value=raw_ing_list or None,
-                confidence="medium" if raw_ing_list else None,
-                region="ingredients" if raw_ing_list else None,
-                source="vision_pass1" if raw_ing_list else None,
-            ),
-            raw_ocr_text=transcribed_text,
-            panel_index=panel_index,
-            image_hash=image_hash,
-            model_used=p1_res.model_used,
-            extraction_notes=["Structured Pass 2 unavailable; preserved Pass 1 label transcription."],
-        )
-        return (
-            fallback_structured,
-            False,
-            None,
-            None,
-            p1_res.provider_used,
-            p1_res.model_used,
-            p1_res.used_fallback or p2_res.used_fallback,
-        )
-
-    structured: ProductExtractionResult = p2_res.parsed
-
-    # If extracted content flips domain (e.g., initial guess was 'food' but INCI/title is 'cosmetics'),
-    # automatically re-extract using the matching domain's dedicated schema and prompt.
-    detected_after = detect_product_type(
-        {
-            "product_name": structured.product_name.value,
-            "brand": structured.brand.value,
-            "ingredients": structured.ingredients.value or [],
-            "raw_ocr_text": structured.raw_ocr_text,
-            "cdsco_license_number": structured.cdsco_license_number.value,
-            "fssai_license_number": structured.fssai_license_number.value,
-            "nutrition_facts": structured.nutrition_per_100g.value or {},
-        }
-    )
-    if detected_after is not None and detected_after != resolved_domain:
-        logger.info(
-            "[SCAN] step=vision_pass2 domain_flipped from=%s to=%s; re-extracting",
-            resolved_domain,
-            detected_after,
-        )
-        flipped_prompt, _ = select_domain_prompt_and_schema(detected_after)
-        re_messages = [
-            {"role": "system", "content": flipped_prompt},
-            {"role": "user", "content": build_pass2_user_prompt(transcription_json)},
-        ]
-        re_res = await post_chat_json_async(
-            targets=pass2_targets,
-            messages=re_messages,
-            max_retries=max_retries,
-            backoff_base_seconds=backoff_base_seconds,
-            repair_validator=lambda obj: _parse_domain_or_legacy_pass2(
-                obj,
-                domain=detected_after,
-                panel_index=panel_index,
-                transcription=transcription,
-                image_hash=image_hash,
-                model_used=pass2_targets[0].model,
-            ),
-            budget=budget,
-            http_client_cls=httpx.AsyncClient,
-        )
-        if re_res.parsed is not None:
-            p2_res = re_res
-            structured = re_res.parsed
-
-    if p2_res.model_used and structured.model_used != p2_res.model_used:
-        structured = structured.model_copy(update={"model_used": p2_res.model_used})
+    if res.model_used and structured.model_used != res.model_used:
+        structured = structured.model_copy(update={"model_used": res.model_used})
 
     populated_fields = [
         name
@@ -1708,29 +1756,30 @@ async def _run_two_pass_single_target_sequence_async(
         and getattr(structured, name).value is not None
     ]
     logger.info(
-        "[SCAN] step=vision_pass2 non_null_fields=%s",
+        "[SCAN] step=vision_single_call model=%s fallback=%s non_null_fields=%s",
+        res.model_used,
+        res.used_fallback,
         ",".join(populated_fields) if populated_fields else "none",
     )
 
-    used_fb = (
-        p1_res.used_fallback
-        or p2_res.used_fallback
-        or (p2_res.provider_used == CLOUDFLARE_PROVIDER and targets[0].provider == GROQ_PROVIDER)
-    )
     return (
         structured,
         False,
         None,
         None,
-        p2_res.provider_used or p1_res.provider_used,
-        p2_res.model_used or p1_res.model_used,
-        used_fb,
+        res.provider_used,
+        res.model_used,
+        res.used_fallback,
     )
 
 
 async def extract_label_with_vision_async(
     image_bytes: bytes,
     *,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -1743,10 +1792,10 @@ async def extract_label_with_vision_async(
     model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
-    primary_timeout: float = 18.0,
-    fallback_timeout: float = 10.0,
-    max_retries: int = 2,
-    backoff_base_seconds: float = 0.75,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     require_provider_params: bool = False,
     panel_index: int = 0,
     domain_hint: Optional[str] = None,
@@ -1755,12 +1804,16 @@ async def extract_label_with_vision_async(
     cache_max_size: int = 256,
     budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
-    """Two-pass Vision extraction via Groq primary -> Cloudflare fallback with provider-namespaced cache."""
+    """Single-call multimodal Vision extraction via Gemini 2.5 Flash -> Gemini 2.0 Flash."""
     del require_provider_params
     if not image_bytes:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
 
     targets = _resolve_ocr_targets(
+        gemini_api_key=gemini_api_key,
+        gemini_base_url=gemini_base_url,
+        gemini_primary_model=gemini_primary_model,
+        gemini_fallback_model=gemini_fallback_model,
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -1793,10 +1846,8 @@ async def extract_label_with_vision_async(
         if cached is not None:
             return cached
 
-    from safescan_engines.ocr.preprocess import prepare_vision_images
-
     try:
-        image_urls = await asyncio.to_thread(prepare_vision_images, image_bytes)
+        image_url = await asyncio.to_thread(encode_image_for_vision, image_bytes)
     except Exception as exc:
         return VisionExtractionOutcome(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
@@ -1810,10 +1861,10 @@ async def extract_label_with_vision_async(
         provider_used,
         model_used,
         used_fallback,
-    ) = await _run_two_pass_single_target_sequence_async(
+    ) = await _run_single_call_vision_async(
         targets=targets,
-        image_urls=image_urls,
-        image_hash=image_hash,
+        image_urls=[image_url],
+        image_hashes=[image_hash],
         panel_index=panel_index,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
@@ -1832,67 +1883,6 @@ async def extract_label_with_vision_async(
             provider_used=provider_used or primary_target.provider,
         )
 
-    # If primary succeeded with an empty/low-confidence extraction and a secondary target exists, try it.
-    low_confidence = structured is not None and _is_low_confidence_extraction(structured)
-    if (
-        (low_confidence or error_reason == "empty_extraction")
-        and not used_fallback
-        and len(targets) > 1
-    ):
-        (
-            alt_structured,
-            _,
-            alt_error,
-            alt_retake,
-            alt_provider,
-            alt_model,
-            _,
-        ) = await _run_two_pass_single_target_sequence_async(
-            targets=targets[1:],
-            image_urls=image_urls,
-            image_hash=image_hash,
-            panel_index=panel_index,
-            max_retries=max_retries,
-            backoff_base_seconds=backoff_base_seconds,
-            domain_hint=domain_hint,
-            budget=budget,
-        )
-        if alt_retake is not None:
-            return VisionExtractionOutcome(
-                extraction=None,
-                structured_extraction=None,
-                model_used=alt_model or targets[1].model,
-                retried_fallback_model=True,
-                error="retake_photo",
-                retake_photo=alt_retake,
-                provider_used=alt_provider or targets[1].provider,
-            )
-        if alt_structured is not None and not _is_low_confidence_extraction(alt_structured):
-            outcome = VisionExtractionOutcome(
-                extraction=product_extraction_to_vision_extraction(alt_structured),
-                structured_extraction=alt_structured,
-                model_used=alt_model or targets[1].model,
-                retried_fallback_model=True,
-                provider_used=alt_provider or targets[1].provider,
-            )
-            if use_cache:
-                store_key = build_vision_cache_key(
-                    image_hash,
-                    provider=outcome.provider_used or targets[1].provider,
-                    model=outcome.model_used or targets[1].model,
-                    domain_hint=domain_hint,
-                )
-                _VISION_CACHE.set(
-                    store_key,
-                    outcome,
-                    ttl_seconds=cache_ttl_seconds,
-                    max_size=cache_max_size,
-                )
-            return outcome
-        if structured is None:
-            error_reason = alt_error or error_reason
-            used_fallback = True
-
     if structured is not None:
         eff_provider = provider_used or primary_target.provider
         eff_model = model_used or primary_target.model
@@ -1900,7 +1890,7 @@ async def extract_label_with_vision_async(
             extraction=product_extraction_to_vision_extraction(structured),
             structured_extraction=structured,
             model_used=eff_model,
-            retried_fallback_model=used_fallback or (eff_provider == CLOUDFLARE_PROVIDER),
+            retried_fallback_model=used_fallback,
             provider_used=eff_provider,
         )
         if use_cache:
@@ -1930,6 +1920,10 @@ async def extract_label_with_vision_async(
 async def extract_panels_with_vision_async(
     panels: Sequence[bytes],
     *,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -1942,17 +1936,17 @@ async def extract_panels_with_vision_async(
     model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     base_url: Optional[str] = None,
-    primary_timeout: float = 18.0,
-    fallback_timeout: float = 10.0,
-    max_retries: int = 2,
-    backoff_base_seconds: float = 0.75,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     domain_hint: Optional[str] = None,
     use_cache: bool = True,
     cache_ttl_seconds: int = 3600,
     cache_max_size: int = 256,
     budget: Optional[ScanCallBudget] = None,
 ) -> VisionExtractionOutcome:
-    """Extract 1-4 packaging panels, chunking into <= 3 images per Groq request and coalescing."""
+    """Extract 1-4 packaging panels in a single multimodal Gemini Vision call."""
     valid_panels = [b for b in panels if b]
     if not valid_panels:
         return VisionExtractionOutcome(extraction=None, model_used=None, error="empty_image")
@@ -1960,6 +1954,10 @@ async def extract_panels_with_vision_async(
     if len(valid_panels) == 1:
         return await extract_label_with_vision_async(
             valid_panels[0],
+            gemini_api_key=gemini_api_key,
+            gemini_base_url=gemini_base_url,
+            gemini_primary_model=gemini_primary_model,
+            gemini_fallback_model=gemini_fallback_model,
             groq_api_key=groq_api_key,
             groq_model=groq_model,
             groq_base_url=groq_base_url,
@@ -1985,6 +1983,10 @@ async def extract_panels_with_vision_async(
         )
 
     targets = _resolve_ocr_targets(
+        gemini_api_key=gemini_api_key,
+        gemini_base_url=gemini_base_url,
+        gemini_primary_model=gemini_primary_model,
+        gemini_fallback_model=gemini_fallback_model,
         groq_api_key=groq_api_key,
         groq_model=groq_model,
         groq_base_url=groq_base_url,
@@ -2027,94 +2029,52 @@ async def extract_panels_with_vision_async(
             extraction=None, model_used=None, error=f"encode_failed:{exc}"
         )
 
-    # Chunk into batches of at most 3 images (panels[:3], panels[3:]) so Groq never rejects >3 images.
-    panel_batches: list[list[tuple[int, str, str]]] = [
-        [
-            (idx, panel_hashes[idx], encoded_urls[idx])
-            for idx in range(start, min(start + GROQ_MAX_IMAGES_PER_REQUEST, len(valid_panels)))
-        ]
-        for start in range(0, len(valid_panels), GROQ_MAX_IMAGES_PER_REQUEST)
-    ]
+    (
+        structured,
+        retryable,
+        error_reason,
+        retake_payload,
+        provider_used,
+        model_used,
+        used_fallback,
+    ) = await _run_single_call_vision_async(
+        targets=targets,
+        image_urls=encoded_urls,
+        image_hashes=panel_hashes,
+        panel_index=0,
+        max_retries=max_retries,
+        backoff_base_seconds=backoff_base_seconds,
+        domain_hint=domain_hint,
+        budget=budget,
+    )
 
-    structured_results: list[ProductExtractionResult] = []
-    retake_payloads: list[dict[str, Any]] = []
-    providers_used: list[str] = []
-    models_used: list[str] = []
-    used_fallback_any = False
-    last_error: Optional[str] = None
-
-    for batch in panel_batches:
-        batch_urls = [item[2] for item in batch]
-        batch_panel_idx = batch[0][0]
-        batch_hash = batch[0][1]
-        (
-            b_struct,
-            _,
-            b_err,
-            b_retake,
-            b_prov,
-            b_model,
-            b_fb,
-        ) = await _run_two_pass_single_target_sequence_async(
-            targets=targets,
-            image_urls=batch_urls,
-            image_hash=batch_hash,
-            panel_index=batch_panel_idx,
-            max_retries=max_retries,
-            backoff_base_seconds=backoff_base_seconds,
-            domain_hint=domain_hint,
-            budget=budget,
-        )
-        if b_fb:
-            used_fallback_any = True
-        if b_prov:
-            providers_used.append(b_prov)
-        if b_model:
-            models_used.append(b_model)
-        if b_retake is not None:
-            b_retake["panel_index"] = batch_panel_idx
-            retake_payloads.append(b_retake)
-        elif b_struct is not None:
-            structured_results.append(
-                b_struct.model_copy(
-                    update={"image_hashes": [item[1] for item in batch]}
-                )
-            )
-        else:
-            last_error = b_err
-
-    if not structured_results and retake_payloads:
+    if retake_payload is not None:
         return VisionExtractionOutcome(
             extraction=None,
             structured_extraction=None,
-            model_used=models_used[0] if models_used else primary_target.model,
-            retried_fallback_model=used_fallback_any,
+            model_used=model_used or primary_target.model,
+            retried_fallback_model=used_fallback,
             error="retake_photo",
-            retake_photo=retake_payloads[0],
-            provider_used=providers_used[0] if providers_used else primary_target.provider,
+            retake_photo=retake_payload,
+            provider_used=provider_used or primary_target.provider,
         )
 
-    merged_structured = merge_product_extractions(structured_results)
-    if merged_structured is None:
+    if structured is None:
         return VisionExtractionOutcome(
             extraction=None,
             model_used=None,
-            retried_fallback_model=used_fallback_any or (len(targets) > 1),
-            error=last_error or "empty_extraction",
+            retried_fallback_model=used_fallback or (len(targets) > 1 and retryable),
+            error=error_reason or "empty_extraction",
             provider_used=None,
         )
 
-    eff_provider = (
-        CLOUDFLARE_PROVIDER
-        if CLOUDFLARE_PROVIDER in providers_used and len(set(providers_used)) == 1
-        else (providers_used[0] if providers_used else primary_target.provider)
-    )
-    eff_model = "+".join(dict.fromkeys(models_used)) or primary_target.model
+    eff_provider = provider_used or primary_target.provider
+    eff_model = model_used or primary_target.model
     outcome = VisionExtractionOutcome(
-        extraction=product_extraction_to_vision_extraction(merged_structured),
-        structured_extraction=merged_structured,
+        extraction=product_extraction_to_vision_extraction(structured),
+        structured_extraction=structured,
         model_used=eff_model,
-        retried_fallback_model=used_fallback_any or (eff_provider == CLOUDFLARE_PROVIDER),
+        retried_fallback_model=used_fallback,
         provider_used=eff_provider,
     )
     if use_cache:
@@ -2140,10 +2100,10 @@ async def extract_label_with_openrouter_vision_async(
     model: str = _DEFAULT_PRIMARY_MODEL,
     fallback_model: Optional[str] = None,
     base_url: str = _DEFAULT_BASE_URL,
-    primary_timeout: float = 18.0,
-    fallback_timeout: float = 15.0,
-    max_retries: int = 2,
-    backoff_base_seconds: float = 0.75,
+    primary_timeout: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     require_provider_params: bool = False,
     panel_index: int = 0,
     domain_hint: Optional[str] = None,
@@ -2166,6 +2126,7 @@ async def extract_label_with_openrouter_vision_async(
         backoff_base_seconds=backoff_base_seconds,
         require_provider_params=require_provider_params,
         panel_index=panel_index,
+        domain_hint=domain_hint,
         use_cache=use_cache,
         cache_ttl_seconds=cache_ttl_seconds,
         cache_max_size=cache_max_size,

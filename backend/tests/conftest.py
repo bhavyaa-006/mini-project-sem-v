@@ -12,6 +12,7 @@ import pytest
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 _SENSITIVE_KEYS = (
+    "GEMINI_API_KEY",
     "GROQ_API_KEY",
     "CLOUDFLARE_ACCOUNT_ID",
     "CLOUDFLARE_API_TOKEN",

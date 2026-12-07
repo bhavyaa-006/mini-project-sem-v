@@ -258,8 +258,8 @@ def test_high_res_exif_portrait_upload_downscales_extracts_and_runs_openrouter(
     monkeypatch.setattr(pytesseract, "image_to_string", fake_image_to_string)
     monkeypatch.setattr(pytesseract, "image_to_data", lambda *args, **kwargs: empty_dict)
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-key")
-    monkeypatch.setattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "gem-test-key")
+    monkeypatch.setattr(settings, "GEMINI_PRIMARY_MODEL", "gemini-2.5-flash")
 
     openrouter_calls = []
 

@@ -8,10 +8,7 @@ import pytest
 from PIL import Image
 
 from app.core.config import settings
-from safescan_engines.extraction_schema import (
-    COSMETIC_EXTRACTION_PROMPT,
-    FOOD_EXTRACTION_PROMPT,
-)
+from safescan_engines.legal_metrology.prompts import GEMINI_VISION_LABEL_SYSTEM_PROMPT
 
 
 def _auth_headers(client, prefix: str = "ds") -> dict[str, str]:
@@ -34,13 +31,13 @@ def _make_jpeg_bytes(width: int = 320, height: int = 240, color: tuple[int, int,
 
 
 def _fake_chat_resp(content: str) -> httpx.Response:
-    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=req)
 
 
 def test_shampoo_text_search_uses_cosmetic_pipeline_with_null_nutrition_and_nutriscore(client, monkeypatch):
     headers = _auth_headers(client, "shampoo-text")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-domain")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-domain")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     seen_prompts: list[str] = []
@@ -131,7 +128,7 @@ def test_shampoo_text_search_uses_cosmetic_pipeline_with_null_nutrition_and_nutr
 
 def test_shampoo_image_scan_selects_cosmetic_prompt_and_preserves_zero_food_fields(client, monkeypatch):
     headers = _auth_headers(client, "shampoo-scan")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-domain")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-domain")
 
     seen_prompts: list[str] = []
 
@@ -148,16 +145,9 @@ def test_shampoo_image_scan_selects_cosmetic_prompt_and_preserves_zero_food_fiel
         async def post(self, url, headers=None, json=None):
             sys_prompt = json["messages"][0]["content"]
             seen_prompts.append(sys_prompt)
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "SilkRoots Repair Hair Conditioner 180 ml", '
-                    '"ingredients": "Aqua, Cetearyl Alcohol, Argania Spinosa Kernel Oil, Parfum, Linalool", '
-                    '"legal_block": "MRP Rs 349.00 Net Qty 180 ml M-COS/7712 For external use only", '
-                    '"detected_product_type": "cosmetics", "image_quality_ok": true}'
-                )
-            assert sys_prompt is COSMETIC_EXTRACTION_PROMPT
             return _fake_chat_resp(
-                '{"product_type": "cosmetics", '
+                '{"image_quality_ok": true, '
+                '"product_type": "cosmetics", '
                 '"product_name": "SilkRoots Repair Hair Conditioner", '
                 '"brand": "SilkRoots", '
                 '"category": "Hair Conditioner", '
@@ -166,6 +156,7 @@ def test_shampoo_image_scan_selects_cosmetic_prompt_and_preserves_zero_food_fiel
                 '"active_ingredients": ["Argania Spinosa Kernel Oil"], '
                 '"fragrance_and_allergens": ["Parfum", "Linalool"], '
                 '"skin_or_hair_type": "Dry & Damaged Hair", '
+                '"nutrition_per_100g": {"fiber_g": 0, "salt_g": 0}, '
                 '"cosmetic_compliance": {'
                 '  "cdsco_license": "M-COS/7712", '
                 '  "mrp": "₹349.00", '
@@ -193,8 +184,7 @@ def test_shampoo_image_scan_selects_cosmetic_prompt_and_preserves_zero_food_fiel
     )
     assert res.status_code == 200, res.text
     body = res.json()
-    assert COSMETIC_EXTRACTION_PROMPT in seen_prompts
-    assert FOOD_EXTRACTION_PROMPT not in seen_prompts
+    assert seen_prompts == [GEMINI_VISION_LABEL_SYSTEM_PROMPT]
     assert body["category"] == "cosmetic"
     assert body["nutrition_per_100g"] is None
     assert body["nutri_score"] is None
@@ -209,10 +199,11 @@ def test_shampoo_image_scan_selects_cosmetic_prompt_and_preserves_zero_food_fiel
 
 def test_food_text_search_and_scan_populate_nutrition_fssai_veg_and_allergens(client, monkeypatch):
     headers = _auth_headers(client, "food-domain")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-domain")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-domain")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     seen_prompts: list[str] = []
+    tavily_calls = 0
 
     class MockAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -229,7 +220,9 @@ def test_food_text_search_and_scan_populate_nutrition_fssai_veg_and_allergens(cl
             return httpx.Response(200, json={"products": [], "count": 0}, request=req)
 
         async def post(self, url, headers=None, json=None):
+            nonlocal tavily_calls
             if "tavily.com" in str(url):
+                tavily_calls += 1
                 req = httpx.Request("POST", str(url))
                 return httpx.Response(
                     200,
@@ -245,18 +238,12 @@ def test_food_text_search_and_scan_populate_nutrition_fssai_veg_and_allergens(cl
                     request=req,
                 )
             sys_prompt = json["messages"][0]["content"]
+            user_content = json["messages"][1]["content"]
             seen_prompts.append(sys_prompt)
-            if "verbatim packaging label transcriber" in sys_prompt:
+            if isinstance(user_content, list):
                 return _fake_chat_resp(
-                    '{"front_panel": "NutriCrisp Oats Biscuits 100 g Veg", '
-                    '"ingredients": "Whole Wheat Flour, Rolled Oats, Sugar, Vegetable Oil, INS 322. Contains Wheat, Soy.", '
-                    '"nutrition_facts": "Per 25g serve: Energy 471 kJ, Fat 4g, Saturated Fat 1.5g, Carbohydrates 17g, Sugars 4.5g, Protein 2g, Fiber 1g, Salt 0.15g", '
-                    '"legal_block": "MRP Rs 45.00 Net Wt 100 g FSSAI Lic No 10012011000555 MFD 01/2026 EXP 12/2026 Batch F12 Mfd by CrispCo Foods Mumbai 400001 India", '
-                    '"detected_product_type": "food", "image_quality_ok": true}'
-                )
-            if sys_prompt is FOOD_EXTRACTION_PROMPT:
-                return _fake_chat_resp(
-                    '{"product_type": "food", '
+                    '{"image_quality_ok": true, '
+                    '"product_type": "food", '
                     '"product_name": "NutriCrisp Oats Biscuits", '
                     '"brand": "NutriCrisp", '
                     '"category": "Biscuits", '
@@ -304,8 +291,9 @@ def test_food_text_search_and_scan_populate_nutrition_fssai_veg_and_allergens(cl
     assert tbody["cdsco_license"] is None
     assert tbody["cosmetic_compliance"] is None
 
-    # 2) Packaged food image scan
+    # 2) Packaged food image scan (skips Tavily when Gemini Vision extracts label fields)
     seen_prompts.clear()
+    tavily_calls = 0
     scan_res = client.post(
         "/api/v1/scan/upload",
         files=[("files", ("biscuits.jpg", _make_jpeg_bytes(344, 244, (244, 243, 240)), "image/jpeg"))],
@@ -313,8 +301,8 @@ def test_food_text_search_and_scan_populate_nutrition_fssai_veg_and_allergens(cl
     )
     assert scan_res.status_code == 200, scan_res.text
     sbody = scan_res.json()
-    assert FOOD_EXTRACTION_PROMPT in seen_prompts
-    assert COSMETIC_EXTRACTION_PROMPT not in seen_prompts
+    assert seen_prompts == [GEMINI_VISION_LABEL_SYSTEM_PROMPT]
+    assert tavily_calls == 0
     assert sbody["category"] == "food"
     assert sbody["nutrition_per_100g"]["energy_kcal"] == pytest.approx(450.29, rel=1e-2)
     assert sbody["nutrition_per_100g"]["sodium_mg"] == pytest.approx(240.0, rel=1e-2)

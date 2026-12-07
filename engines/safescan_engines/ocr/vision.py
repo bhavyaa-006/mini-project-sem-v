@@ -1,4 +1,4 @@
-"""Vision-Direct label extraction & OCR text structuring backed by the shared Groq/Cloudflare LLM router."""
+"""Vision-Direct label extraction & OCR text structuring backed by Google Gemini."""
 
 from safescan_engines.extraction_schema import (
     COSMETIC_EXTRACTION_PROMPT,
@@ -34,8 +34,14 @@ from safescan_engines.legal_metrology.ai_parser import (
 )
 from safescan_engines.llm_client import (
     DEFAULT_CLOUDFLARE_MODEL,
+    DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_FALLBACK_MODEL,
+    DEFAULT_GEMINI_PRIMARY_MODEL,
     DEFAULT_GROQ_BASE_URL,
     DEFAULT_GROQ_MODEL,
+    GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    GEMINI_MAX_IMAGES_PER_REQUEST,
+    GEMINI_PRIMARY_TIMEOUT_SECONDS,
     GROQ_MAX_IMAGES_PER_REQUEST,
     ScanCallBudget,
     coalesce_json_objects,
@@ -47,9 +53,15 @@ from safescan_engines.llm_client import (
 __all__ = [
     "COSMETIC_EXTRACTION_PROMPT",
     "DEFAULT_CLOUDFLARE_MODEL",
+    "DEFAULT_GEMINI_BASE_URL",
+    "DEFAULT_GEMINI_FALLBACK_MODEL",
+    "DEFAULT_GEMINI_PRIMARY_MODEL",
     "DEFAULT_GROQ_BASE_URL",
     "DEFAULT_GROQ_MODEL",
     "FOOD_EXTRACTION_PROMPT",
+    "GEMINI_FALLBACK_TIMEOUT_SECONDS",
+    "GEMINI_MAX_IMAGES_PER_REQUEST",
+    "GEMINI_PRIMARY_TIMEOUT_SECONDS",
     "GROQ_MAX_IMAGES_PER_REQUEST",
     "INDIAN_COSMETIC_LOOKUP_PROMPT",
     "INDIAN_FOOD_LOOKUP_PROMPT",

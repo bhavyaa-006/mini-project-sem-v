@@ -34,7 +34,11 @@ def _make_jpeg_bytes(width: int = 320, height: int = 240) -> bytes:
     return buf.getvalue()
 
 
-def _fake_chat_resp(content: str, *, url: str = "https://api.groq.com/openai/v1/chat/completions") -> httpx.Response:
+def _fake_chat_resp(
+    content: str,
+    *,
+    url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+) -> httpx.Response:
     req = httpx.Request("POST", url)
     return httpx.Response(
         200,
@@ -163,10 +167,10 @@ def test_select_domain_prompt_and_schema_and_keyword_detection():
     assert detect_domain_from_inputs(category_hint="food", product_name="Item") == "food"
 
 
-def test_vision_two_step_domain_flip_reextracts_under_cosmetic_schema(monkeypatch):
-    seen_system_prompts: list[str] = []
+def test_vision_single_call_extracts_cosmetic_schema_and_strips_zero_nutrients(monkeypatch):
+    seen_calls: list[dict] = []
 
-    class FlipAsyncClient:
+    class SingleCallCosmeticClient:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -177,43 +181,29 @@ def test_vision_two_step_domain_flip_reextracts_under_cosmetic_schema(monkeypatc
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
-            seen_system_prompts.append(sys_prompt)
-            # Pass 1 transcription intentionally has a neutral/ambiguous front panel without keywords
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "LuxeGlow Botanicals Elixir 150 ml", "ingredients": null, '
-                    '"legal_block": "MRP Rs 450.00 Net Qty 150 ml", "image_quality_ok": true}'
-                )
-            # Initial Pass 2 (FOOD prompt assumed because no keywords) reveals Aqua + Shampoo -> flip!
-            if sys_prompt is FOOD_EXTRACTION_PROMPT:
-                return _fake_chat_resp(
-                    '{"product_type": "food", "product_name": "LuxeGlow Silk Conditioner", '
-                    '"category": "Hair Conditioner", "ingredients": ["Aqua", "Cetearyl Alcohol", "Behentrimonium Chloride", "Dimethicone"], '
-                    '"match_confidence": "high"}'
-                )
-            # Re-extraction must immediately use COSMETIC_EXTRACTION_PROMPT
-            assert sys_prompt is COSMETIC_EXTRACTION_PROMPT
+            seen_calls.append(dict(json or {}))
             return _fake_chat_resp(
-                '{"product_type": "cosmetics", "product_name": "LuxeGlow Silk Conditioner", '
-                '"brand": "LuxeGlow", "category": "Hair Conditioner", '
+                '{"image_quality_ok": true, "product_type": "cosmetics", '
+                '"product_name": "LuxeGlow Silk Conditioner", '
+                '"brand": "LuxeGlow", "category": "cosmetic", "sub_category": "Hair Conditioner", '
                 '"ingredients": ["Aqua", "Cetearyl Alcohol", "Behentrimonium Chloride", "Dimethicone", "Parfum"], '
+                '"nutrition_per_100g": {"energy_kcal": 0, "fiber_g": 0, "salt_g": 0}, '
                 '"active_ingredients": ["Hydrolyzed Silk Protein 1%"], '
                 '"fragrance_and_allergens": ["Parfum"], '
-                '"cosmetic_compliance": {"cdsco_license": "M-COS/991", "mrp": "₹450.00", "net_quantity": "150 ml", "pao_months": "12M"}, '
-                '"match_confidence": "high"}'
+                '"cdsco_license_number": "M-COS/991", "mrp": "₹450.00", '
+                '"net_quantity": "150 ml", "pao_months": "12M"}'
             )
 
-    monkeypatch.setattr(httpx, "AsyncClient", FlipAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", SingleCallCosmeticClient)
 
     outcome = asyncio.run(
         extract_label_with_vision_async(
             _make_jpeg_bytes(350, 260),
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
             use_cache=False,
         )
     )
-    assert COSMETIC_EXTRACTION_PROMPT in seen_system_prompts
+    assert len(seen_calls) == 1
     assert outcome.structured_extraction is not None
     assert outcome.structured_extraction.category.value == "cosmetic"
     assert outcome.structured_extraction.active_ingredients.value == ["Hydrolyzed Silk Protein 1%"]
@@ -268,7 +258,7 @@ def test_text_web_and_ocr_classify_then_extract_domain_specific(monkeypatch):
             brand="GlowLab",
             product_name="HydraBarrier Dew",
             snippets=[{"title": "GlowLab HydraBarrier", "url": "https://example.com/dew", "snippet": "30 ml bottle"}],
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert calls[0] is DOMAIN_CLASSIFICATION_PROMPT
@@ -283,7 +273,7 @@ def test_text_web_and_ocr_classify_then_extract_domain_specific(monkeypatch):
     ocr_res = asyncio.run(
         parse_ocr_text_with_llm_async(
             "GlowLab HydraBarrier Dew Net Vol 30 ml MRP Rs 599 M-COS/55",
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert calls[0] is DOMAIN_CLASSIFICATION_PROMPT
@@ -301,7 +291,7 @@ def test_text_web_and_ocr_classify_then_extract_domain_specific(monkeypatch):
             category_hint="auto",
             catalog_records=[],
             web_snippets=[{"title": "GlowLab Serum", "url": "https://example.com/serum", "snippet": "Niacinamide 5%"}],
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert len(calls) == 1

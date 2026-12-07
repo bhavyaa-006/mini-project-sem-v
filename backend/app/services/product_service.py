@@ -49,7 +49,7 @@ _CORE_FOOD_MACROS = (
     "fiber_g",
 )
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
-_WEB_ENRICHMENT_BUDGET_SECONDS = 7.5
+_WEB_ENRICHMENT_BUDGET_SECONDS = 16.0
 _HOT_CACHE_MAX_SIZE = 512
 _HOT_CACHE_TTL_SECONDS = 3600.0
 _HOT_CACHE_LOCK = threading.Lock()
@@ -175,13 +175,12 @@ def needs_web_enrichment(
     record: Optional[Mapping[str, Any]],
     product_type: Optional[str] = None,
 ) -> bool:
-    """Return True whenever any critical identity, ingredients, nutrition, or metrology field is missing."""
+    """Return True only when product identity, ingredients, or food nutrition are missing."""
     if not record:
         return True
 
     name = _non_empty_text(record, "product_name", "product_name_en", "name")
-    brand = _non_empty_text(record, "brands", "brand")
-    if name.casefold() in _EMPTY_NAMES or not brand:
+    if name.casefold() in _EMPTY_NAMES:
         return True
 
     raw_ing_list = record.get("ingredients")
@@ -202,24 +201,8 @@ def needs_web_enrichment(
             if isinstance(nutriments, Mapping)
             else {}
         )
-        if not normalized_macros or any(macro not in normalized_macros for macro in _CORE_FOOD_MACROS):
+        if not normalized_macros:
             return True
-
-    has_net_qty = bool(_non_empty_text(record, "quantity", "product_quantity", "net_quantity"))
-    has_mrp = bool(_non_empty_text(record, "mrp", "mrp_display", "max_retail_price"))
-    has_manufacturer = bool(
-        _non_empty_text(
-            record,
-            "manufacturer",
-            "manufacturer_name",
-            "manufactured_by",
-            "manufacturing_company",
-            "brand_owner",
-            "manufacturing_places",
-        )
-    )
-    if not (has_net_qty and has_mrp and has_manufacturer):
-        return True
 
     return False
 
@@ -301,13 +284,10 @@ async def _enrich_with_web_search(
                 catalog_context=_compact_seed_catalog_context(seed),
                 tavily_api_key=settings.TAVILY_API_KEY,
                 serper_api_key=settings.SERPER_API_KEY,
-                groq_api_key=settings.GROQ_API_KEY,
-                groq_model=settings.GROQ_MODEL,
-                groq_base_url=settings.GROQ_BASE_URL,
-                cloudflare_account_id=settings.CLOUDFLARE_ACCOUNT_ID,
-                cloudflare_api_token=settings.CLOUDFLARE_API_TOKEN,
-                cloudflare_model=settings.CLOUDFLARE_MODEL,
-                cloudflare_base_url=settings.CLOUDFLARE_AI_BASE_URL,
+                gemini_api_key=settings.GEMINI_API_KEY,
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
                 use_cache=True,
             ),
             timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,

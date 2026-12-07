@@ -243,7 +243,7 @@ def test_full_page_html_and_markdown_enrichment_from_mocked_nykaa_and_bigbasket(
             brand="ScalpPure",
             product_name="ScalpPure Onion Shampoo",
             tavily_api_key="tvly-test",
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert len(seen_llm_contents) == 1
@@ -350,7 +350,7 @@ def test_tavily_markdown_full_page_populates_indian_food_bigbasket_record(monkey
             brand="Britannia",
             product_name="Marie Gold Biscuits",
             tavily_api_key="tvly-test",
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert len(seen_llm_contents) == 1

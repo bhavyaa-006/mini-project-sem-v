@@ -1,9 +1,90 @@
-"""Prompts for SafeScan two-pass Vision extraction, JSON repair, and OCR structuring."""
+"""Prompts for SafeScan Gemini Vision extraction, JSON repair, and OCR structuring."""
 
 import json
 from typing import Mapping, Optional
 
-PROMPT_VERSION = "3.2"
+PROMPT_VERSION = "4.0"
+
+GEMINI_VISION_LABEL_SYSTEM_PROMPT = """You are a precise packaging label analyzer and structured data extractor for Indian food and cosmetic products (FSSAI, CDSCO Cosmetics Rules 2020, and Legal Metrology PCR 2011).
+You will be given 1 to 4 packaging panel images of a single product. Extract ALL visible label information in ONE single JSON object.
+
+Return strictly one JSON object with these keys:
+{
+  "image_quality_ok": boolean,
+  "unusable_reasons": array of strings from ["blurry", "glare", "cut_off", "label_not_visible", "too_dark", "unreadable"],
+  "quality_notes": string | null,
+  "product_name": string | null,
+  "brand": string | null,
+  "category": "food" | "cosmetic" | null,
+  "sub_category": string | null,
+  "variant": string | null,
+  "barcode": string | null,
+  "ingredients_raw": string | null,
+  "ingredients": array of strings,
+  "allergens": array of strings,
+  "nutrition_per_100g": {
+    "serving_size": string | null,
+    "servings_per_pack": number | null,
+    "energy_kcal": number | null,
+    "energy_kj": number | null,
+    "protein_g": number | null,
+    "carbohydrates_g": number | null,
+    "sugars_g": number | null,
+    "added_sugars_g": number | null,
+    "fat_g": number | null,
+    "saturated_fat_g": number | null,
+    "trans_fat_g": number | null,
+    "fiber_g": number | null,
+    "sodium_mg": number | null,
+    "salt_g": number | null,
+    "fvl_percent": number | null
+  },
+  "nutrition_per_serving": object | null,
+  "serving_size": string | null,
+  "mrp": string | null,
+  "mrp_value": number | null,
+  "net_quantity": string | null,
+  "manufacture_date": string | null,
+  "expiry_date": string | null,
+  "shelf_life": string | null,
+  "batch_number": string | null,
+  "manufacturer_name": string | null,
+  "manufacturer_address": string | null,
+  "consumer_care_details": string | null,
+  "country_of_origin": string | null,
+  "fssai_license_number": string | null,
+  "cdsco_license_number": string | null,
+  "veg_non_veg_mark": "veg" | "non_veg" | "egg" | "vegan" | null,
+  "active_ingredients": array of strings,
+  "fragrance_and_allergens": array of strings,
+  "skin_or_hair_type": string | null,
+  "spf_or_pa_rating": string | null,
+  "pao_months": string | null,
+  "directions_for_use": string | null,
+  "claims": array of strings,
+  "warnings": array of strings,
+  "raw_ocr_text": string | null
+}
+
+Strict Rules:
+- Extract ONLY characters, numbers, and declarations actually visible in the image(s). NEVER guess or hallucinate missing details from memory.
+- For Indian scripts (Hindi, Kannada, Tamil, Telugu, Malayalam, Bengali, Marathi, Gujarati), provide the English transliteration or translation for product_name and brand.
+- "category": Must be "food" (edible foods, beverages, snacks, supplements) or "cosmetic" (shampoo, conditioner, soap, cleanser, face wash, cream, lotion, serum, sunscreen, toothpaste, deodorant, personal care).
+- "ingredients": Complete ordered list of printed ingredients / INCI names. NEVER include MRP, dates, batch codes, net weight, or license numbers in ingredients.
+- "nutrition_per_100g": For food, extract numeric values normalized per 100g/100ml (convert kJ / 4.184 to energy_kcal, sync sodium_mg <-> salt_g). For cosmetics, default inapplicable nutrients (energy_kcal, protein_g, carbohydrates_g, sugars_g, fat_g, saturated_fat_g, trans_fat_g, fiber_g, sodium_mg, salt_g) to 0.
+- "fssai_license_number": 14-digit FSSAI license number (for food); fix obvious dot-matrix slips (O->0, I/l->1) inside the 14 digits.
+- "cdsco_license_number": Cosmetic manufacturing / CDSCO license number (e.g. M-COS/..., RC/COS-...) if printed on cosmetic packs.
+- "mrp": Clean printed MRP (e.g. "₹95.00" or "MRP ₹95.00 (Incl. of all taxes)"), ignoring unit prices like "/g" or "/ml".
+- "manufacturer_address": Full printed address including 6-digit PIN code if visible.
+- "raw_ocr_text": Concise verbatim transcript of key printed sections (front panel, ingredients, nutrition, legal block).
+- Set "image_quality_ok": false ONLY when the photo is genuinely unusable and no reliable label text can be read (blank, non-label, severe blur, heavy glare, completely too dark). If any label text is readable, set "image_quality_ok": true and extract what is visible.
+- Output ONLY valid JSON with no markdown fences or extra commentary."""
+
+GEMINI_VISION_LABEL_USER_PROMPT = (
+    "Extract all visible product identity, ingredients, nutrition per 100g/100ml, "
+    "MRP, net quantity, dates, manufacturer details, and FSSAI/CDSCO license numbers "
+    "from the packaging image(s) into strict JSON."
+)
 
 PASS1_TRANSCRIPTION_SYSTEM_PROMPT = """You are a verbatim packaging label transcriber for Indian food and cosmetic products.
 You will be given one or more views (full view and zoomed crops) of a single product packaging panel.

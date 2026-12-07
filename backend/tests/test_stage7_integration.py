@@ -191,7 +191,7 @@ def test_stage7_e2e_good_blurry_nodata_allergies_and_two_user_isolation(
     reports_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr("app.services.report_service.REPORTS_DIR", str(reports_dir))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-stage7")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "gem-test-stage7")
     monkeypatch.setattr("app.services.off_client.search_products_by_category", lambda *a, **k: [])
 
     # Seed hazard rule + clean & conflicting local cookie alternatives

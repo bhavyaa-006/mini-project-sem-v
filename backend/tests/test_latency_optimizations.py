@@ -28,10 +28,10 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
     clear_product_hot_cache()
     caplog.set_level(logging.INFO)
     headers = _auth_headers(client, "hot-cache")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
-    external_calls = {"off": 0, "tavily": 0, "groq": 0}
+    external_calls = {"off": 0, "tavily": 0, "gemini": 0}
 
     class MockClient:
         def __init__(self, *args, **kwargs):
@@ -66,7 +66,7 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
                         ]
                     },
                 )
-            external_calls["groq"] += 1
+            external_calls["gemini"] += 1
             return httpx.Response(
                 200,
                 request=req,
@@ -105,7 +105,7 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
     assert r1.status_code == 200, r1.text
     assert external_calls["off"] == 3
     assert external_calls["tavily"] == 1
-    assert external_calls["groq"] == 1
+    assert external_calls["gemini"] == 1
 
     # 2) Immediate follow-up GET /products/{barcode} and POST /analyze/ hit Hot TTL Cache with 0 external calls
     r2 = client.get("/api/v1/products/8906118419991", headers=headers)
@@ -118,7 +118,7 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
     assert r3.status_code == 200, r3.text
     assert external_calls["off"] == 3
     assert external_calls["tavily"] == 1
-    assert external_calls["groq"] == 1
+    assert external_calls["gemini"] == 1
     assert "[TIMING] endpoint=GET /products/8906118419991" in caplog.text
     assert "hot_cache=True" in caplog.text
     assert "[TIMING] endpoint=POST /analyze/" in caplog.text
@@ -127,7 +127,7 @@ def test_hot_ttl_cache_avoids_repeat_catalog_and_web_hops_on_analyze(client, mon
 def test_web_enrichment_budget_timeout_gracefully_returns_catalog_stub(client, monkeypatch):
     clear_product_hot_cache()
     headers = _auth_headers(client, "timeout-guard")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr("app.services.product_service._WEB_ENRICHMENT_BUDGET_SECONDS", 0.05)
 
     class CatalogStubClient:

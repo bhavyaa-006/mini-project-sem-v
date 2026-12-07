@@ -1,4 +1,4 @@
-"""Shared OpenAI-compatible LLM & Vision provider router (Groq primary -> Cloudflare Workers AI fallback)."""
+"""Shared Google Gemini OpenAI-compatible LLM & Vision client with fast model failover."""
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
@@ -20,17 +20,25 @@ from safescan_engines.legal_metrology.prompts import (
 
 logger = logging.getLogger(__name__)
 
+GEMINI_PROVIDER = "gemini"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
+GEMINI_PRIMARY_TIMEOUT_SECONDS = 12.0
+GEMINI_FALLBACK_TIMEOUT_SECONDS = 10.0
+GEMINI_MAX_IMAGES_PER_REQUEST = 4
+
+# Legacy constants retained as optional aliases for backwards compatibility.
 GROQ_PROVIDER = "groq"
 CLOUDFLARE_PROVIDER = "cloudflare"
-
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 DEFAULT_CLOUDFLARE_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 CLOUDFLARE_STRICT_TIMEOUT_SECONDS = 10.0
-DEFAULT_MAX_TOKENS = 900
+DEFAULT_MAX_TOKENS = 1800
 
-GROQ_MAX_IMAGES_PER_REQUEST = 3
+GROQ_MAX_IMAGES_PER_REQUEST = GEMINI_MAX_IMAGES_PER_REQUEST
 CLOUDFLARE_MAX_IMAGES_PER_REQUEST = 1
 GROQ_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
 
@@ -114,6 +122,18 @@ def derive_cloudflare_ai_base_url(account_id: Optional[str]) -> Optional[str]:
 
 def build_provider_targets(
     *,
+    gemini_api_key: Optional[str] = None,
+    gemini_base_url: Optional[str] = None,
+    gemini_primary_model: Optional[str] = None,
+    gemini_fallback_model: Optional[str] = None,
+    primary_timeout_seconds: float = GEMINI_PRIMARY_TIMEOUT_SECONDS,
+    fallback_timeout_seconds: float = GEMINI_FALLBACK_TIMEOUT_SECONDS,
+    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS,
+    # Optional legacy parameters retained for signature compatibility
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    base_url: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_base_url: Optional[str] = None,
     groq_model: Optional[str] = None,
@@ -122,73 +142,60 @@ def build_provider_targets(
     cloudflare_model: Optional[str] = None,
     cloudflare_vision_model: Optional[str] = None,
     cloudflare_base_url: Optional[str] = None,
-    primary_timeout_seconds: float = 18.0,
-    fallback_timeout_seconds: float = 10.0,
-    fallback_model: Optional[str] = None,
-    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS,
 ) -> list[LLMProviderTarget]:
-    """Build ordered provider targets: Groq primary followed by Cloudflare Workers AI fallback."""
-    targets: list[LLMProviderTarget] = []
+    """Build ordered Gemini targets: primary gemini-2.5-flash (12s) -> fallback gemini-2.0-flash (10s)."""
+    del (
+        groq_api_key,
+        groq_base_url,
+        groq_model,
+        cloudflare_account_id,
+        cloudflare_api_token,
+        cloudflare_model,
+        cloudflare_vision_model,
+        cloudflare_base_url,
+    )
+    clean_gemini_key = (gemini_api_key if gemini_api_key is not None else api_key or "").strip()
+    if not clean_gemini_key:
+        return []
 
-    clean_groq_key = (groq_api_key or "").strip()
-    clean_groq_base = (groq_base_url or DEFAULT_GROQ_BASE_URL).strip() or DEFAULT_GROQ_BASE_URL
-    clean_groq_model = (groq_model or DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
+    clean_base = (
+        (gemini_base_url or base_url or DEFAULT_GEMINI_BASE_URL).strip()
+        or DEFAULT_GEMINI_BASE_URL
+    )
+    clean_primary = (
+        (gemini_primary_model or model or DEFAULT_GEMINI_PRIMARY_MODEL).strip()
+        or DEFAULT_GEMINI_PRIMARY_MODEL
+    )
+    if gemini_fallback_model is not None:
+        clean_fallback = gemini_fallback_model.strip()
+    elif fallback_model is not None:
+        clean_fallback = fallback_model.strip()
+    else:
+        clean_fallback = DEFAULT_GEMINI_FALLBACK_MODEL
 
-    if clean_groq_key:
+    targets: list[LLMProviderTarget] = [
+        LLMProviderTarget(
+            provider=GEMINI_PROVIDER,
+            base_url=clean_base,
+            api_key=clean_gemini_key,
+            model=clean_primary,
+            timeout_seconds=max(0.1, float(primary_timeout_seconds)),
+            reasoning_effort=None,
+            max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
+            max_tokens=max_tokens,
+        )
+    ]
+
+    if clean_fallback and clean_fallback != clean_primary:
         targets.append(
             LLMProviderTarget(
-                provider=GROQ_PROVIDER,
-                base_url=clean_groq_base,
-                api_key=clean_groq_key,
-                model=clean_groq_model,
-                timeout_seconds=primary_timeout_seconds,
-                reasoning_effort="none",
-                max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
-                max_tokens=max_tokens,
-            )
-        )
-        clean_alt_model = (fallback_model or "").strip()
-        if clean_alt_model and clean_alt_model != clean_groq_model:
-            targets.append(
-                LLMProviderTarget(
-                    provider=GROQ_PROVIDER,
-                    base_url=clean_groq_base,
-                    api_key=clean_groq_key,
-                    model=clean_alt_model,
-                    timeout_seconds=fallback_timeout_seconds,
-                    reasoning_effort="none",
-                    max_images_per_request=GROQ_MAX_IMAGES_PER_REQUEST,
-                    max_tokens=max_tokens,
-                )
-            )
-
-    cf_base = (cloudflare_base_url or "").strip() or derive_cloudflare_ai_base_url(
-        cloudflare_account_id
-    )
-    clean_cf_token = (cloudflare_api_token or "").strip()
-    clean_cf_model = (cloudflare_model or DEFAULT_CLOUDFLARE_MODEL).strip() or DEFAULT_CLOUDFLARE_MODEL
-    clean_cf_vision_model = (
-        (cloudflare_vision_model or "").strip()
-        or (
-            clean_cf_model
-            if ("vision" in clean_cf_model.casefold() or "qwen3" in clean_cf_model.casefold())
-            else DEFAULT_CLOUDFLARE_VISION_MODEL
-        )
-    )
-    if cf_base and clean_cf_token:
-        targets.append(
-            LLMProviderTarget(
-                provider=CLOUDFLARE_PROVIDER,
-                base_url=cf_base,
-                api_key=clean_cf_token,
-                model=clean_cf_model,
-                timeout_seconds=min(
-                    max(0.1, float(fallback_timeout_seconds)),
-                    CLOUDFLARE_STRICT_TIMEOUT_SECONDS,
-                ),
+                provider=GEMINI_PROVIDER,
+                base_url=clean_base,
+                api_key=clean_gemini_key,
+                model=clean_fallback,
+                timeout_seconds=max(0.1, float(fallback_timeout_seconds)),
                 reasoning_effort=None,
-                max_images_per_request=CLOUDFLARE_MAX_IMAGES_PER_REQUEST,
-                vision_model=clean_cf_vision_model,
+                max_images_per_request=GEMINI_MAX_IMAGES_PER_REQUEST,
                 max_tokens=max_tokens,
             )
         )
@@ -454,8 +461,12 @@ async def _send_with_retry_async(
         "Content-Type": "application/json",
     }
     body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-    # Cloudflare fallback allows at most 1 attempt (zero retries); Groq fails over immediately on 429/TimeoutError.
-    attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
+    # Gemini and Cloudflare targets perform 0 automatic SDK retries so failover is immediate.
+    attempts = (
+        1
+        if resolved_target.provider in {GEMINI_PROVIDER, CLOUDFLARE_PROVIDER}
+        else (max(0, max_retries) + 1)
+    )
     last_error: Optional[str] = None
     last_retryable = False
     is_vision = _is_image_message(messages)
@@ -624,8 +635,8 @@ async def post_chat_json_async(
     *,
     targets: Sequence[LLMProviderTarget],
     messages: list[dict[str, Any]],
-    max_retries: int = 2,
-    backoff_base_seconds: float = 0.75,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     temperature: float = 0.0,
     repair_validator: Optional[Callable[[Any], Any]] = None,
     budget: Optional[ScanCallBudget] = None,
@@ -797,8 +808,8 @@ def post_chat_json_sync(
     *,
     targets: Sequence[LLMProviderTarget],
     messages: list[dict[str, Any]],
-    max_retries: int = 1,
-    backoff_base_seconds: float = 0.5,
+    max_retries: int = 0,
+    backoff_base_seconds: float = 0.0,
     temperature: float = 0.0,
     repair_validator: Optional[Callable[[Any], Any]] = None,
     http_client_cls: Any = None,
@@ -820,7 +831,11 @@ def post_chat_json_sync(
             "Content-Type": "application/json",
         }
         body = build_chat_completion_body(resolved_target, messages, temperature=temperature)
-        attempts = 1 if resolved_target.provider == CLOUDFLARE_PROVIDER else (max(0, max_retries) + 1)
+        attempts = (
+            1
+            if resolved_target.provider in {GEMINI_PROVIDER, CLOUDFLARE_PROVIDER}
+            else (max(0, max_retries) + 1)
+        )
         data: Optional[dict[str, Any]] = None
         err: Optional[str] = None
         retryable = False
