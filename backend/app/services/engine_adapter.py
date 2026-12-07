@@ -42,6 +42,7 @@ from safescan_engines.health.nutri_score import (
     score_fvl_percent,
     score_strictly_above,
 )
+from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
 from safescan_engines.health.weights import (
     COSMETIC_BASE_SCORE,
     ENERGY_KCAL_THRESHOLDS,
@@ -2995,6 +2996,23 @@ def _apply_structured_extraction_fields(
         if effective_structured is not None
         else off_data.get("_safescan_extraction_notes")
     )
+    merged_assumptions = (
+        []
+        if is_cosmetic
+        else list(
+            dict.fromkeys(
+                [
+                    *(response.score_assumptions or []),
+                    *(
+                        _as_str_list(effective_structured.score_assumptions)
+                        if effective_structured is not None
+                        else []
+                    ),
+                    *_as_str_list(off_data.get("_safescan_score_assumptions")),
+                ]
+            )
+        )
+    )
     legal = response.legal_metrology
     legal_updates: dict[str, Any] = {}
     shelf_life_val = (
@@ -3069,6 +3087,7 @@ def _apply_structured_extraction_fields(
             else response.extraction_conflicts
         ),
         "extraction_notes": notes_list,
+        "score_assumptions": merged_assumptions,
         "field_sources": field_sources,
         "field_confidences": field_confidences,
     }
@@ -3582,6 +3601,43 @@ class EngineAdapter:
             vision_nutri_grade = None
             vision_score = None
             if effective_category == "food":
+                defaults_payload_u: dict[str, Any] = {
+                    "product_type": "food",
+                    "product_name": (
+                        (structured_extraction.product_name.value if structured_extraction else None)
+                        or (vision.product_name if vision else None)
+                        or (_product_name(product) if product else None)
+                    ),
+                    "brand": (
+                        (structured_extraction.brand.value if structured_extraction else None)
+                        or (vision.brand if vision else None)
+                        or (_product_brand(product) if product else None)
+                    ),
+                    "category": (
+                        (structured_extraction.sub_category.value if structured_extraction else None)
+                        or (_off_text(product.off_data, "sub_category") if product is not None else None)
+                        or effective_category
+                    ),
+                    "categories_tags": (_off_list(product.off_data, "categories_tags") if product is not None else []),
+                    "ingredients": ingredients_list,
+                    "ingredients_raw": ingredients_text,
+                    "nutrition_per_100g": dict(merged_nutrition),
+                    "score_assumptions": list(
+                        dict.fromkeys(
+                            [
+                                *(structured_extraction.score_assumptions if structured_extraction else []),
+                                *(_off_list(product.off_data, "_safescan_score_assumptions") if product is not None else []),
+                            ]
+                        )
+                    ),
+                }
+                defaults_res_u = apply_category_nutrition_defaults(defaults_payload_u)
+                if isinstance(defaults_payload_u.get("nutrition_per_100g"), Mapping):
+                    merged_nutrition = dict(defaults_payload_u["nutrition_per_100g"])
+                for assumption_note in defaults_payload_u.get("score_assumptions") or []:
+                    if assumption_note not in score_assumptions:
+                        score_assumptions.append(assumption_note)
+
                 ing_read, ing_conf = _resolve_food_ingredients_confidence(
                     structured_extraction=structured_extraction,
                     vision=vision,
@@ -3602,6 +3658,11 @@ class EngineAdapter:
                 profile_facts = dict(merged_nutrition)
                 if fvl_resolution.fvl_percent is not None:
                     profile_facts["fvl_percent"] = fvl_resolution.fvl_percent
+                elif fvl_resolution.mode == "unavailable" and defaults_res_u.non_fvl_plain_category:
+                    profile_facts["fvl_percent"] = 0.0
+                    fvl_plain_note = "Assumed fvl_percent = 0% (plain non-FVL food category)"
+                    if fvl_plain_note not in score_assumptions:
+                        score_assumptions.append(fvl_plain_note)
                 food_profile = _nutrient_profile_from_facts(profile_facts)
                 missing_score_fields = _missing_food_score_fields(
                     food_profile, profile_facts
@@ -3946,10 +4007,39 @@ class EngineAdapter:
         )
         normalized_product = _normalized_product(product, ingredients_text)
         fvl_resolution: Optional[FvlResolution] = None
+        category_assumptions: list[str] = []
         if domain == ProductDomain.FOOD:
+            defaults_payload_p: dict[str, Any] = {
+                "product_type": "food",
+                "product_name": _product_name(product)
+                or (structured_extraction.product_name.value if structured_extraction else None),
+                "brand": _product_brand(product)
+                or (structured_extraction.brand.value if structured_extraction else None),
+                "category": (
+                    (structured_extraction.sub_category.value if structured_extraction else None)
+                    or _off_text(product.off_data, "sub_category")
+                    or product.category
+                ),
+                "categories_tags": _off_list(product.off_data, "categories_tags"),
+                "ingredients": ingredient_list,
+                "ingredients_raw": ingredients_text,
+                "nutrition_per_100g": dict(nutrition_facts),
+                "score_assumptions": list(
+                    dict.fromkeys(
+                        [
+                            *_off_list(product.off_data, "_safescan_score_assumptions"),
+                            *(structured_extraction.score_assumptions if structured_extraction else []),
+                        ]
+                    )
+                ),
+            }
+            defaults_res_p = apply_category_nutrition_defaults(defaults_payload_p)
+            if isinstance(defaults_payload_p.get("nutrition_per_100g"), Mapping):
+                nutrition_facts = dict(defaults_payload_p["nutrition_per_100g"])
+            category_assumptions = list(defaults_payload_p.get("score_assumptions") or [])
+
             existing_nutrients = normalized_product.nutrients
             merged_facts = {
-                **nutrition_facts,
                 **(
                     {
                         k: getattr(existing_nutrients, k)
@@ -3958,6 +4048,7 @@ class EngineAdapter:
                         and getattr(existing_nutrients, k, None) is not None
                     }
                 ),
+                **nutrition_facts,
             }
             ing_read, ing_conf = _resolve_food_ingredients_confidence(
                 structured_extraction=structured_extraction,
@@ -3974,6 +4065,11 @@ class EngineAdapter:
             )
             if fvl_resolution.fvl_percent is not None:
                 merged_facts["fvl_percent"] = fvl_resolution.fvl_percent
+            elif fvl_resolution.mode == "unavailable" and defaults_res_p.non_fvl_plain_category:
+                merged_facts["fvl_percent"] = 0.0
+                fvl_plain_note = "Assumed fvl_percent = 0% (plain non-FVL food category)"
+                if fvl_plain_note not in category_assumptions:
+                    category_assumptions.append(fvl_plain_note)
             normalized_product = normalized_product.model_copy(
                 update={"nutrients": _nutrient_profile_from_facts(merged_facts)}
             )
@@ -4081,7 +4177,7 @@ class EngineAdapter:
         score_status: ScoreStatus = "ok" if score_available and effective_score is not None else "insufficient_data"
         score_reason = unavailable_message if score_status == "insufficient_data" else None
         score_factors: list[ScoreFactor] = []
-        score_assumptions: list[str] = []
+        score_assumptions: list[str] = list(category_assumptions) if domain == ProductDomain.FOOD else []
         if score_status == "ok":
             if domain == ProductDomain.FOOD:
                 score_factors = _build_food_score_factors(
@@ -4093,7 +4189,7 @@ class EngineAdapter:
                 if fvl_resolution is not None:
                     if fvl_resolution.factor is not None:
                         score_factors.append(fvl_resolution.factor)
-                    if fvl_resolution.assumption:
+                    if fvl_resolution.assumption and fvl_resolution.assumption not in score_assumptions:
                         score_assumptions.append(fvl_resolution.assumption)
             else:
                 score_factors = _build_cosmetic_score_factors(health)

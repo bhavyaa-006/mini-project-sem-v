@@ -3,7 +3,7 @@
 import json
 from typing import Mapping, Optional
 
-PROMPT_VERSION = "3.1"
+PROMPT_VERSION = "3.2"
 
 PASS1_TRANSCRIPTION_SYSTEM_PROMPT = """You are a verbatim packaging label transcriber for Indian food and cosmetic products.
 You will be given one or more views (full view and zoomed crops) of a single product packaging panel.
@@ -114,7 +114,9 @@ Field guidance:
 def build_pass2_user_prompt(transcription_json: str) -> str:
     return (
         "Convert this Pass 1 verbatim label transcription into the structured JSON schema. "
-        "Use ONLY text present below; set any absent field to value=null.\n\n"
+        "Populate every field present in the transcription (and for food products, apply category-based 0.0 defaults "
+        "for naturally absent nutrients per the system prompt, recording them in score_assumptions and extraction_notes). "
+        "Set genuinely unknown fields to null.\n\n"
         f"PASS_1_TRANSCRIPTION:\n{transcription_json}"
     )
 
@@ -270,10 +272,11 @@ def build_name_search_system_prompt(domain: Optional[str]) -> str:
             NAME_SEARCH_SYSTEM_PROMPT
             + "\n\nDOMAIN ENFORCEMENT (COSMETICS - CDSCO):\n"
             + "- This is strictly a COSMETICS / PERSONAL CARE query.\n"
-            + "- Extract INCI ingredients, plus optional domain fields inside \"extraction\": "
-            + "\"active_ingredients\" (list[str]), \"fragrance_and_allergens\" (list[str]), "
-            + "\"skin_or_hair_type\" (str|null), \"spf_or_pa_rating\" (str|null), "
-            + "\"directions_for_use\" (str|null), \"warnings\" (list[str]).\n"
+            + "- Populate every cosmetic field present in catalog records or snippets inside \"extraction\": "
+            + "\"ingredients_raw\", complete ordered \"ingredients\" (INCI names), \"active_ingredients\" (list[str]), "
+            + "\"fragrance_and_allergens\" (list[str]), \"skin_or_hair_type\" (str|null), \"spf_or_pa_rating\" (str|null), "
+            + "\"cdsco_license\" (str|null), \"pao_months\" (str|null), \"directions_for_use\" (str|null), "
+            + "\"warnings\" (list[str]), and \"cosmetic_compliance\" object.\n"
             + "- NEVER populate \"nutrition_per_100g\", \"nutrition_per_serving\", \"serving_size\", "
             + "\"veg_non_veg_mark\", or FSSAI fields for cosmetics (keep them null)."
         )
@@ -282,9 +285,19 @@ def build_name_search_system_prompt(domain: Optional[str]) -> str:
             NAME_SEARCH_SYSTEM_PROMPT
             + "\n\nDOMAIN ENFORCEMENT (FOOD - FSSAI):\n"
             + "- This is strictly a FOOD / BEVERAGE query.\n"
-            + "- Extract ordered food ingredients/INS codes, \"allergens\", \"nutrition_per_100g\" "
-            + "(converting kJ/4.184 to energy_kcal and normalizing per-serve tables to per 100g/100ml), "
-            + "and \"veg_non_veg_mark\" if explicitly stated.\n"
+            + "- Populate every food field supported by catalog records or snippets inside \"extraction\": "
+            + "\"ingredients_raw\", complete ordered \"ingredients\" (with INS codes), \"allergens\", \"nutrition_per_100g\" "
+            + "(converting kJ/4.184 to energy_kcal, normalizing per-serve tables to per 100g/100ml, syncing sodium_mg <-> salt_g), "
+            + "\"veg_non_veg_mark\" if explicitly stated, and \"food_compliance\" object (including fssai_license, country_of_origin, storage_instructions).\n"
+            + "- Category-Based Zero-Nutrient Rule: When a food product's label/listing omits nutrients that are naturally 0 for its category, "
+            + "populate them as 0.0 (not null) and record the inferred fields in \"score_assumptions\" and \"extraction_notes\":\n"
+            + "  * Plain Milk, Curd/Dahi, Plain Buttermilk/Chaas, Unspiced Lassi, Paneer, Khoya, Cream, Plain Yogurt: fiber_g=0.0, trans_fat_g=0.0 (unless hydrogenated fat listed); if unflavored with no added salt, salt_g=0.0 (keep printed sodium_mg or 0.0 if omitted).\n"
+            + "  * Ghee, Butter, Edible Vegetable Oils: fiber_g=0.0, carbohydrates_g=0.0, sugars_g=0.0, added_sugars_g=0.0, protein_g=0.0; for ghee & cooking oils, sodium_mg=0.0 and salt_g=0.0 (for salted butter, retain printed sodium/salt).\n"
+            + "  * Plain Sugar, Jaggery, Honey: fiber_g=0.0, fat_g=0.0, saturated_fat_g=0.0, trans_fat_g=0.0, protein_g=0.0, sodium_mg=0.0, salt_g=0.0.\n"
+            + "  * Packaged Drinking Water, Mineral Water, Soda Water: all macros, sugars, fiber, sodium, and salt = 0.0.\n"
+            + "  * Plain Tea Leaves, Coffee Powder (unflavored, unsweetened): fat_g=0.0, saturated_fat_g=0.0, trans_fat_g=0.0, sugars_g=0.0, added_sugars_g=0.0, sodium_mg=0.0, salt_g=0.0.\n"
+            + "  * Clear/Non-Pulpy Fruit Juices & Carbonated Soft Drinks: fiber_g=0.0, fat_g=0.0, saturated_fat_g=0.0, trans_fat_g=0.0.\n"
+            + "  * Eggs, Plain Fresh/Frozen Meat, Poultry, Fish (unseasoned): fiber_g=0.0, carbohydrates_g=0.0, sugars_g=0.0, added_sugars_g=0.0.\n"
             + "- NEVER include cosmetic-only INCI fields like \"active_ingredients\", \"pao_months\", or \"spf_or_pa_rating\"."
         )
     return NAME_SEARCH_SYSTEM_PROMPT

@@ -19,6 +19,7 @@ from safescan_engines.classifier import (
 )
 from safescan_engines.data_sources.normalizer import normalize_nutrition_units
 from safescan_engines.health.ingredient_matcher import split_ingredients
+from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
 from safescan_engines.web_lookup import (
     lookup_product_on_web_async,
     web_extraction_to_off_payload,
@@ -36,7 +37,16 @@ from app.services.off_client import (
 logger = logging.getLogger(__name__)
 
 WEB_ENRICHED_KEY = "_safescan_web_enriched"
-_CORE_FOOD_MACROS = ("energy_kcal", "protein_g", "carbohydrates_g", "fat_g")
+_CORE_FOOD_MACROS = (
+    "energy_kcal",
+    "protein_g",
+    "carbohydrates_g",
+    "fat_g",
+    "sugars_g",
+    "saturated_fat_g",
+    "sodium_mg",
+    "fiber_g",
+)
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
 _WEB_ENRICHMENT_BUDGET_SECONDS = 7.5
 _HOT_CACHE_MAX_SIZE = 512
@@ -194,6 +204,59 @@ def needs_web_enrichment(
 _needs_web_enrichment = needs_web_enrichment
 
 
+def _compact_seed_catalog_context(seed: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    if not isinstance(seed, Mapping) or not seed:
+        return None
+    ctx = {
+        k: seed.get(k)
+        for k in (
+            "code",
+            "product_name",
+            "brands",
+            "category",
+            "sub_category",
+            "quantity",
+            "ingredients_text",
+            "nutriments",
+            "allergens_tags",
+            "labels_tags",
+            "manufacturing_places",
+            "packaging_text",
+            "origins",
+            "_safescan_source",
+        )
+        if seed.get(k) not in (None, "", [], {})
+    }
+    return ctx or None
+
+
+def _apply_food_defaults_to_off_record(record: dict[str, Any], *, category_hint: str = "auto") -> dict[str, Any]:
+    resolved_type = normalize_product_type(
+        record.get("product_type")
+        or (category_hint if category_hint != "auto" else None)
+        or classify_product_type(record)
+    )
+    if resolved_type != "food":
+        return record
+    existing_nutr = record.get("nutriments")
+    payload: dict[str, Any] = {
+        "product_type": "food",
+        "product_name": record.get("product_name") or record.get("product_name_en") or record.get("name"),
+        "brand": record.get("brands") or record.get("brand"),
+        "category": record.get("sub_category") or record.get("category"),
+        "categories_tags": record.get("categories_tags") or [],
+        "ingredients_text": record.get("ingredients_text") or record.get("ingredients_text_en"),
+        "nutriments": dict(existing_nutr) if isinstance(existing_nutr, Mapping) else {},
+        "score_assumptions": list(record.get("_safescan_score_assumptions") or []),
+    }
+    res = apply_category_nutrition_defaults(payload, nutrition_key="nutriments")
+    if res.imputed_fields and isinstance(payload.get("nutriments"), Mapping):
+        record["nutriments"] = dict(payload["nutriments"])
+    if payload.get("score_assumptions"):
+        record["_safescan_score_assumptions"] = list(payload["score_assumptions"])
+    return record
+
+
 async def _enrich_with_web_search(
     barcode: str,
     seed: Optional[Mapping[str, Any]] = None,
@@ -211,6 +274,7 @@ async def _enrich_with_web_search(
                     else None
                 ),
                 category_hint=category_hint,
+                catalog_context=_compact_seed_catalog_context(seed),
                 tavily_api_key=settings.TAVILY_API_KEY,
                 serper_api_key=settings.SERPER_API_KEY,
                 groq_api_key=settings.GROQ_API_KEY,
@@ -330,6 +394,7 @@ async def get_or_fetch_product(
                 merged[OFF_CHECKED_AT] = checked_at
                 if web_ran:
                     merged[WEB_ENRICHED_KEY] = True
+                merged = _apply_food_defaults_to_off_record(merged, category_hint=category)
                 fields = parse_product_fields(merged, barcode, category)
                 product.name = (
                     fields["name"] if fields["name"] != "Unknown" else product.name
@@ -430,6 +495,7 @@ async def get_or_fetch_product(
     raw[OFF_CHECKED_AT] = datetime.now(timezone.utc).isoformat()
     if web_ran:
         raw[WEB_ENRICHED_KEY] = True
+    raw = _apply_food_defaults_to_off_record(raw, category_hint=category)
     fields = parse_product_fields(raw, barcode, category)
     product = Product(**fields)
     db.add(product)

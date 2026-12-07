@@ -128,6 +128,8 @@ def _build_extraction_snapshot(response: ProductAnalysisResponse) -> str:
             item.model_dump() if hasattr(item, "model_dump") else item
             for item in response.score_factors
         ],
+        "score_assumptions": list(response.score_assumptions or []),
+        "extraction_notes": list(response.extraction_notes or []),
         "legal_metrology": response.legal_metrology.model_dump(),
         "raw_ocr_text": response.legal_metrology.raw_ocr_text,
     }
@@ -170,11 +172,12 @@ def persist_analysis(
     structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> ProductAnalysisResponse:
     started = time.perf_counter()
-    if ocr_text or isinstance(precomputed_ai_fields, VisionLabelExtraction):
+    if ocr_text or isinstance(precomputed_ai_fields, VisionLabelExtraction) or structured_extraction is not None:
         _coalesce_ocr_into_product(
             product,
             ocr_text=ocr_text,
             precomputed_ai_fields=precomputed_ai_fields,
+            structured_extraction=structured_extraction,
         )
     scan = Scan(
         user_id=user.id,
@@ -472,8 +475,11 @@ def _coalesce_ocr_into_product(
     ocr_text: Optional[str],
     precomputed_ai_fields: Any,
     previous: Optional[ProductAnalysisResponse] = None,
+    structured_extraction: Optional[ProductExtractionResult] = None,
 ) -> None:
     """Coalesce Tier 3 Vision/OCR data into a sparse DB product without overwriting Tier 1/2 facts."""
+    from safescan_engines.legal_metrology.ai_parser import product_extraction_to_vision_extraction
+
     existing_off: dict[str, Any] = {}
     if isinstance(product.off_data, str) and product.off_data.strip():
         try:
@@ -485,10 +491,15 @@ def _coalesce_ocr_into_product(
     elif isinstance(product.off_data, Mapping):
         existing_off = dict(product.off_data)
 
+    eff_structured = structured_extraction or getattr(precomputed_ai_fields, "_structured_extraction", None)
     vision = (
         precomputed_ai_fields
         if isinstance(precomputed_ai_fields, VisionLabelExtraction)
-        else None
+        else (
+            product_extraction_to_vision_extraction(eff_structured)
+            if eff_structured is not None
+            else None
+        )
     )
     incoming_tokens: list[str] = []
     if previous and previous.ingredients_list:
@@ -512,7 +523,9 @@ def _coalesce_ocr_into_product(
             "energy_kcal": "energy-kcal_100g",
             "energy_kj": "energy-kj_100g",
             "sugars_g": "sugars_100g",
+            "added_sugars_g": "added-sugars_100g",
             "saturated_fat_g": "saturated-fat_100g",
+            "trans_fat_g": "trans-fat_100g",
             "sodium_mg": "sodium-mg_100g",
             "salt_g": "salt_100g",
             "fiber_g": "fiber_100g",
@@ -541,6 +554,14 @@ def _coalesce_ocr_into_product(
             incoming_off["quantity"] = vision.net_quantity
         if vision.category in {"food", "cosmetic"}:
             incoming_off["_safescan_inferred_category"] = vision.category
+        if vision.allergens and vision.category != "cosmetic":
+            incoming_off["_safescan_allergens"] = list(vision.allergens)
+        if vision.fssai_license_number and vision.category != "cosmetic":
+            incoming_off["_safescan_fssai_license"] = vision.fssai_license_number
+        if vision.cdsco_license_number and vision.category == "cosmetic":
+            incoming_off["_safescan_cdsco_license"] = vision.cdsco_license_number
+    if eff_structured is not None and eff_structured.score_assumptions and (vision is None or vision.category != "cosmetic"):
+        incoming_off["_safescan_score_assumptions"] = list(eff_structured.score_assumptions)
 
     # Ensure existing DB ingredients_text is included in merge_product_records seed.
     if product.ingredients_text and not existing_off.get("ingredients_text"):
@@ -588,6 +609,7 @@ def update_existing_scan_analysis(
                 ocr_text=ocr_text,
                 precomputed_ai_fields=precomputed_ai_fields,
                 previous=previous,
+                structured_extraction=structured_extraction,
             )
             response = adapter.analyze_product(
                 db,

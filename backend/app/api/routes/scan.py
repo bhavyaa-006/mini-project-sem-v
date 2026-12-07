@@ -137,6 +137,8 @@ def _apply_web_gaps(
             else {
                 "nutrition_per_100g": web_extraction.nutrition_per_100g.value,
                 "nutrition_per_serving": web_extraction.nutrition_per_serving.value,
+                "serving_size": web_extraction.serving_size.value,
+                "veg_non_veg_mark": web_extraction.veg_non_veg_mark.value,
                 "allergens": web_extraction.allergens.value,
             }
         ),
@@ -173,6 +175,11 @@ def _apply_web_gaps(
             "confidence": field_confidence,
             "source_url": field_url,
         }
+    if web_extraction.score_assumptions:
+        merged_assumptions = list(
+            dict.fromkeys([*extraction.score_assumptions, *web_extraction.score_assumptions])
+        )
+        updates["score_assumptions"] = merged_assumptions
     if not updates:
         return extraction, {}, conflicts
     return extraction.model_copy(update=updates), provenance, conflicts
@@ -900,6 +907,8 @@ async def scan_label(
                 variant=merged_structured.variant.value,
                 net_quantity=merged_structured.net_quantity.value,
                 budget=llm_budget,
+                category_hint=category or (merged_structured.category.value or "auto"),
+                ocr_text=ocr_text,
             )
             if web_resolution.resolution_status == "not_found":
                 enrichment_status = "no_match"

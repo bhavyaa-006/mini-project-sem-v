@@ -532,6 +532,7 @@ class WebProductExtraction(BaseModel):
     food_compliance: Optional[dict[str, Any]] = None
     cosmetic_compliance: Optional[dict[str, Any]] = None
     extraction_notes: list[str] = Field(default_factory=list)
+    score_assumptions: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
     match_confidence: Literal["high", "medium", "low", "none"] = "none"
@@ -603,6 +604,7 @@ class WebProductExtraction(BaseModel):
             self.fssai_license = None
             self.veg_non_veg_mark = None
             self.food_compliance = None
+            self.score_assumptions = []
         elif ptype == "food":
             self.active_ingredients = []
             self.fragrance_and_allergens = []
@@ -914,8 +916,25 @@ def _domain_schema_to_web_extraction(
         raw_conf if raw_conf in {"high", "medium", "low"} else "none"
     )
     if isinstance(schema_obj, FoodExtractionSchema):
+        from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
+
         nutr_dict = schema_obj.nutrition_per_100g.to_nutriments_dict() if schema_obj.nutrition_per_100g else {}
         comp = schema_obj.food_compliance
+        default_payload: dict[str, Any] = {
+            "product_type": "food",
+            "product_name": schema_obj.product_name,
+            "brand": schema_obj.brand,
+            "category": schema_obj.category,
+            "ingredients": list(schema_obj.ingredients),
+            "ingredients_raw": schema_obj.ingredients_raw,
+            "nutrition_per_100g": dict(nutr_dict),
+            "score_assumptions": list(schema_obj.score_assumptions),
+        }
+        apply_category_nutrition_defaults(default_payload)
+        nutr_dict = dict(default_payload.get("nutrition_per_100g") or {})
+        merged_assumptions = list(
+            dict.fromkeys([*schema_obj.score_assumptions, *(default_payload.get("score_assumptions") or [])])
+        )
         return WebProductExtraction(
             product_name=schema_obj.product_name,
             brand=schema_obj.brand,
@@ -937,6 +956,7 @@ def _domain_schema_to_web_extraction(
             veg_non_veg_mark=comp.veg_non_veg_mark,
             food_compliance=comp.model_dump(exclude_none=True),
             extraction_notes=list(schema_obj.extraction_notes),
+            score_assumptions=merged_assumptions,
             source_urls=urls,
             match_confidence=conf,
         )
@@ -1052,6 +1072,8 @@ async def extract_web_product_with_llm(
     product_name: Optional[str],
     snippets: list[dict[str, str]],
     category_hint: Optional[str] = None,
+    catalog_context: Optional[Mapping[str, Any]] = None,
+    ocr_text: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     groq_model: Optional[str] = None,
     groq_base_url: Optional[str] = None,
@@ -1068,7 +1090,7 @@ async def extract_web_product_with_llm(
     base_url: Optional[str] = None,
 ) -> Optional[WebProductExtraction]:
     """Extract and confidence-check product data from top web snippets via domain-aware Groq -> Cloudflare router."""
-    if not snippets:
+    if not snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
         return None
     effective_groq_key = groq_api_key if groq_api_key is not None else api_key
     targets = build_provider_targets(
@@ -1091,24 +1113,28 @@ async def extract_web_product_with_llm(
         max_body_chars=_MAX_PAGE_WINDOW_CHARS,
         max_total_chars=_MAX_TOTAL_LLM_CONTEXT_CHARS,
     )
-    if not safe_snippets:
+    if not safe_snippets and not catalog_context and not (ocr_text and ocr_text.strip()):
         return None
 
     snippet_urls = [s["url"] for s in safe_snippets if s.get("url")]
-    user_payload = json.dumps(
-        {
-            "target_barcode": barcode,
-            "known_brand": brand,
-            "known_product_name": product_name,
-            "search_results": safe_snippets,
-        },
-        ensure_ascii=False,
-    )
+    payload_dict: dict[str, Any] = {
+        "target_barcode": barcode,
+        "known_brand": brand,
+        "known_product_name": product_name,
+        "search_results": safe_snippets,
+    }
+    if catalog_context:
+        payload_dict["catalog_record"] = dict(catalog_context)
+    if ocr_text and ocr_text.strip():
+        payload_dict["ocr_text"] = ocr_text.strip()[:1500]
+    user_payload = json.dumps(payload_dict, ensure_ascii=False)
 
     domain = detect_domain_from_inputs(
         category_hint=category_hint,
         brand=brand,
         product_name=product_name,
+        raw_text=ocr_text,
+        catalog_records=([catalog_context] if catalog_context else None),
         snippets=safe_snippets,
     )
     passthrough_obj: Optional[dict[str, Any]] = None
@@ -1189,6 +1215,29 @@ async def extract_web_product_with_llm(
         or parsed.manufacturer_name
     ):
         return None
+    if parsed.product_type == "food":
+        from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
+
+        default_payload: dict[str, Any] = {
+            "product_type": "food",
+            "product_name": parsed.product_name,
+            "brand": parsed.brand,
+            "category": parsed.sub_category or parsed.category,
+            "ingredients": list(parsed.ingredients),
+            "ingredients_raw": parsed.ingredients_raw,
+            "nutrition_per_100g": dict(parsed.nutrition_per_100g),
+            "score_assumptions": list(parsed.score_assumptions),
+        }
+        apply_category_nutrition_defaults(default_payload)
+        updated_nutr = default_payload.get("nutrition_per_100g")
+        updated_assumptions = default_payload.get("score_assumptions")
+        if updated_nutr or updated_assumptions:
+            parsed = parsed.model_copy(
+                update={
+                    **({"nutrition_per_100g": dict(updated_nutr)} if updated_nutr else {}),
+                    **({"score_assumptions": list(updated_assumptions)} if updated_assumptions else {}),
+                }
+            )
     return parsed
 
 
@@ -1230,8 +1279,12 @@ def web_extraction_to_off_payload(
             nutriments["energy-kj_100g"] = val
         elif key in {"saturated_fat_g", "saturated-fat_100g"}:
             nutriments["saturated-fat_100g"] = val
-        elif key in {"sugars_g", "sugars_100g"}:
+        elif key in {"sugars_g", "sugars_100g", "total_sugars_g"}:
             nutriments["sugars_100g"] = val
+        elif key in {"added_sugars_g", "added-sugars_100g"}:
+            nutriments["added-sugars_100g"] = val
+        elif key in {"trans_fat_g", "trans-fat_100g"}:
+            nutriments["trans-fat_100g"] = val
         elif key in {"fiber_g", "fiber_100g"}:
             nutriments["fiber_100g"] = val
         elif key in {"protein_g", "proteins_g", "proteins_100g"}:
@@ -1293,6 +1346,7 @@ def web_extraction_to_off_payload(
         "_safescan_warnings_and_precautions": extraction.warnings_and_precautions if is_cosmetic else [],
         "_safescan_cosmetic_compliance": extraction.cosmetic_compliance if is_cosmetic else None,
         "_safescan_extraction_notes": extraction.extraction_notes,
+        "_safescan_score_assumptions": extraction.score_assumptions if not is_cosmetic else [],
         "_safescan_is_indian_product": is_indian_market_product(
             barcode=barcode,
             brand=extraction.brand,
@@ -1315,6 +1369,8 @@ async def lookup_product_on_web_async(
     brand: Optional[str] = None,
     product_name: Optional[str] = None,
     category_hint: Optional[str] = None,
+    catalog_context: Optional[Mapping[str, Any]] = None,
+    ocr_text: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     serper_api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
@@ -1397,6 +1453,8 @@ async def lookup_product_on_web_async(
         brand=brand,
         product_name=product_name,
         category_hint=category_hint or pre_domain,
+        catalog_context=catalog_context,
+        ocr_text=ocr_text,
         snippets=enriched_snippets,
         groq_api_key=effective_groq_key,
         groq_model=effective_groq_model,
@@ -1640,6 +1698,8 @@ def _validate_name_search_payload(
     )
     raw_notes_ef = _coerce_extracted_field(ext_dict.get("extraction_notes"), expected_kind="str_list", default_source=default_src)
     notes_list = list(raw_notes_ef.value or [])
+    raw_assumptions_ef = _coerce_extracted_field(ext_dict.get("score_assumptions"), expected_kind="str_list", default_source=default_src)
+    assumptions_list = list(raw_assumptions_ef.value or [])
 
     raw_name_ef = _coerce_extracted_field(ext_dict.get("product_name"), expected_kind="str", default_source=default_src)
     raw_brand_ef = _coerce_extracted_field(ext_dict.get("brand"), expected_kind="str", default_source=default_src)
@@ -1682,6 +1742,7 @@ def _validate_name_search_payload(
         food_compliance=raw_food_comp,
         cosmetic_compliance=raw_cosm_comp,
         extraction_notes=notes_list,
+        score_assumptions=assumptions_list,
         model_used=model_used,
     )
 
@@ -1753,6 +1814,33 @@ def _validate_name_search_payload(
                 "cosmetic_compliance": None,
             }
         )
+        from safescan_engines.nutrition_defaults import apply_category_nutrition_defaults
+
+        default_payload_ns: dict[str, Any] = {
+            "product_type": "food",
+            "product_name": extraction.product_name.value,
+            "brand": extraction.brand.value,
+            "category": extraction.sub_category.value or extraction.category.value,
+            "ingredients": list(extraction.ingredients.value or []),
+            "ingredients_raw": extraction.ingredients_raw,
+            "nutrition_per_100g": dict(extraction.nutrition_per_100g.value or {}),
+            "score_assumptions": list(extraction.score_assumptions),
+        }
+        apply_category_nutrition_defaults(default_payload_ns)
+        updated_ns_nutr = default_payload_ns.get("nutrition_per_100g")
+        updated_ns_assumptions = default_payload_ns.get("score_assumptions")
+        ns_updates: dict[str, Any] = {}
+        if updated_ns_nutr:
+            ns_updates["nutrition_per_100g"] = ExtractedField(
+                value=dict(updated_ns_nutr),
+                confidence=extraction.nutrition_per_100g.confidence or "medium",
+                source=extraction.nutrition_per_100g.source or default_src,
+                source_url=extraction.nutrition_per_100g.source_url,
+            )
+        if updated_ns_assumptions:
+            ns_updates["score_assumptions"] = list(updated_ns_assumptions)
+        if ns_updates:
+            extraction = extraction.model_copy(update=ns_updates)
 
     field_sources: dict[str, str] = {}
     field_confidences: dict[str, ConfidenceLevel] = {}
@@ -2057,7 +2145,9 @@ def name_resolution_to_off_payload(resolution: NameSearchResolution) -> dict[str
             "energy_kcal": "energy-kcal_100g",
             "energy_kj": "energy-kj_100g",
             "sugars_g": "sugars_100g",
+            "added_sugars_g": "added-sugars_100g",
             "saturated_fat_g": "saturated-fat_100g",
+            "trans_fat_g": "trans-fat_100g",
             "sodium_mg": "sodium-mg_100g",
             "salt_g": "salt_100g",
             "fiber_g": "fiber_100g",
@@ -2108,6 +2198,7 @@ def name_resolution_to_off_payload(resolution: NameSearchResolution) -> dict[str
         "_safescan_warnings_and_precautions": (ext.warnings.value or []) if is_cosmetic else [],
         "_safescan_cosmetic_compliance": cosm_comp if is_cosmetic else None,
         "_safescan_extraction_notes": ext.extraction_notes or [],
+        "_safescan_score_assumptions": (ext.score_assumptions or []) if not is_cosmetic else [],
         "_safescan_source": source_val,
         "_safescan_source_urls": resolution.sources,
         "_safescan_match_confidence": resolution.match_confidence,

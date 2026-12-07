@@ -133,6 +133,8 @@ async def resolve_scan_photo_enrichment(
     variant: Optional[str],
     net_quantity: Optional[str],
     budget: ScanCallBudget,
+    category_hint: str = "auto",
+    ocr_text: Optional[str] = None,
 ) -> NameSearchResolution:
     """Resolve photo identity through the shared Stage 8 retrieval, cache, and grounded LLM path."""
     query = " ".join(
@@ -175,10 +177,21 @@ async def resolve_scan_photo_enrichment(
     if not catalog_records and not web_snippets:
         resolution = NameSearchResolution(resolution_status="not_found", match_confidence="low")
     else:
+        effective_catalog = list(catalog_records)
+        if ocr_text and ocr_text.strip():
+            effective_catalog.append(
+                {
+                    "source": "ocr",
+                    "product_name": product_name,
+                    "brand": brand,
+                    "quantity": net_quantity,
+                    "ingredients_text": sanitize_snippet_text(ocr_text, max_chars=700),
+                }
+            )
         resolution = await resolve_product_by_name_with_llm(
             query=query,
-            category_hint="auto",
-            catalog_records=catalog_records,
+            category_hint=category_hint or "auto",
+            catalog_records=effective_catalog,
             web_snippets=web_snippets,
             groq_api_key=settings.GROQ_API_KEY,
             groq_model=settings.GROQ_MODEL,

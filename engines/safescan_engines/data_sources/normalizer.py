@@ -194,8 +194,10 @@ def normalize_nutrition_units(nutriments: Mapping[str, object]) -> dict[str, flo
     mappings = (
         ("fat_g", ("fat_100g", "total-fat_100g", "total_fat_g", "fat_g", "fat")),
         ("saturated_fat_g", ("saturated-fat_100g", "saturated_fat_100g", "saturated_fat_g", "saturated-fat")),
+        ("trans_fat_g", ("trans-fat_100g", "trans_fat_100g", "trans_fat_g", "trans-fat")),
         ("carbohydrates_g", ("carbohydrates_100g", "carbohydrate_100g", "carbohydrates_g", "carbohydrates", "carbohydrate")),
         ("sugars_g", ("sugars_100g", "sugar_100g", "sugars_g", "sugars", "sugar")),
+        ("added_sugars_g", ("added-sugars_100g", "added_sugars_100g", "added_sugars_g", "added-sugars")),
         ("fiber_g", ("fiber_100g", "fibers_100g", "fiber_g", "fiber", "fibers")),
         ("protein_g", ("proteins_100g", "protein_100g", "proteins_g", "protein_g", "proteins", "protein")),
     )

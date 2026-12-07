@@ -1125,6 +1125,9 @@ def merge_product_extractions(
     updates["extraction_notes"] = list(
         dict.fromkeys(note.strip() for item in items for note in item.extraction_notes if note and note.strip())
     )
+    updates["score_assumptions"] = list(
+        dict.fromkeys(note.strip() for item in items for note in item.score_assumptions if note and note.strip())
+    )
     merged_food_comp: dict[str, Any] = {}
     for item in items:
         if item.food_compliance:

@@ -246,6 +246,7 @@ class ProductExtractionResult(BaseModel):
     food_compliance: Optional[dict[str, Any]] = None
     cosmetic_compliance: Optional[dict[str, Any]] = None
     extraction_notes: list[str] = Field(default_factory=list)
+    score_assumptions: list[str] = Field(default_factory=list)
     raw_transcription: Optional[LabelRegionTranscription] = None
     raw_ocr_text: Optional[str] = None
     conflicts: list[ExtractionConflict] = Field(default_factory=list)
