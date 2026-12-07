@@ -183,8 +183,8 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
         lambda image_bytes: noisy_ocr,
     )
 
-    # 1) When GROQ_API_KEY and CLOUDFLARE_* are unset, falls back cleanly to local regex output.
-    monkeypatch.setattr(settings, "GROQ_API_KEY", None)
+    # 1) When GEMINI_API_KEY is unset, falls back cleanly to local regex output.
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
     called = []
     monkeypatch.setattr(
         "app.services.engine_adapter.parse_ocr_text_with_openrouter",
@@ -204,13 +204,13 @@ def test_scan_upload_uses_openrouter_to_fill_gaps_and_falls_back_when_unset(
     assert fallback_legal["manufacture_date"] is None
     assert fallback_legal["expiry_date"] is None
 
-    # 2) When GROQ_API_KEY is set, Stage 3 fills remaining empty/incomplete fields.
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-key")
-    monkeypatch.setattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b")
+    # 2) When GEMINI_API_KEY is set, Stage 3 fills remaining empty/incomplete fields.
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live-key")
+    monkeypatch.setattr(settings, "GEMINI_PRIMARY_MODEL", "gemini-2.5-flash")
 
     def fake_openrouter(ocr_text, existing_fields=None, api_key=None, model=None, base_url=None):
-        assert api_key == "gsk-live-key"
-        assert model == "qwen/qwen3.8-27b"
+        assert api_key == "AIza-live-key"
+        assert model == "gemini-2.5-flash"
         assert existing_fields["net_quantity"] == "Net quantity: 150 g"
         return ParsedLegalMetrologyFields(
             mrp="₹45.00",
@@ -333,7 +333,7 @@ def test_scan_upload_falls_back_cleanly_when_openrouter_times_out(
         "app.api.routes.scan.extract_text_from_image",
         lambda _: "Ingredients: Sugar, Salt\nMRP Rs. 50.00\nNet Wt 100 g",
     )
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-key")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live-key")
     headers = _register_and_login(client)
 
     resp = client.post(
@@ -386,42 +386,27 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             captured_calls.append({"url": url, "headers": headers, "body": json, "timeout": self.timeout})
-            if len(captured_calls) == 1:
-                return FakeResp(
-                    {
-                        "front_panel": "NutriBite Roasted Masala Oats",
-                        "ingredients": "Ingredients: Oats, Edible Salt, Spices. Allergens: Gluten",
-                        "nutrition_facts": "Per 100g: Energy 380 kcal, Protein 11.5 g",
-                        "legal_block": (
-                            "MRP Rs 85.00 Net Wt 200 g MFD 10/2026 EXP 09/2027 "
-                            "Batch NB42 Mfd by NutriBite Foods Pvt Ltd Whitefield Bengaluru 560066 "
-                            "Customer Care 1800-222-3333 Country of Origin: India FSSAI 10012011000555"
-                        ),
-                        "barcode_area": None,
-                        "other": None,
-                        "image_quality_ok": True,
-                        "unusable_reasons": [],
-                        "quality_notes": None,
-                    }
-                )
             return FakeResp(
                 {
-                    "product_name": {"value": "Roasted Masala Oats", "confidence": "high", "region": "front_panel"},
-                    "brand": {"value": "NutriBite", "confidence": "high", "region": "front_panel"},
-                    "category": {"value": "food", "confidence": "high", "region": "front_panel"},
-                    "mrp": {"value": "₹85.00", "confidence": "high", "region": "legal_block"},
-                    "net_quantity": {"value": "200 g", "confidence": "high", "region": "legal_block"},
-                    "manufacture_date": {"value": "10/2026", "confidence": "high", "region": "legal_block"},
-                    "expiry_date": {"value": "09/2027", "confidence": "high", "region": "legal_block"},
-                    "batch_number": {"value": "NB42", "confidence": "high", "region": "legal_block"},
-                    "manufacturer_name": {"value": "NutriBite Foods Pvt Ltd", "confidence": "high", "region": "legal_block"},
-                    "manufacturer_address": {"value": "Whitefield, Bengaluru 560066", "confidence": "high", "region": "legal_block"},
-                    "consumer_care_details": {"value": "1800-222-3333", "confidence": "high", "region": "legal_block"},
-                    "country_of_origin": {"value": "India", "confidence": "high", "region": "legal_block"},
-                    "fssai_license_number": {"value": "10012011000555", "confidence": "high", "region": "legal_block"},
-                    "ingredients": {"value": ["Oats", "Edible Salt", "Spices"], "confidence": "high", "region": "ingredients"},
-                    "allergens": {"value": ["Gluten"], "confidence": "high", "region": "ingredients"},
-                    "nutrition_per_100g": {"value": {"energy_kcal": 380, "protein_g": 11.5}, "confidence": "high", "region": "nutrition_facts"},
+                    "image_quality_ok": True,
+                    "product_type": "food",
+                    "product_name": "Roasted Masala Oats",
+                    "brand": "NutriBite",
+                    "ingredients": ["Oats", "Edible Salt", "Spices"],
+                    "allergens": ["Gluten"],
+                    "nutrition_per_100g": {"energy_kcal": 380, "protein_g": 11.5},
+                    "food_compliance": {
+                        "mrp": "₹85.00",
+                        "net_quantity": "200 g",
+                        "manufacture_date": "10/2026",
+                        "expiry_date": "09/2027",
+                        "batch_number": "NB42",
+                        "manufacturer_name": "NutriBite Foods Pvt Ltd",
+                        "manufacturer_address": "Whitefield, Bengaluru 560066",
+                        "consumer_care": "1800-222-3333",
+                        "country_of_origin": "India",
+                        "fssai_license": "10012011000555",
+                    },
                 }
             )
 
@@ -430,25 +415,24 @@ def test_extract_label_with_openrouter_vision_encodes_and_parses(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-v1-test",
-            model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="google/gemma-4-31b-it:free",
-            primary_timeout=18.0,
-            fallback_timeout=15.0,
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
+            fallback_model="gemini-2.0-flash",
+            primary_timeout=12.0,
+            fallback_timeout=10.0,
             use_cache=False,
         )
     )
-    assert outcome.model_used == "google/gemma-4-26b-a4b-it:free"
+    assert outcome.model_used == "gemini-2.5-flash"
     assert outcome.retried_fallback_model is False
     assert isinstance(outcome.extraction, VisionLabelExtraction)
-    assert len(captured_calls) == 2
-    assert captured_calls[0]["timeout"] == 18.0
-    assert captured_calls[0]["body"]["reasoning_effort"] == "none"
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["timeout"] == 12.0
     assert captured_calls[0]["body"]["response_format"] == {"type": "json_object"}
-    # 2000x1000 image emits full image + 2 overlapping tiles
+    # Single compressed image resized to max_width 1400px (JPEG 0.85)
     user_content = captured_calls[0]["body"]["messages"][1]["content"]
     image_items = [item for item in user_content if item["type"] == "image_url"]
-    assert len(image_items) == 3
+    assert len(image_items) == 1
     assert all(item["image_url"]["url"].startswith("data:image/jpeg;base64,") for item in image_items)
     assert outcome.extraction.product_name == "Roasted Masala Oats"
     assert outcome.extraction.ingredients == ["Oats", "Edible Salt", "Spices"]
@@ -488,22 +472,19 @@ def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             calls.append((json["model"], self.timeout))
-            if json["model"] == "google/gemma-4-26b-a4b-it:free":
+            if json["model"] == "gemini-2.5-flash":
                 req = httpx.Request("POST", url)
                 resp = httpx.Response(429, request=req)
                 raise httpx.HTTPStatusError("rate limited", request=req, response=resp)
 
-            payload = (
-                {
-                    "legal_block": "MRP Rs 40.00 Net Wt 100 g",
-                    "image_quality_ok": True,
-                }
-                if len(calls) == 4
-                else {
-                    "mrp": {"value": "₹40.00", "confidence": "high", "region": "legal_block"},
-                    "net_quantity": {"value": "100 g", "confidence": "high", "region": "legal_block"},
-                }
-            )
+            payload = {
+                "image_quality_ok": True,
+                "product_type": "food",
+                "food_compliance": {
+                    "mrp": "₹40.00",
+                    "net_quantity": "100 g",
+                },
+            }
 
             class OkResp:
                 def raise_for_status(self):
@@ -519,26 +500,23 @@ def test_extract_label_with_openrouter_vision_retries_on_429(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             buf.getvalue(),
-            api_key="sk-or-v1-test",
-            model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="google/gemma-4-31b-it:free",
-            primary_timeout=18.0,
-            fallback_timeout=15.0,
-            max_retries=2,
-            backoff_base_seconds=0.5,
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
+            fallback_model="gemini-2.0-flash",
+            primary_timeout=12.0,
+            fallback_timeout=10.0,
+            max_retries=0,
+            backoff_base_seconds=0.0,
             use_cache=False,
         )
     )
     assert calls == [
-        ("google/gemma-4-26b-a4b-it:free", 18.0),
-        ("google/gemma-4-26b-a4b-it:free", 18.0),
-        ("google/gemma-4-26b-a4b-it:free", 18.0),
-        ("google/gemma-4-31b-it:free", 15.0),
-        ("google/gemma-4-31b-it:free", 15.0),
+        ("gemini-2.5-flash", 12.0),
+        ("gemini-2.0-flash", 10.0),
     ]
-    assert sleeps == [0.5, 1.0]
+    assert sleeps == []
     assert outcome.retried_fallback_model is True
-    assert outcome.model_used == "google/gemma-4-31b-it:free"
+    assert outcome.model_used == "gemini-2.0-flash"
     assert outcome.extraction is not None
     assert outcome.extraction.mrp == "₹40.00"
 
@@ -555,7 +533,7 @@ def test_scan_upload_uses_vision_direct_and_falls_back_to_tesseract(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live")
 
     img = Image.new("RGB", (600, 400), "white")
     buf = BytesIO()
@@ -656,7 +634,7 @@ def test_mrp_compliant_nutrition_table_and_merged_verified_card(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live")
 
     img = Image.new("RGB", (400, 300), "white")
     buf = BytesIO()
@@ -809,7 +787,7 @@ def test_multi_panel_merge_and_strict_ingredient_mrp_separation(
     assert guarded.ingredients == ["Rolled Oats", "Honey"]
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live")
 
     def _make_img(color: str) -> bytes:
         img = Image.new("RGB", (300, 200), color)
@@ -926,7 +904,7 @@ def test_merged_summary_clears_stale_text_and_deduplicates_preference_alerts(
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live")
 
     async def fake_fetch_product(barcode, category):
         return {

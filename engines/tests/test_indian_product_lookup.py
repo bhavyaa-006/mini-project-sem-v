@@ -110,7 +110,7 @@ def test_indian_cosmetic_890_lookup_uses_cosmetic_prompt_and_tavily_india(monkey
                 )
             sys_prompt = json["messages"][0]["content"]
             seen_llm_prompts.append(sys_prompt)
-            assert json["reasoning_effort"] == "none"
+            assert "reasoning_effort" not in json
             assert json["response_format"] == {"type": "json_object"}
             return httpx.Response(
                 200,
@@ -162,7 +162,7 @@ def test_indian_cosmetic_890_lookup_uses_cosmetic_prompt_and_tavily_india(monkey
             brand="Plum",
             product_name="Onion & Biotin Anti-Hairfall Shampoo",
             tavily_api_key="tvly-test",
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert len(seen_tavily) == 1
@@ -263,7 +263,7 @@ def test_indian_food_890_lookup_uses_food_prompt_and_populates_fssai_nutrition(m
             brand="Amul",
             product_name="Amul Taaza Toned Milk",
             tavily_api_key="tvly-test",
-            groq_api_key="gsk-test",
+            gemini_api_key="gem-test",
         )
     )
     assert len(seen_tavily) == 1

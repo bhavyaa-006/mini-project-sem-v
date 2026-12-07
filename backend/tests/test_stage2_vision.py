@@ -73,23 +73,15 @@ def test_invalid_json_then_repair_retry_succeeds(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             calls.append(json)
-            idx = len(calls)
-            if idx == 1:
-                # Pass 1 returns broken JSON missing closing brace
-                return _fake_resp('{"front_panel": "Crunch Oats", "legal_block": "MRP Rs 120", "image_quality_ok": true')
-            if idx == 2:
-                # Repair retry fixes Pass 1 JSON
-                return _fake_resp(
-                    '{"front_panel": "Crunch Oats", "ingredients": "Ingredients: Rolled Oats, Salt", '
-                    '"legal_block": "MRP Rs 120.00 Net Wt 250 gms", "image_quality_ok": true}'
-                )
-            # Pass 2 structuring
+            if len(calls) == 1:
+                # Primary returns broken JSON missing closing brace
+                return _fake_resp('{"product_name": "Crunch Oats", "image_quality_ok": true')
+            # Repair retry fixes JSON in single-call schema
             return _fake_resp(
-                '{"product_name": {"value": "Crunch Oats", "confidence": "high", "region": "front_panel"}, '
-                '"category": {"value": "food", "confidence": "high", "region": "front_panel"}, '
-                '"ingredients": {"value": ["Rolled Oats", "Salt"], "confidence": "high", "region": "ingredients"}, '
-                '"mrp": {"value": "MRP Rs 120.00", "confidence": "high", "region": "legal_block"}, '
-                '"net_quantity": {"value": "250 gms", "confidence": "high", "region": "legal_block"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"product_name": "Crunch Oats", '
+                '"ingredients": ["Rolled Oats", "Salt"], '
+                '"food_compliance": {"mrp": "MRP Rs 120.00", "net_quantity": "250 gms"}}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -97,13 +89,13 @@ def test_invalid_json_then_repair_retry_succeeds(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="google/gemma-4-31b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
+            fallback_model="gemini-2.0-flash",
             use_cache=False,
         )
     )
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert outcome.retried_fallback_model is False
     assert outcome.structured_extraction is not None
     assert outcome.structured_extraction.product_name.value == "Crunch Oats"
@@ -116,7 +108,7 @@ def test_kannada_english_front_panel_extracts_identity_fields(monkeypatch):
     raw_bytes = _make_jpeg_bytes()
     calls = []
     from safescan_engines.ocr import preprocess
-    monkeypatch.setattr(preprocess, "prepare_vision_images", lambda _image: ["data:image/jpeg;base64,mocked"])
+    monkeypatch.setattr(preprocess, "prepare_gemini_vision_image", lambda _image, **kw: "data:image/jpeg;base64,mocked")
 
     async def _run_inline(func, *args, **kwargs):
         return func(*args, **kwargs)
@@ -135,27 +127,20 @@ def test_kannada_english_front_panel_extracts_identity_fields(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             calls.append(json)
-            if len(calls) == 1:
-                return _fake_resp(
-                    '{"front_panel":"ನಂದಿನಿ ಶುಭಂ / Nandini Shubham; '
-                    'Pasteurised Standardised Milk; ಹಾಲು; 500 ml", '
-                    '"image_quality_ok":true}'
-                )
             return _fake_resp(
-                '{"brand":{"value":"Nandini Shubham","confidence":"high","region":"front_panel"},'
-                '"product_name":{"value":"Pasteurised Standardised Milk","confidence":"high","region":"front_panel"},'
-                '"category":{"value":"food","confidence":"medium","region":"front_panel"},'
-                '"sub_category":{"value":"milk","confidence":"medium","region":"front_panel"},'
-                '"variant":{"value":"Standardised","confidence":"high","region":"front_panel"},'
-                '"net_quantity":{"value":"500 ml","confidence":"high","region":"front_panel"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"brand": "Nandini Shubham", '
+                '"product_name": "Pasteurised Standardised Milk", '
+                '"sub_category": "milk", "variant": "Standardised", '
+                '"net_quantity": "500 ml"}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="test/model",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
             fallback_model=None,
             use_cache=False,
         )
@@ -166,14 +151,14 @@ def test_kannada_english_front_panel_extracts_identity_fields(monkeypatch):
     assert extracted.product_name.value == "Pasteurised Standardised Milk"
     assert extracted.variant.value == "Standardised"
     assert extracted.category.value == "food"
-    assert "Kannada" in prompts_module.PASS1_TRANSCRIPTION_SYSTEM_PROMPT
+    assert "Kannada" in prompts_module.GEMINI_VISION_LABEL_SYSTEM_PROMPT
 
 
-def test_429_then_exponential_backoff_then_primary_succeeds(monkeypatch):
+def test_429_immediately_fails_over_without_retry_to_gemini_fallback(monkeypatch):
     get_vision_cache().clear()
     raw_bytes = _make_jpeg_bytes(400, 300)
     sleeps = []
-    attempts = {"n": 0}
+    attempts: list[str] = []
 
     async def fake_sleep(delay):
         sleeps.append(delay)
@@ -191,15 +176,13 @@ def test_429_then_exponential_backoff_then_primary_succeeds(monkeypatch):
             return False
 
         async def post(self, url, headers=None, json=None):
-            attempts["n"] += 1
-            if attempts["n"] in (1, 2):
+            attempts.append(json["model"])
+            if json["model"] == "gemini-2.5-flash":
                 req = httpx.Request("POST", url)
                 raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
-            if attempts["n"] == 3:
-                return _fake_resp('{"legal_block": "MRP Rs 50.00 Net Wt 100 g", "image_quality_ok": true}')
             return _fake_resp(
-                '{"mrp": {"value": "₹50.00", "confidence": "high", "region": "legal_block"}, '
-                '"net_quantity": {"value": "100 g", "confidence": "high", "region": "legal_block"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"food_compliance": {"mrp": "₹50.00", "net_quantity": "100 g"}}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -207,17 +190,18 @@ def test_429_then_exponential_backoff_then_primary_succeeds(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="google/gemma-4-31b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
+            fallback_model="gemini-2.0-flash",
             max_retries=2,
             backoff_base_seconds=0.5,
             use_cache=False,
         )
     )
-    assert sleeps == [0.5, 1.0]
-    assert outcome.model_used == "google/gemma-4-26b-a4b-it:free"
-    assert outcome.retried_fallback_model is False
+    assert attempts == ["gemini-2.5-flash", "gemini-2.0-flash"]
+    assert sleeps == []
+    assert outcome.model_used == "gemini-2.0-flash"
+    assert outcome.retried_fallback_model is True
     assert outcome.structured_extraction.mrp.value == "₹50.00"
 
 
@@ -243,13 +227,11 @@ def test_timeout_falls_through_to_fallback_model(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             models_called.append(json["model"])
-            if json["model"] == "google/gemma-4-26b-a4b-it:free":
+            if json["model"] == "gemini-2.5-flash":
                 raise httpx.ReadTimeout("timed out")
-            if len([m for m in models_called if m == "google/gemma-4-31b-it:free"]) == 1:
-                return _fake_resp('{"front_panel": "Herbal Soap", "image_quality_ok": true}')
             return _fake_resp(
-                '{"product_name": {"value": "Herbal Soap", "confidence": "high", "region": "front_panel"}, '
-                '"category": {"value": "cosmetic", "confidence": "high", "region": "front_panel"}}'
+                '{"image_quality_ok": true, "product_type": "cosmetics", '
+                '"product_name": "Herbal Soap"}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -257,21 +239,19 @@ def test_timeout_falls_through_to_fallback_model(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
-            fallback_model="google/gemma-4-31b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
+            fallback_model="gemini-2.0-flash",
             max_retries=1,
             use_cache=False,
         )
     )
     assert models_called == [
-        "google/gemma-4-26b-a4b-it:free",
-        "google/gemma-4-26b-a4b-it:free",
-        "google/gemma-4-31b-it:free",
-        "google/gemma-4-31b-it:free",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
     ]
     assert outcome.retried_fallback_model is True
-    assert outcome.model_used == "google/gemma-4-31b-it:free"
+    assert outcome.model_used == "gemini-2.0-flash"
     assert outcome.structured_extraction.product_name.value == "Herbal Soap"
 
 
@@ -345,7 +325,7 @@ def test_retake_photo_returns_422_without_db_or_disk_artifacts(client, monkeypat
     get_vision_cache().clear()
     scan_user_limiter.reset()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     _, headers = _register_and_login(client, "retake")
 
     class BlurryClient:
@@ -428,11 +408,10 @@ def test_cache_hit_by_image_hash_skips_second_llm_call(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             post_count["n"] += 1
-            if post_count["n"] == 1:
-                return _fake_resp('{"front_panel": "Cached Oats", "legal_block": "MRP Rs 90.00", "image_quality_ok": true}')
             return _fake_resp(
-                '{"product_name": {"value": "Cached Oats", "confidence": "high", "region": "front_panel"}, '
-                '"mrp": {"value": "₹90.00", "confidence": "high", "region": "legal_block"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"product_name": "Cached Oats", '
+                '"food_compliance": {"mrp": "₹90.00"}}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -440,20 +419,20 @@ def test_cache_hit_by_image_hash_skips_second_llm_call(monkeypatch):
     first = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
             use_cache=True,
         )
     )
     second = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
             use_cache=True,
         )
     )
-    assert post_count["n"] == 2
+    assert post_count["n"] == 1
     assert first.cache_hit is False
     assert second.cache_hit is True
     assert second.structured_extraction.product_name.value == "Cached Oats"
@@ -528,7 +507,7 @@ def test_deterministic_validators_and_barcode_enrichment(client, monkeypatch, tm
 
     # Photo scan reads valid EAN-13 -> queries OFF/OBF/OPF with web search disabled, label wins over DB
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
     from safescan_engines.legal_metrology.ai_parser import (
@@ -601,7 +580,7 @@ def test_deterministic_validators_and_barcode_enrichment(client, monkeypatch, tm
 def test_tesseract_fallback_runs_async_ai_parser_within_budget(client, monkeypatch, tmp_path):
     scan_user_limiter.reset()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
     async def fake_vision_fail(*args, **kwargs):
@@ -638,7 +617,7 @@ def test_tesseract_fallback_runs_async_ai_parser_within_budget(client, monkeypat
     assert resp.json()["legal_metrology"]["batch_number"] == "B77"
 
 
-def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
+def test_gemini_json_mode_and_429_failover_to_fallback_model(monkeypatch):
     from safescan_engines.ocr.vision import extract_label_with_vision_async
 
     get_vision_cache().clear()
@@ -652,7 +631,7 @@ def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
-            pass
+            self.timeout = kwargs.get("timeout")
 
         async def __aenter__(self):
             return self
@@ -661,18 +640,14 @@ def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
             return False
 
         async def post(self, url, headers=None, json=None):
-            seen_calls.append({"url": url, "headers": dict(headers or {}), "body": dict(json or {})})
-            if "api.groq.com" in url:
+            seen_calls.append({"url": url, "headers": dict(headers or {}), "body": dict(json or {}), "timeout": self.timeout})
+            if json["model"] == "gemini-2.5-flash":
                 req = httpx.Request("POST", url)
                 resp = httpx.Response(429, text="rate limit exceeded", request=req)
                 raise httpx.HTTPStatusError("429", request=req, response=resp)
-            if len([c for c in seen_calls if "api.cloudflare.com" in c["url"]]) == 1:
-                return _fake_resp(
-                    '```json\n{"front_panel": "Herbal Tea", "legal_block": "MRP Rs 120.00", "image_quality_ok": true}\n```'
-                )
             return _fake_resp(
-                '{"product_name": {"value": "Herbal Tea", "confidence": "high", "region": "front_panel"}, '
-                '"mrp": {"value": "₹120.00", "confidence": "high", "region": "legal_block"}}'
+                '```json\n{"image_quality_ok": true, "product_type": "food", '
+                '"product_name": "Herbal Tea", "food_compliance": {"mrp": "₹120.00"}}\n```'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -680,26 +655,22 @@ def test_groq_reasoning_effort_none_and_429_failover_to_cloudflare(monkeypatch):
     outcome = asyncio.run(
         extract_label_with_vision_async(
             raw_bytes,
-            groq_api_key="gsk-test",
-            cloudflare_account_id="cf-acct-123",
-            cloudflare_api_token="cf-tok-456",
-            max_retries=1,
+            gemini_api_key="AIza-test",
+            max_retries=0,
             use_cache=False,
         )
     )
-    groq_calls = [c for c in seen_calls if "api.groq.com" in c["url"]]
-    cf_calls = [c for c in seen_calls if "api.cloudflare.com" in c["url"]]
-    assert len(groq_calls) == 1  # Immediate failover on first Groq HTTP 429
-    assert groq_calls[0]["body"]["model"] == "qwen/qwen3.8-27b"
-    assert groq_calls[0]["body"]["reasoning_effort"] == "none"
-    assert groq_calls[0]["body"]["response_format"] == {"type": "json_object"}
-    assert len(cf_calls) == 2
-    assert cf_calls[0]["url"] == "https://api.cloudflare.com/client/v4/accounts/cf-acct-123/ai/v1/chat/completions"
-    assert cf_calls[0]["body"]["model"] == "@cf/meta/llama-3.2-11b-vision-instruct"
-    assert cf_calls[1]["body"]["model"] == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["url"] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert seen_calls[0]["body"]["model"] == "gemini-2.5-flash"
+    assert seen_calls[0]["timeout"] == 12.0
+    assert seen_calls[0]["body"]["response_format"] == {"type": "json_object"}
+    assert seen_calls[1]["url"] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert seen_calls[1]["body"]["model"] == "gemini-2.0-flash"
+    assert seen_calls[1]["timeout"] == 10.0
     assert outcome.error is None
-    assert outcome.provider_used == "cloudflare"
-    assert outcome.model_used == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    assert outcome.provider_used == "gemini"
+    assert outcome.model_used == "gemini-2.0-flash"
     assert outcome.retried_fallback_model is True
     assert outcome.structured_extraction.product_name.value == "Herbal Tea"
     assert outcome.structured_extraction.mrp.value == "₹120.00"
@@ -722,55 +693,53 @@ def test_cache_key_includes_model_and_prompt_version(monkeypatch):
 
         async def post(self, url, headers=None, json=None):
             post_count["n"] += 1
-            if post_count["n"] % 2 == 1:
-                return _fake_resp('{"front_panel": "Spiced Nuts", "image_quality_ok": true}')
-            return _fake_resp('{"product_name": {"value": "Spiced Nuts", "confidence": "high", "region": "front_panel"}}')
+            return _fake_resp('{"image_quality_ok": true, "product_type": "food", "product_name": "Spiced Nuts"}')
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
     first = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
             use_cache=True,
         )
     )
     assert first.cache_hit is False
-    assert post_count["n"] == 2
+    assert post_count["n"] == 1
 
     # Different model -> cache miss
     second = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="qwen/qwen3.8-27b:free",
+            api_key="AIza-test",
+            model="gemini-2.0-flash",
             use_cache=True,
         )
     )
     assert second.cache_hit is False
-    assert post_count["n"] == 4
+    assert post_count["n"] == 2
 
     # Same model + bumped PROMPT_VERSION -> cache miss
-    monkeypatch.setattr(prompts_module, "PROMPT_VERSION", "2.1-test")
+    monkeypatch.setattr(prompts_module, "PROMPT_VERSION", "4.1-test")
     third = asyncio.run(
         extract_label_with_openrouter_vision_async(
             raw_bytes,
-            api_key="sk-or-test",
-            model="google/gemma-4-26b-a4b-it:free",
+            api_key="AIza-test",
+            model="gemini-2.5-flash",
             use_cache=True,
         )
     )
     assert third.cache_hit is False
-    assert post_count["n"] == 6
+    assert post_count["n"] == 3
 
 
 def test_llm_call_budget_cap_and_log(client, monkeypatch, tmp_path, caplog):
     scan_user_limiter.reset()
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
-    monkeypatch.setattr(settings, "MAX_LLM_CALLS_PER_SCAN", 2)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
+    monkeypatch.setattr(settings, "MAX_LLM_CALLS_PER_SCAN", 1)
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
 
     post_count = {"n": 0}
@@ -787,12 +756,9 @@ def test_llm_call_budget_cap_and_log(client, monkeypatch, tmp_path, caplog):
 
         async def post(self, url, headers=None, json=None):
             post_count["n"] += 1
-            if post_count["n"] == 1:
-                return _fake_resp('{"front_panel": "Bar 1", "legal_block": "MRP Rs 30 Net Wt 40 g", "image_quality_ok": true}')
             return _fake_resp(
-                '{"product_name": {"value": "Bar 1", "confidence": "high"}, '
-                '"mrp": {"value": "₹30.00", "confidence": "high"}, '
-                '"net_quantity": {"value": "40 g", "confidence": "high"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"product_name": "Bar 1", "food_compliance": {"mrp": "₹30.00", "net_quantity": "40 g"}}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -808,18 +774,21 @@ def test_llm_call_budget_cap_and_log(client, monkeypatch, tmp_path, caplog):
 
     _, headers = _register_and_login(client, "budget")
     caplog.clear()
+    # 5 panels exceed single-batch cap (4) -> per-panel path runs Panel 1 within budget=1 and blocks Panels 2..5
     resp = client.post(
         "/api/v1/scan/upload",
         headers=headers,
         files=[
             ("files", ("p1.jpg", _make_jpeg_bytes(300, 300, "white"), "image/jpeg")),
             ("files", ("p2.jpg", _make_jpeg_bytes(300, 300, "black"), "image/jpeg")),
+            ("files", ("p3.jpg", _make_jpeg_bytes(300, 300, "gray"), "image/jpeg")),
+            ("files", ("p4.jpg", _make_jpeg_bytes(300, 300, "red"), "image/jpeg")),
+            ("files", ("p5.jpg", _make_jpeg_bytes(300, 300, "blue"), "image/jpeg")),
         ],
     )
     assert resp.status_code == 200, resp.text
-    # Budget=2 allowed Panel 1 (Pass 1 + Pass 2 = 2 HTTP calls) and blocked Panel 2 from calling OpenRouter
-    assert post_count["n"] == 2
-    assert any("step=llm_budget calls=2 cap=2" in rec.message for rec in caplog.records)
+    assert post_count["n"] == 1
+    assert any("step=llm_budget calls=1 cap=1" in rec.message for rec in caplog.records)
 
     budget = ScanCallBudget(max_calls=1)
     assert budget.try_consume() is True
@@ -887,25 +856,19 @@ def test_normalize_nutrition_dict_unit_conversions():
     assert extracted.nutrition_per_100g.value["protein_g"] == 6.0
 
 
-def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
+def test_4_panel_scan_upload_batches_to_4_images_and_fails_over_on_429(
     client, monkeypatch, tmp_path
 ):
     scan_user_limiter.reset()
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-live-4panel")
-    monkeypatch.setattr(settings, "CLOUDFLARE_ACCOUNT_ID", "cf-acct-999")
-    monkeypatch.setattr(settings, "CLOUDFLARE_API_TOKEN", "cf-tok-999")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-live-4panel")
     monkeypatch.setattr(settings, "LLM_MAX_RETRIES", 0)
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 10)
-    assert (
-        settings.CLOUDFLARE_AI_BASE_URL
-        == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1"
-    )
 
     image_counts: list[int] = []
     seen_models: list[tuple[str, str]] = []
-    simulate_groq_429 = {"enabled": False}
+    simulate_429 = {"enabled": False}
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -919,48 +882,20 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
 
         async def post(self, url, headers=None, json=None):
             seen_models.append((url, json["model"]))
-            if "api.groq.com" in url:
-                assert json["reasoning_effort"] == "none"
-                assert json["response_format"] == {"type": "json_object"}
-                if simulate_groq_429["enabled"]:
-                    req = httpx.Request("POST", url)
-                    raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            assert json["response_format"] == {"type": "json_object"}
+            if simulate_429["enabled"] and json["model"] == "gemini-2.5-flash":
+                req = httpx.Request("POST", url)
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
 
             user_content = json["messages"][1]["content"]
-            if isinstance(user_content, list):
-                imgs = [p for p in user_content if p.get("type") == "image_url"]
-                assert len(imgs) <= (1 if "api.cloudflare.com" in url else 3)
-                image_counts.append(len(imgs))
-                if len(imgs) == 3 or (
-                    "api.cloudflare.com" in url and len(image_counts) <= 3
-                ):
-                    return _fake_resp(
-                        '{"front_panel": "Golden Millet Biscuits", '
-                        '"ingredients": "Ingredients: Millet Flour, Jaggery, Butter", '
-                        '"nutrition_facts": "Nutritional Information per 100g: Energy 440 kcal, Protein 8g, Carbohydrates 66g, Sugars 18g, Fat 15g, Saturated Fat 6g, Fiber 5g, Sodium 180mg", '
-                        '"image_quality_ok": true}'
-                    )
-                return _fake_resp(
-                    '{"legal_block": "MRP ₹80.00 Net Wt 200 g MFD 10/2026 EXP 09/2027 Batch MB04 Mfd by Millet Co Bengaluru 560001 FSSAI 10012011000777", '
-                    '"image_quality_ok": true}'
-                )
-
-            if "Golden Millet Biscuits" in user_content:
-                return _fake_resp(
-                    '{"product_name": {"value": "Golden Millet Biscuits", "confidence": "high", "region": "front_panel"}, '
-                    '"category": {"value": "food", "confidence": "high", "region": "front_panel"}, '
-                    '"ingredients": {"value": ["Millet Flour", "Jaggery", "Butter"], "confidence": "high", "region": "ingredients"}, '
-                    '"nutrition_per_100g": {"value": {"energy_kcal": 440, "protein_g": 8, "carbohydrates_g": 66, "sugars_g": 18, "fat_g": 15, "saturated_fat_g": 6, "fiber_g": 5, "sodium_mg": 180}, "confidence": "high", "region": "nutrition_facts"}}'
-                )
+            imgs = [p for p in user_content if isinstance(p, dict) and p.get("type") == "image_url"]
+            image_counts.append(len(imgs))
             return _fake_resp(
-                '{"mrp": {"value": "₹80.00", "confidence": "high", "region": "legal_block"}, '
-                '"net_quantity": {"value": "200 g", "confidence": "high", "region": "legal_block"}, '
-                '"manufacture_date": {"value": "10/2026", "confidence": "high", "region": "legal_block"}, '
-                '"expiry_date": {"value": "09/2027", "confidence": "high", "region": "legal_block"}, '
-                '"batch_number": {"value": "MB04", "confidence": "high", "region": "legal_block"}, '
-                '"manufacturer_name": {"value": "Millet Co", "confidence": "high", "region": "legal_block"}, '
-                '"manufacturer_address": {"value": "Bengaluru 560001", "confidence": "high", "region": "legal_block"}, '
-                '"fssai_license_number": {"value": "10012011000777", "confidence": "high", "region": "legal_block"}}'
+                '{"image_quality_ok": true, "product_type": "food", '
+                '"product_name": "Golden Millet Biscuits", '
+                '"ingredients": ["Millet Flour", "Jaggery", "Butter"], '
+                '"nutrition_per_100g": {"energy_kcal": 440, "protein_g": 8, "carbohydrates_g": 66, "sugars_g": 18, "fat_g": 15, "saturated_fat_g": 6, "fiber_g": 5, "sodium_mg": 180}, '
+                '"food_compliance": {"mrp": "₹80.00", "net_quantity": "200 g", "manufacture_date": "10/2026", "expiry_date": "09/2027", "batch_number": "MB04", "manufacturer_name": "Millet Co", "manufacturer_address": "Bengaluru 560001", "fssai_license": "10012011000777"}}'
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
@@ -973,38 +908,33 @@ def test_4_panel_scan_upload_batches_to_3_images_and_fails_over_on_groq_429(
         ("files", ("p4.jpg", _make_jpeg_bytes(320, 240, "beige"), "image/jpeg")),
     ]
 
-    # 1) Normal Groq 4-panel upload -> batches [3, 1] and coalesces all fields
+    # 1) Normal Gemini 4-panel upload -> single multimodal call with all 4 images
     resp1 = client.post("/api/v1/scan/upload", headers=headers, files=files)
     assert resp1.status_code == 200, resp1.text
     b1 = resp1.json()
-    assert image_counts == [3, 1]
+    assert image_counts == [4]
     assert b1["name"] == "Golden Millet Biscuits"
     assert b1["ingredients_list"] == ["Millet Flour", "Jaggery", "Butter"]
     assert b1["nutrition_facts"]["energy_kcal"] == 440.0
     assert "80.00" in b1["legal_metrology"]["mrp"]
     assert b1["legal_metrology"]["fssai_license_number"] == "10012011000777"
-    assert all("api.groq.com" in url and model == "qwen/qwen3.8-27b" for url, model in seen_models)
+    assert seen_models == [
+        ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.5-flash")
+    ]
 
-    # 2) Groq returns HTTP 429 -> immediately fails over to Cloudflare (@cf/meta/llama-3.2-11b-vision-instruct -> @cf/meta/llama-3.3-70b-instruct-fp8-fast)
+    # 2) gemini-2.5-flash returns HTTP 429 -> immediately fails over to gemini-2.0-flash in a single call
     get_vision_cache().clear()
     image_counts.clear()
     seen_models.clear()
-    simulate_groq_429["enabled"] = True
+    simulate_429["enabled"] = True
 
     resp2 = client.post("/api/v1/scan/upload", headers=headers, files=files)
     assert resp2.status_code == 200, resp2.text
     b2 = resp2.json()
     assert b2["name"] == "Golden Millet Biscuits"
     assert b2["extraction_path"] == "vision_fallback_model"
-    assert image_counts == [1, 1, 1, 1]  # Cloudflare fallback sends 1 image per call
-    assert any("api.groq.com" in url for url, _ in seen_models)
-    assert any(
-        url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"
-        and model == "@cf/meta/llama-3.2-11b-vision-instruct"
-        for url, model in seen_models
-    )
-    assert any(
-        url == "https://api.cloudflare.com/client/v4/accounts/cf-acct-999/ai/v1/chat/completions"
-        and model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        for url, model in seen_models
-    )
+    assert image_counts == [4]
+    assert seen_models == [
+        ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.5-flash"),
+        ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.0-flash"),
+    ]

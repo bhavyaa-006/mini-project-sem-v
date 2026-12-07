@@ -307,7 +307,7 @@ async def test_ingredient_discovery_triggers_queries_and_caches(monkeypatch):
         brand="Amul",
         product_name="Amul Taaza Toned Milk",
         category_hint="food",
-        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
     )
     assert first is not None
     assert first.ingredients == ["Pasteurized Toned Milk"]
@@ -322,7 +322,7 @@ async def test_ingredient_discovery_triggers_queries_and_caches(monkeypatch):
         brand="Amul",
         product_name="Amul Taaza Toned Milk",
         category_hint="food",
-        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
     )
     assert second is not None
     assert second.ingredients == ["Pasteurized Toned Milk"]
@@ -436,7 +436,7 @@ async def test_two_stage_barcode_search_and_blocked_shell_filtering(monkeypatch)
     res = await lookup_product_on_web_async(
         barcode="8901526200010",
         tavily_api_key="tvly-test",
-        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
     )
     assert res is not None
     assert len(tavily_calls) == 2

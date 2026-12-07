@@ -39,7 +39,7 @@ def _make_jpeg_bytes(width: int = 320, height: int = 240, color: tuple[int, int,
 
 
 def _fake_chat_resp(content: str) -> httpx.Response:
-    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=req)
 
 
@@ -48,7 +48,7 @@ def test_amul_taaza_milk_scan_imputes_fiber_and_salt_computes_nutri_score_and_pe
 ):
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-milk")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-milk")
     headers = _auth_headers(client, "milk-scan")
 
     class MilkVisionClient:
@@ -62,21 +62,12 @@ def test_amul_taaza_milk_scan_imputes_fiber_and_salt_computes_nutri_score_and_pe
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "Amul Taaza Toned Milk 1 L Veg", '
-                    '"ingredients": "Pasteurized Toned Milk", '
-                    '"nutrition_facts": "Per 100ml: Energy 58 kcal, Protein 3.0g, Fat 3.0g, Saturated Fat 2.0g, Carbohydrate 4.7g, Total Sugars 4.7g", '
-                    '"legal_block": "MRP Rs 74.00 Net Qty 1 L FSSAI Lic No 10012021000071 Mfd by GCMMF Ltd Anand 388001 India", '
-                    '"detected_product_type": "food", "image_quality_ok": true}'
-                )
-            assert sys_prompt is INDIAN_FOOD_LOOKUP_PROMPT
-            # Simulate LLM omitting fiber_g and salt_g/sodium_mg despite prompt instruction;
+            # Simulate Gemini Vision omitting fiber_g and salt_g/sodium_mg despite prompt instruction;
             # deterministic backend backstop must still impute 0.0 and compute a valid Nutri-Score.
             return _fake_chat_resp(
                 json_lib.dumps(
                     {
+                        "image_quality_ok": True,
                         "product_type": "food",
                         "product_name": "Amul Taaza Toned Milk",
                         "brand": "Amul",
@@ -157,7 +148,7 @@ def test_salted_butter_barcode_retains_sodium_sets_fiber_zero_and_passes_catalog
 ):
     clear_product_hot_cache()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-butter")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-butter")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-butter")
     headers = _auth_headers(client, "butter-bc")
 
@@ -186,7 +177,8 @@ def test_salted_butter_barcode_retains_sodium_sets_fiber_zero_and_passes_catalog
                             "product_name": "Amul Pasteurised Butter",
                             "brands": "Amul",
                             "countries_tags": ["en:india"],
-                            "ingredients_text": "Milk Fat, Common Salt",
+                            # Missing ingredients_text triggers web enrichment while passing OFF nutriments as catalog_context
+                            "ingredients_text": "",
                             "nutriments": {
                                 "energy-kcal_100g": 722.0,
                                 "fat_100g": 80.0,
@@ -269,7 +261,7 @@ def test_salted_butter_barcode_retains_sodium_sets_fiber_zero_and_passes_catalog
     # Catalog context (OFF fields) was passed into the LLM prompt
     assert len(seen_llm_user_payloads) == 1
     assert "catalog_record" in seen_llm_user_payloads[0]
-    assert "Milk Fat, Common Salt" in seen_llm_user_payloads[0]
+    assert "722.0" in seen_llm_user_payloads[0]
 
     assert body["score_status"] == "ok"
     assert body["nutri_score"] in {"D", "E"}
@@ -285,7 +277,7 @@ def test_salted_butter_barcode_retains_sodium_sets_fiber_zero_and_passes_catalog
 def test_cosmetic_sunscreen_does_not_run_food_nutrition_defaults(client, monkeypatch, tmp_path):
     get_vision_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-sunscreen")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-sunscreen")
     headers = _auth_headers(client, "sunscreen")
 
     class SunscreenClient:
@@ -299,18 +291,10 @@ def test_cosmetic_sunscreen_does_not_run_food_nutrition_defaults(client, monkeyp
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "SunShield SPF 50 PA++++ Sunscreen 50 g", '
-                    '"ingredients": "Aqua, Zinc Oxide, Milk Protein, Glycerin, Parfum", '
-                    '"legal_block": "MRP Rs 499.00 Net Wt 50 g M-COS/2023/90 For external use only", '
-                    '"detected_product_type": "cosmetics", "image_quality_ok": true}'
-                )
-            assert sys_prompt is INDIAN_COSMETIC_LOOKUP_PROMPT
             return _fake_chat_resp(
                 json_lib.dumps(
                     {
+                        "image_quality_ok": True,
                         "product_type": "cosmetics",
                         "product_name": "SunShield SPF 50 Sunscreen",
                         "brand": "SunShield",
@@ -319,6 +303,7 @@ def test_cosmetic_sunscreen_does_not_run_food_nutrition_defaults(client, monkeyp
                         "active_ingredients": ["Zinc Oxide"],
                         "fragrance_and_allergens": ["Parfum"],
                         "spf_or_pa_rating": "SPF 50 PA++++",
+                        "nutrition_per_100g": {"fiber_g": 0, "salt_g": 0},
                         "cosmetic_compliance": {
                             "cdsco_license": "M-COS/2023/90",
                             "mrp": "₹499.00",
@@ -357,7 +342,7 @@ def test_front_panel_food_scan_auto_discovers_ingredients_preserving_mrp_and_bat
     clear_web_lookup_cache()
     get_name_search_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-maggi")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-maggi")
     headers = _auth_headers(client, "maggi-front")
 
     async def fake_search_web_snippets(queries, **kwargs):
@@ -389,14 +374,7 @@ def test_front_panel_food_scan_auto_discovers_ingredients_preserving_mrp_and_bat
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
             user_prompt = json["messages"][1]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "Maggi 2-Minute Masala Noodles", '
-                    '"legal_block": "MRP Rs 14.00 Batch No B2026X", '
-                    '"detected_product_type": "food", "image_quality_ok": true}'
-                )
             if "BigBasket" in str(user_prompt):
                 return _fake_chat_resp(
                     json_lib.dumps(
@@ -432,15 +410,18 @@ def test_front_panel_food_scan_auto_discovers_ingredients_preserving_mrp_and_bat
                         }
                     )
                 )
-            # Vision Pass 2 front-panel extraction (no variant/net_quantity, no ingredients, photo MRP=₹14.00, batch=B2026X)
+            # Single-call Gemini Vision front-panel extraction (no ingredients, photo MRP=₹14.00, batch=B2026X)
             return _fake_chat_resp(
                 json_lib.dumps(
                     {
-                        "product_name": {"value": "Maggi 2-Minute Masala Noodles", "confidence": "high"},
-                        "brand": {"value": "Maggi", "confidence": "high"},
-                        "category": {"value": "food", "confidence": "high"},
-                        "mrp": {"value": "₹14.00", "confidence": "high"},
-                        "batch_number": {"value": "B2026X", "confidence": "high"},
+                        "image_quality_ok": True,
+                        "product_type": "food",
+                        "product_name": "Maggi 2-Minute Masala Noodles",
+                        "brand": "Maggi",
+                        "food_compliance": {
+                            "mrp": "₹14.00",
+                            "batch_number": "B2026X",
+                        },
                     }
                 )
             )
@@ -474,7 +455,7 @@ def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt
     clear_web_lookup_cache()
     get_name_search_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-amul-disc")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-amul-disc")
     headers = _auth_headers(client, "amul-front")
 
     async def fake_search_web_snippets(queries, **kwargs):
@@ -507,14 +488,7 @@ def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
             user_prompt = json["messages"][1]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "Amul Taaza Toned Milk", '
-                    '"legal_block": "MRP Rs 74.00", '
-                    '"detected_product_type": "food", "image_quality_ok": true}'
-                )
             if "BigBasket" in str(user_prompt):
                 return _fake_chat_resp(
                     json_lib.dumps(
@@ -545,10 +519,11 @@ def test_front_panel_amul_milk_discovers_ingredients_and_imputes_zero_fiber_salt
             return _fake_chat_resp(
                 json_lib.dumps(
                     {
-                        "product_name": {"value": "Amul Taaza Toned Milk", "confidence": "high"},
-                        "brand": {"value": "Amul", "confidence": "high"},
-                        "category": {"value": "food", "confidence": "high"},
-                        "mrp": {"value": "₹74.00", "confidence": "high"},
+                        "image_quality_ok": True,
+                        "product_type": "food",
+                        "product_name": "Amul Taaza Toned Milk",
+                        "brand": "Amul",
+                        "food_compliance": {"mrp": "₹74.00"},
                     }
                 )
             )
@@ -579,7 +554,7 @@ def test_front_panel_cosmetic_scan_discovers_inci_and_omits_nutrition(
     clear_web_lookup_cache()
     get_name_search_cache().clear()
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-loreal")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-loreal")
     headers = _auth_headers(client, "loreal-front")
 
     async def fake_search_web_snippets(queries, **kwargs):
@@ -608,13 +583,7 @@ def test_front_panel_cosmetic_scan_discovers_inci_and_omits_nutrition(
             return False
 
         async def post(self, url, headers=None, json=None):
-            sys_prompt = json["messages"][0]["content"]
             user_prompt = json["messages"][1]["content"]
-            if "verbatim packaging label transcriber" in sys_prompt:
-                return _fake_chat_resp(
-                    '{"front_panel": "L\'Oreal Paris Hyaluron Moisture 72H Shampoo", '
-                    '"detected_product_type": "cosmetics", "image_quality_ok": true}'
-                )
             if "Nykaa" in str(user_prompt):
                 return _fake_chat_resp(
                     json_lib.dumps(
@@ -645,9 +614,10 @@ def test_front_panel_cosmetic_scan_discovers_inci_and_omits_nutrition(
             return _fake_chat_resp(
                 json_lib.dumps(
                     {
-                        "product_name": {"value": "Hyaluron Moisture 72H Shampoo", "confidence": "high"},
-                        "brand": {"value": "L'Oreal Paris", "confidence": "high"},
-                        "category": {"value": "cosmetic", "confidence": "high"},
+                        "image_quality_ok": True,
+                        "product_type": "cosmetics",
+                        "product_name": "Hyaluron Moisture 72H Shampoo",
+                        "brand": "L'Oreal Paris",
                     }
                 )
             )
@@ -682,7 +652,7 @@ def test_empty_cached_postgres_product_not_short_circuited_and_logs_diagnostics(
     clear_product_hot_cache()
     clear_web_lookup_cache()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-empty-cache")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-empty-cache")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-empty-cache")
 
     # Pre-seed an incomplete PostgreSQL Product row marked _safescan_web_enriched=True with empty ingredients
@@ -803,7 +773,7 @@ def test_yeast_protein_web_enrichment_computes_nutri_score_and_avoids_false_palm
     clear_product_hot_cache()
     clear_web_lookup_cache()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-yeast")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-yeast")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test-yeast")
 
     # Seed Palm Oil in the food hazard catalog + set user preference trigger ["palm oil"]

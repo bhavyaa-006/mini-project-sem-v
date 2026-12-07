@@ -134,6 +134,7 @@ async def analyze(
         if getattr(product, "ingredients", None)
         else split_ingredients(product.ingredients_text)
     )
+    llm_discovery_failed = False
     if (
         ingredients_need_discovery(
             [str(x) for x in initial_ing_tokens],
@@ -154,13 +155,23 @@ async def analyze(
                     tavily_api_key=settings.TAVILY_API_KEY,
                     serper_api_key=settings.SERPER_API_KEY,
                     gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
                 ),
                 timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
+=======
+                    gemini_base_url=settings.GEMINI_BASE_URL,
+                    gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                    gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+                ),
+                timeout=16.0,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         except asyncio.TimeoutError:
             discovered_web = None
+            llm_discovery_failed = True
         except Exception:
             discovered_web = None
+            llm_discovery_failed = True
         if discovered_web is not None:
             disc_diag = getattr(discovered_web, "_diag", None) or {}
             if disc_diag:
@@ -245,6 +256,13 @@ async def analyze(
         ocr_text=payload.ocr_text,
         timings=timings,
     )
+    if llm_discovery_failed or (
+        not result.ingredients
+        and (product.name == "Unknown Product" or not settings.has_llm_configured)
+    ):
+        result = result.model_copy(
+            update={"partial_extraction": True, "offline_extraction": True}
+        )
     stage = getattr(product, "_stage_timings", {}) or {}
     logger.info(
         "[TIMING] endpoint=POST /analyze/ catalog_ms=%.1f web_search_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",

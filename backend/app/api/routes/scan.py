@@ -366,7 +366,11 @@ async def _run_ai_with_budget(
     budget: Optional[ScanCallBudget] = None,
 ) -> tuple[Any, float, str]:
     has_key = settings.has_llm_configured
+<<<<<<< HEAD
     active_model = GEMINI_PRIMARY_MODEL
+=======
+    active_model = settings.GEMINI_PRIMARY_MODEL
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     _log_scan_step("ai_start", model=active_model, has_key=has_key)
     if not has_key:
         _log_scan_step("ai_done", status="skipped_no_key", elapsed_ms=0.0)
@@ -384,7 +388,13 @@ async def _run_ai_with_budget(
                 parser,
                 ocr_text,
                 existing_fields=existing_fields,
+<<<<<<< HEAD
                 gemini_api_key=settings.GEMINI_API_KEY,
+=======
+                api_key=settings.GEMINI_API_KEY,
+                model=settings.GEMINI_PRIMARY_MODEL,
+                base_url=settings.GEMINI_BASE_URL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         elif llm_parser is not _DEFAULT_SYNC_LLM_PARSER:
             coro = asyncio.to_thread(
@@ -393,12 +403,24 @@ async def _run_ai_with_budget(
                 existing_fields=existing_fields,
                 category_hint=category_hint,
                 gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         elif parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER:
             coro = parse_ocr_text_with_openrouter_async(
                 ocr_text,
                 existing_fields=existing_fields,
+<<<<<<< HEAD
                 gemini_api_key=settings.GEMINI_API_KEY,
+=======
+                api_key=settings.GEMINI_API_KEY,
+                model=settings.GEMINI_PRIMARY_MODEL,
+                base_url=settings.GEMINI_BASE_URL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         else:
             coro = parse_ocr_text_with_llm_async(
@@ -406,19 +428,25 @@ async def _run_ai_with_budget(
                 existing_fields=existing_fields,
                 category_hint=category_hint,
                 gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,
                 backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
             )
-        parsed = await asyncio.wait_for(coro, timeout=_AI_WAIT_TIMEOUT_SECONDS)
+        parsed = await asyncio.wait_for(coro, timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS + settings.LLM_FALLBACK_TIMEOUT_SECONDS + 2.0)
         ai_ms = round((time.perf_counter() - t_ai) * 1000, 1)
         status = "ok" if parsed is not None else "fallback_empty"
         _log_scan_step("ai_done", status=status, elapsed_ms=ai_ms)
         return parsed, ai_ms, status
     except asyncio.TimeoutError:
         ai_ms = round((time.perf_counter() - t_ai) * 1000, 1)
-        logger.warning("LLM OCR parser timed out after %.1fs; falling back to local regex", _AI_WAIT_TIMEOUT_SECONDS)
+        logger.warning("LLM OCR parser timed out; falling back to local regex")
         _log_scan_step("ai_done", status="timeout_fallback", elapsed_ms=ai_ms)
         return None, ai_ms, "timeout_fallback"
     except Exception as exc:
@@ -426,6 +454,17 @@ async def _run_ai_with_budget(
         logger.warning("LLM OCR parser failed (%s); falling back to local regex", exc)
         _log_scan_step("ai_done", status="error_fallback", elapsed_ms=ai_ms)
         return None, ai_ms, "error_fallback"
+
+
+async def _run_tesseract_safe(raw_bytes: bytes) -> str:
+    try:
+        return (await asyncio.wait_for(asyncio.to_thread(extract_text_from_image, raw_bytes), timeout=8.0)) or ""
+    except asyncio.TimeoutError:
+        logger.warning("Local Tesseract OCR timed out after 8.0s")
+        return ""
+    except Exception as exc:
+        logger.warning("Local Tesseract OCR failed (%s)", exc)
+        return ""
 
 
 async def _extract_single_panel_raw(
@@ -444,13 +483,25 @@ async def _extract_single_panel_raw(
     ProductExtractionResult | None,
     dict[str, Any] | None,
 ]:
+<<<<<<< HEAD
     """Extract a single panel via Gemini Vision or local Tesseract fallback."""
     active_model = GEMINI_PRIMARY_MODEL
+=======
+    """Extract a single panel via single-call Gemini Vision (2.5-flash -> 2.0-flash) or Tesseract fallback."""
+    active_model = settings.GEMINI_PRIMARY_MODEL
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     if has_key and not ocr_monkeypatched:
         if extract_label_with_openrouter_vision_async is not _DEFAULT_LEGACY_VISION_EXTRACTOR:
             outcome = await extract_label_with_openrouter_vision_async(
                 raw_bytes,
+<<<<<<< HEAD
                 gemini_api_key=settings.GEMINI_API_KEY,
+=======
+                api_key=settings.GEMINI_API_KEY,
+                model=settings.GEMINI_PRIMARY_MODEL,
+                fallback_model=settings.GEMINI_FALLBACK_MODEL,
+                base_url=settings.GEMINI_BASE_URL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,
@@ -465,6 +516,12 @@ async def _extract_single_panel_raw(
             outcome = await extract_label_with_vision_async(
                 raw_bytes,
                 gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,
@@ -496,11 +553,11 @@ async def _extract_single_panel_raw(
                 None,
             )
         logger.warning(
-            "Vision extraction failed (%s); falling back to local Tesseract OCR",
+            "Gemini Vision extraction failed (%s); falling back to local Tesseract OCR",
             outcome.error,
         )
 
-    ocr_text = (await asyncio.to_thread(extract_text_from_image, raw_bytes)) or ""
+    ocr_text = await _run_tesseract_safe(raw_bytes)
     if not ocr_text.strip():
         return "", None, True, "tesseract_empty", None, None
     return ocr_text, None, True, "tesseract_regex", None, None
@@ -524,7 +581,11 @@ async def _extract_panels_vision_or_fallback(
     Optional[ProductExtractionResult],
     Optional[dict[str, Any]],
 ]:
+<<<<<<< HEAD
     """Run Gemini Vision followed by Tesseract fallback across 1-4 panels."""
+=======
+    """Run single-call Gemini Vision (2.5-flash -> 2.0-flash) + Tesseract fallback across 1-4 panels."""
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     t_extract = time.perf_counter()
     ocr_monkeypatched = extract_text_from_image is not _DEFAULT_TESSERACT_EXTRACTOR
     vision_monkeypatched = (
@@ -532,20 +593,35 @@ async def _extract_panels_vision_or_fallback(
         or extract_label_with_openrouter_vision_async is not _DEFAULT_LEGACY_VISION_EXTRACTOR
     )
     has_key = settings.has_llm_configured
+<<<<<<< HEAD
     active_model = GEMINI_PRIMARY_MODEL
+=======
+    active_model = settings.GEMINI_PRIMARY_MODEL
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
     if has_key and not ocr_monkeypatched:
         _log_scan_step(
             "vision_start",
             panels=len(panel_bytes_list),
             model=active_model,
+<<<<<<< HEAD
             fallback_model=GEMINI_FALLBACK_MODEL,
+=======
+            fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         )
 
-    if has_key and not ocr_monkeypatched and not vision_monkeypatched and len(panel_bytes_list) > 1:
+    vision_attempted_and_failed = False
+    if has_key and not ocr_monkeypatched and not vision_monkeypatched:
         batched_outcome = await extract_panels_with_vision_async(
             panel_bytes_list,
             gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+            gemini_base_url=settings.GEMINI_BASE_URL,
+            gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+            gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
             fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
@@ -587,13 +663,14 @@ async def _extract_panels_vision_or_fallback(
                 batched_outcome.structured_extraction,
                 None,
             )
+        vision_attempted_and_failed = True
         logger.warning(
-            "Batched Vision extraction failed (%s); falling back to local Tesseract OCR",
+            "Gemini Vision extraction failed (%s); falling back to local Tesseract OCR",
             batched_outcome.error,
         )
         panel_results = [
             (
-                (await asyncio.to_thread(extract_text_from_image, b)) or "",
+                await _run_tesseract_safe(b),
                 None,
                 True,
                 "tesseract_regex",
@@ -673,7 +750,9 @@ async def _extract_panels_vision_or_fallback(
         or parse_ocr_text_with_llm_async is not _DEFAULT_ASYNC_LLM_PARSER
         or parse_ocr_text_with_openrouter_async is not _DEFAULT_LEGACY_ASYNC_PARSER
     )
-    if ocr_monkeypatched or parser_monkeypatched or has_key:
+    # Only call text AI parser when explicitly monkeypatched or when OCR was monkeypatched;
+    # if Gemini Vision already failed on both models, degrade straight to deterministic regex/scoring.
+    if ocr_monkeypatched or parser_monkeypatched or (has_key and not vision_attempted_and_failed and not vision_monkeypatched and False):
         existing_fields = await asyncio.to_thread(
             _prepare_ai_context,
             db,
@@ -743,6 +822,8 @@ async def scan_label(
             normalize_image_upload_to_jpeg,
             raw_bytes,
             max_bytes=settings.SCAN_MAX_UPLOAD_BYTES,
+            max_width=1400,
+            jpeg_quality=85,
         )
         if not is_valid:
             raise HTTPException(status_code=422, detail=err_msg or "Invalid image upload")
@@ -776,6 +857,7 @@ async def scan_label(
     )
 
     llm_budget = ScanCallBudget(max_calls=settings.MAX_LLM_CALLS_PER_SCAN)
+    timed_out_extract = False
     try:
         (
             ocr_text,
@@ -812,6 +894,7 @@ async def scan_label(
             fallback_used=True,
             db_ms=0.0,
         )
+<<<<<<< HEAD
         ocr_text = "\n\n".join(
             text
             for text in await asyncio.gather(
@@ -827,6 +910,15 @@ async def scan_label(
         model_used = "tesseract_timeout_fallback"
         merged_structured = None
         retake_payload = None
+=======
+        ocr_text = await _run_tesseract_safe(panel_bytes_list[0])
+        precomputed_ai_fields = AI_UNSET
+        fallback_used = True
+        model_used = "tesseract_regex" if ocr_text.strip() else "deterministic_fallback"
+        merged_structured = None
+        retake_payload = None
+        timed_out_extract = True
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
     _log_scan_step(
         "llm_budget",
@@ -839,8 +931,25 @@ async def scan_label(
         retake_resp = RetakePhotoResponse(**retake_payload)
         return JSONResponse(status_code=422, content=retake_resp.model_dump())
 
+<<<<<<< HEAD
     if not ocr_text.strip():
         logger.warning("Image extraction produced no text; continuing with deterministic analysis")
+=======
+    has_product_context = bool(scan_id or (barcode and barcode.strip()) or (product_name and product_name.strip()))
+    if not ocr_text.strip() and not has_product_context:
+        _cleanup_files(saved_paths)
+        logger.warning(
+            "POST /scan/upload extracted empty OCR text panels=%d read_ms=%.1f vision_ms=%.1f fallback_used=%s",
+            len(panel_bytes_list),
+            read_ms,
+            vision_ms,
+            fallback_used,
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="Could not read text from image — try closer lighting",
+        )
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 
     enrichment_status = "not_needed"
     enrichment_sources: list[str] = []
@@ -848,6 +957,18 @@ async def scan_label(
     web_conflicts: list[ExtractionConflict] = []
     enrichment_candidates: list[dict[str, Any]] = []
     web_resolution = None
+    vision_extracted_label_fields = (
+        "tesseract" not in model_used.casefold()
+        and merged_structured is not None
+        and bool(
+            merged_structured.ingredients.value
+            or merged_structured.nutrition_per_100g.value
+            or (
+                isinstance(precomputed_ai_fields, VisionLabelExtraction)
+                and (precomputed_ai_fields.ingredients or precomputed_ai_fields.nutrition_facts)
+            )
+        )
+    )
     identity = (
         merged_structured.brand if merged_structured is not None else None,
         merged_structured.product_name if merged_structured is not None else None,
@@ -864,13 +985,13 @@ async def scan_label(
     required_scan_fields = (
         ("ingredients", "category")
         if is_cosmetic_scan
-        else ("ingredients", "nutrition_per_100g", "category", "allergens")
+        else ("ingredients", "nutrition_per_100g", "category")
     )
     important_missing = merged_structured is None or any(
         getattr(merged_structured, field).value is None
         for field in required_scan_fields
     )
-    if not important_missing:
+    if vision_extracted_label_fields or not important_missing:
         enrichment_status = "not_needed"
     elif not identity_ready:
         enrichment_status = "skipped_low_identity"
@@ -1034,7 +1155,8 @@ async def scan_label(
     ing_lookup_query = ""
     ing_lookup_hits = 0
     if (
-        ingredients_need_discovery(
+        not vision_extracted_label_fields
+        and ingredients_need_discovery(
             known_ingredients,
             product_name=known_name,
             category=known_cat,
@@ -1061,9 +1183,18 @@ async def scan_label(
                     tavily_api_key=settings.TAVILY_API_KEY,
                     serper_api_key=settings.SERPER_API_KEY,
                     gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
                     budget=llm_budget if llm_budget.calls_used < llm_budget.max_calls else None,
                 ),
                 timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,
+=======
+                    gemini_base_url=settings.GEMINI_BASE_URL,
+                    gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                    gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+                    budget=llm_budget if llm_budget.calls_used < llm_budget.max_calls else None,
+                ),
+                timeout=16.0,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         except asyncio.TimeoutError:
             logger.info("[SCAN] step=ingredient_discovery status=timeout")
@@ -1140,16 +1271,26 @@ async def scan_label(
         total_ms=total_ms,
     )
     extraction_path = (
-        "tesseract_fallback"
-        if "tesseract" in model_used.casefold()
-        else "vision_fallback_model"
-        if fallback_used
-        else "vision"
+        "deterministic_fallback"
+        if model_used == "deterministic_fallback"
+        else (
+            "tesseract_fallback"
+            if "tesseract" in model_used.casefold()
+            else "vision_fallback_model"
+            if fallback_used
+            else "vision"
+        )
     )
     _log_scan_step("extraction_path", path=extraction_path, panels=len(panel_bytes_list))
     response.extraction_path = extraction_path
-    if extraction_path == "tesseract_fallback":
-        response.extraction_note = "Text was read with Tesseract and may be incomplete."
+    if extraction_path in {"tesseract_fallback", "deterministic_fallback"} or timed_out_extract:
+        response.partial_extraction = True
+        response.offline_extraction = True
+        response.extraction_note = (
+            "Vision extraction unavailable; returned partial offline analysis."
+            if extraction_path == "deterministic_fallback"
+            else "Text was read with Tesseract and may be incomplete."
+        )
     missing = []
     if not response.ingredients_list:
         missing.append("ingredients")
@@ -1214,7 +1355,11 @@ async def scan_label(
     vision_provider = (
         "tesseract"
         if "tesseract" in model_used.casefold()
+<<<<<<< HEAD
         else "gemini"
+=======
+        else ("deterministic" if model_used == "deterministic_fallback" else "gemini")
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     )
     response.is_partial_extraction = "tesseract" in model_used.casefold()
     logger.info(

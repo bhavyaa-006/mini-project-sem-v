@@ -69,7 +69,7 @@ def test_name_search_known_product_cache_hit_no_duplicate_stubs_and_unverified_l
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-secret-never-log")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-secret-never-log")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", None)
     monkeypatch.setattr(settings, "SERPER_API_KEY", None)
 
@@ -276,7 +276,7 @@ def test_ambiguous_disambiguation_then_candidate_selection_and_off_verified_prot
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-ambig")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-ambig")
     headers, _ = _register_and_login(client, "s8ambig")
 
     # Seed an OFF-verified product to confirm candidate barcode resolution never overwrites it
@@ -432,7 +432,7 @@ def test_not_found_negative_cache_incomplete_nutrition_null_score_auth_and_rate_
 ):
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test-nf")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test-nf")
 
     # Unauthenticated request rejected with 401
     assert client.post("/api/v1/analyze/", json={"product_name": "Anything"}).status_code == 401
@@ -621,7 +621,7 @@ def test_tavily_failure_fallback_without_key_leak_and_ddgs_degraded_to_off(
     # 2) Tavily + ddgs both return nothing during name search -> degrades cleanly to OFF result with note
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", None)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
     monkeypatch.setattr(settings, "TAVILY_API_KEY", secret_tavily)
     monkeypatch.setattr("safescan_engines.web_lookup._ddgs_search_sync", lambda q, max_results=5: [])
 
@@ -679,7 +679,7 @@ def test_name_search_cap3_caches_retrieval_across_candidate_and_skips_live_categ
     caplog.set_level(logging.INFO)
     name_search_user_limiter.reset()
     get_name_search_cache().clear()
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     tavily_calls = {"n": 0}

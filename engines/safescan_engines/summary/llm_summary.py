@@ -18,11 +18,19 @@ async def generate_summary_highlights(
     client: httpx.AsyncClient | None = None,
 ) -> list[str]:
     baseline = generate_rule_based_highlights(product, health, compliance, alternatives)
-    if not settings.llm_api_key or not settings.llm_api_key.strip():
+    api_key = (settings.gemini_api_key or settings.llm_api_key or "").strip()
+    if not api_key:
         return baseline
 
+    use_gemini = bool((settings.gemini_api_key or "").strip())
+    base_url = (
+        settings.gemini_base_url if use_gemini else settings.llm_base_url
+    ).rstrip("/")
+    model = settings.gemini_primary_model if use_gemini else settings.llm_model
+    timeout = 12.0 if use_gemini else settings.http_timeout_seconds
+
     payload = {
-        "model": settings.llm_model,
+        "model": model,
         "messages": [
             {
                 "role": "system",
@@ -39,18 +47,18 @@ async def generate_summary_highlights(
     try:
         if client is not None:
             response = await client.post(
-                f"{settings.llm_base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
-                timeout=settings.http_timeout_seconds,
+                timeout=timeout,
             )
         else:
-            async with borrow_async_client(timeout=settings.http_timeout_seconds) as active_client:
+            async with borrow_async_client(timeout=timeout) as active_client:
                 response = await active_client.post(
-                    f"{settings.llm_base_url.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
-                    timeout=settings.http_timeout_seconds,
+                    timeout=timeout,
                 )
         response.raise_for_status()
         body = response.json()

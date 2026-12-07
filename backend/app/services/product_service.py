@@ -49,7 +49,11 @@ _CORE_FOOD_MACROS = (
     "fiber_g",
 )
 _EMPTY_NAMES = {"", "unknown", "unknown product", "none", "null"}
+<<<<<<< HEAD
 _WEB_ENRICHMENT_BUDGET_SECONDS = settings.LLM_ENRICHMENT_TIMEOUT_SECONDS
+=======
+_WEB_ENRICHMENT_BUDGET_SECONDS = 16.0
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
 _HOT_CACHE_MAX_SIZE = 512
 _HOT_CACHE_TTL_SECONDS = 3600.0
 _HOT_CACHE_LOCK = threading.Lock()
@@ -175,13 +179,16 @@ def needs_web_enrichment(
     record: Optional[Mapping[str, Any]],
     product_type: Optional[str] = None,
 ) -> bool:
+<<<<<<< HEAD
     """Request enrichment only when identity or ingredients are incomplete, or core data is absent."""
+=======
+    """Return True only when product identity, ingredients, or food nutrition are missing."""
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     if not record:
         return True
 
     name = _non_empty_text(record, "product_name", "product_name_en", "name")
-    brand = _non_empty_text(record, "brands", "brand")
-    if name.casefold() in _EMPTY_NAMES or not brand:
+    if name.casefold() in _EMPTY_NAMES:
         return True
 
     raw_ing_list = record.get("ingredients")
@@ -205,24 +212,8 @@ def needs_web_enrichment(
             if isinstance(nutriments, Mapping)
             else {}
         )
-        if not normalized_macros or any(macro not in normalized_macros for macro in _CORE_FOOD_MACROS):
+        if not normalized_macros:
             return True
-
-    has_net_qty = bool(_non_empty_text(record, "quantity", "product_quantity", "net_quantity"))
-    has_mrp = bool(_non_empty_text(record, "mrp", "mrp_display", "max_retail_price"))
-    has_manufacturer = bool(
-        _non_empty_text(
-            record,
-            "manufacturer",
-            "manufacturer_name",
-            "manufactured_by",
-            "manufacturing_company",
-            "brand_owner",
-            "manufacturing_places",
-        )
-    )
-    if not (has_net_qty and has_mrp and has_manufacturer):
-        return True
 
     return False
 
@@ -305,6 +296,12 @@ async def _enrich_with_web_search(
                 tavily_api_key=settings.TAVILY_API_KEY,
                 serper_api_key=settings.SERPER_API_KEY,
                 gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 use_cache=True,
             ),
             timeout=_WEB_ENRICHMENT_BUDGET_SECONDS,

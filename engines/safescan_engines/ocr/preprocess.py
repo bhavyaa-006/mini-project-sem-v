@@ -45,9 +45,13 @@ def normalize_image_upload_to_jpeg(
     raw_bytes: bytes,
     *,
     max_bytes: int = 10 * 1024 * 1024,
+<<<<<<< HEAD
+=======
+    max_width: int = 1400,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     jpeg_quality: int = 85,
 ) -> tuple[bool, Optional[str], Optional[tuple[int, int]], bytes]:
-    """Verify via Pillow regardless of MIME type and normalize any valid image to clean RGB JPEG bytes."""
+    """Verify via Pillow regardless of MIME type, resize to max_width, and normalize to RGB JPEG."""
     from PIL import Image, ImageOps
 
     if not raw_bytes:
@@ -72,20 +76,37 @@ def normalize_image_upload_to_jpeg(
             oriented.load()
             if width < 16 or height < 16:
                 return False, "Uploaded image dimensions are too small", None, b""
+<<<<<<< HEAD
             if (
                 img_format == "JPEG"
                 and exif_orientation == 1
                 and oriented.mode in {"RGB", "L"}
                 and width <= 1400
+=======
+            needs_resize = max_width > 0 and width > max_width
+            # Preserve already-upright RGB/grayscale JPEG bytes within max_width without re-compression.
+            if (
+                not needs_resize
+                and img_format == "JPEG"
+                and exif_orientation == 1
+                and oriented.mode in {"RGB", "L"}
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             ):
                 return True, None, (width, height), raw_bytes
             if width > 1400:
                 height = max(1, round(height * 1400 / width))
                 oriented = oriented.resize((1400, height), Image.Resampling.LANCZOS)
             rgb = oriented.convert("RGB")
+            if needs_resize:
+                scale = max_width / float(width)
+                rgb = rgb.resize(
+                    (max_width, max(1, round(height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            out_dims = rgb.size
         buf = BytesIO()
         rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
-        return True, None, (width, height), buf.getvalue()
+        return True, None, out_dims, buf.getvalue()
     except Exception:
         return False, "Corrupted or unsupported image file", None, b""
 
@@ -100,11 +121,48 @@ def validate_image_upload(
     return ok, err, dims
 
 
-def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 82) -> str:
+def _pil_to_jpeg_data_url(pil_rgb, *, quality: int = 85) -> str:
     buffer = BytesIO()
     pil_rgb.save(buffer, format="JPEG", quality=quality, optimize=True)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}"
+
+
+def prepare_gemini_vision_image(
+    image_bytes: bytes,
+    *,
+    max_width: int = 1400,
+    jpeg_quality: int = 85,
+) -> str:
+    """EXIF-orient, resize to max_width=1400px if larger, compress at JPEG quality 85, and base64 encode."""
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(image_bytes)) as image:
+        img_format = image.format
+        exif_orientation = 1
+        try:
+            exif_orientation = int(image.getexif().get(274, 1))
+        except Exception:
+            exif_orientation = 1
+        oriented = ImageOps.exif_transpose(image)
+        width, height = oriented.size
+        oriented.load()
+        if (
+            (max_width <= 0 or width <= max_width)
+            and img_format == "JPEG"
+            and exif_orientation == 1
+            and oriented.mode in {"RGB", "L"}
+        ):
+            encoded = base64.b64encode(image_bytes).decode("ascii")
+            return f"data:image/jpeg;base64,{encoded}"
+        rgb = oriented.convert("RGB")
+        if max_width > 0 and width > max_width:
+            scale = max_width / float(width)
+            rgb = rgb.resize(
+                (max_width, max(1, round(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+    return _pil_to_jpeg_data_url(rgb, quality=jpeg_quality)
 
 
 def prepare_vision_images(

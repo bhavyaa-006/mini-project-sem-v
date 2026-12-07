@@ -32,7 +32,7 @@ def test_indian_890_shampoo_barcode_concurrent_catalog_and_cosmetic_web_enrichme
     client, db_session, monkeypatch
 ):
     headers = _auth_headers(client, "in-cosmetic")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     seen_prompts: list[str] = []
@@ -168,7 +168,7 @@ def test_indian_890_shampoo_barcode_concurrent_catalog_and_cosmetic_web_enrichme
 
 def test_stale_cached_indian_shampoo_refreshes_even_within_daily_ttl(client, db_session, monkeypatch):
     headers = _auth_headers(client, "in-stale")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     stale = Product(
@@ -281,7 +281,7 @@ def test_stale_cached_indian_shampoo_refreshes_even_within_daily_ttl(client, db_
 
 def test_indian_890_food_barcode_routes_to_food_prompt_and_populates_fssai(client, monkeypatch):
     headers = _auth_headers(client, "in-food")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza-test")
     monkeypatch.setattr(settings, "TAVILY_API_KEY", "tvly-test")
 
     seen_prompts: list[str] = []

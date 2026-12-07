@@ -268,7 +268,7 @@ def test_confirm_legal_metrology_field_checks_for_fail_clauses(client, monkeypat
     )
 
     monkeypatch.setattr("app.api.routes.scan.UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "gem-test")
     monkeypatch.setattr(settings, "SCAN_USER_RATE_LIMIT_PER_MINUTE", 20)
 
     structured = ProductExtractionResult(

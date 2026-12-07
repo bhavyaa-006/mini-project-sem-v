@@ -176,7 +176,7 @@ async def resolve_scan_photo_enrichment(
         web_queries,
         tavily_api_key=settings.TAVILY_API_KEY,
         serper_api_key=settings.SERPER_API_KEY,
-        max_results=6,
+        max_results=3,
         max_tavily_queries=max_tavily,
     )
 
@@ -200,7 +200,14 @@ async def resolve_scan_photo_enrichment(
             catalog_records=effective_catalog,
             web_snippets=web_snippets,
             gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
             primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
+=======
+            gemini_base_url=settings.GEMINI_BASE_URL,
+            gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+            gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+            primary_timeout_seconds=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
@@ -249,8 +256,17 @@ def _search_cache_key(
     category: str,
     candidate: Optional[SelectedSearchCandidate],
 ) -> tuple[str, ...]:
+<<<<<<< HEAD
     primary_ns = f"gemini:{GEMINI_PRIMARY_MODEL}" if settings.has_gemini_configured else "none"
     fallback_ns = f"gemini:{GEMINI_FALLBACK_MODEL}" if settings.has_gemini_configured else ""
+=======
+    primary_ns = (
+        f"gemini:{settings.GEMINI_PRIMARY_MODEL}"
+        if settings.has_gemini_configured
+        else "none"
+    )
+    fallback_ns = f"gemini:{settings.GEMINI_FALLBACK_MODEL}" if settings.has_gemini_configured else ""
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
     return (
         norm_query,
         category,
@@ -467,6 +483,40 @@ def _upsert_deduplicated_web_product(
     return new_prod
 
 
+def _find_structured_catalog_fast_path(
+    catalog_records: list[dict[str, Any]],
+    *,
+    query: str,
+    category_hint: str,
+    candidate: Optional[SelectedSearchCandidate],
+) -> Optional[dict[str, Any]]:
+    """Return a matching catalog record when it already has structured product + ingredient data."""
+    norm_q = normalize_name_query(query)
+    if not norm_q or not catalog_records:
+        return None
+    for rec in catalog_records:
+        pname = normalize_name_query(str(rec.get("product_name") or ""))
+        pbrand = normalize_name_query(str(rec.get("brand") or ""))
+        combined = normalize_name_query(f"{pbrand} {pname}".strip())
+        name_matches = pname == norm_q or combined == norm_q
+        if candidate is not None and not name_matches:
+            cand_name = normalize_name_query(candidate.name)
+            if cand_name and (cand_name == pname or cand_name == combined):
+                name_matches = True
+        if not name_matches:
+            continue
+        ing_text = str(rec.get("ingredients_text") or "").strip()
+        ing_tokens = split_ingredients(ing_text)
+        cat = str(rec.get("category") or category_hint or "auto")
+        if ingredients_need_discovery(ing_tokens, product_name=pname, category=cat):
+            continue
+        resolved_cat = to_internal_category(cat) or to_internal_category(classify_product_type(rec)) or "food"
+        if resolved_cat == "food" and not rec.get("nutriments_100g"):
+            continue
+        return rec
+    return None
+
+
 def _annotate_name_search_response(
     response: ProductAnalysisResponse,
     *,
@@ -648,6 +698,7 @@ async def resolve_and_analyze_by_name(
     retrieval_key = ("retrieval", norm_query, norm_cat)
     web_cache = get_web_lookup_cache()
     cached_retrieval = web_cache.get(retrieval_key)
+    fast_path_rec: Optional[dict[str, Any]] = None
     if cached_retrieval is not None:
         catalog_records, web_snippets = cached_retrieval
     else:
@@ -659,39 +710,102 @@ async def resolve_and_analyze_by_name(
             limit=5,
         )
         catalog_records = [*local_records, *[_compact_catalog_record(r) for r in off_raw_records]]
-
-        pre_domain = detect_domain_from_inputs(
-            category_hint=norm_cat,
+        fast_path_rec = _find_structured_catalog_fast_path(
+            catalog_records,
             query=effective_query,
-            catalog_records=catalog_records,
+            category_hint=norm_cat,
+            candidate=candidate,
         )
-        indian_query = is_indian_market_product(
-            brand=effective_query,
-            record={"product_name": effective_query},
-        ) or norm_cat in {"auto", "food", "cosmetic"}
-        web_queries = build_web_search_queries(
-            product_name=effective_query,
-            domain=pre_domain,
-            is_indian=indian_query,
-            include_site_scope=bool(pre_domain in {"food", "cosmetics"}),
-        )
-        max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
-        if max_tavily >= 2 and effective_query not in web_queries:
-            web_queries.append(effective_query)
 
-        web_snippets = await search_web_snippets(
-            web_queries,
-            tavily_api_key=settings.TAVILY_API_KEY,
-            serper_api_key=settings.SERPER_API_KEY,
-            max_results=6,
-            max_tavily_queries=max_tavily,
-        )
-        if web_snippets:
-            web_snippets = await enrich_snippets_with_full_pages(web_snippets)
+        if fast_path_rec is not None:
+            web_snippets = []
+        else:
+            pre_domain = detect_domain_from_inputs(
+                category_hint=norm_cat,
+                query=effective_query,
+                catalog_records=catalog_records,
+            )
+            indian_query = is_indian_market_product(
+                brand=effective_query,
+                record={"product_name": effective_query},
+            ) or norm_cat in {"auto", "food", "cosmetic"}
+            web_queries = build_web_search_queries(
+                product_name=effective_query,
+                domain=pre_domain,
+                is_indian=indian_query,
+                include_site_scope=bool(pre_domain in {"food", "cosmetics"}),
+            )
+            max_tavily = max(1, min(int(settings.NAME_SEARCH_MAX_TAVILY_QUERIES), 2))
+            if max_tavily >= 2 and effective_query not in web_queries:
+                web_queries.append(effective_query)
+
+            web_snippets = await search_web_snippets(
+                web_queries,
+                tavily_api_key=settings.TAVILY_API_KEY,
+                serper_api_key=settings.SERPER_API_KEY,
+                max_results=3,
+                max_tavily_queries=max_tavily,
+            )
+            if web_snippets:
+                web_snippets = await enrich_snippets_with_full_pages(web_snippets)
         if catalog_records or web_snippets:
             web_cache.set(retrieval_key, (catalog_records, web_snippets))
 
+    if fast_path_rec is None:
+        fast_path_rec = _find_structured_catalog_fast_path(
+            catalog_records,
+            query=effective_query,
+            category_hint=norm_cat,
+            candidate=candidate,
+        )
+
     extra_notes: list[str] = []
+    if fast_path_rec is not None:
+        # Fast-path: Neon DB or OFF/OBF/OPF already returned structured product + ingredients; skip LLM completely.
+        fp_prod = None
+        if fast_path_rec.get("barcode"):
+            fp_prod = db.query(Product).filter(Product.barcode == fast_path_rec["barcode"]).first()
+        if fp_prod is None and fast_path_rec.get("product_name"):
+            fp_prod = db.query(Product).filter(Product.name == fast_path_rec.get("product_name")).first()
+        if fp_prod is None and fast_path_rec.get("product_name"):
+            cat_fp = (
+                fast_path_rec.get("category")
+                or to_internal_category(classify_product_type(fast_path_rec))
+                or "food"
+            )
+            fp_prod = Product(
+                barcode=fast_path_rec.get("barcode"),
+                name=str(fast_path_rec["product_name"]),
+                brand=fast_path_rec.get("brand"),
+                category=cat_fp,
+                ingredients_text=fast_path_rec.get("ingredients_text"),
+                off_data=json.dumps(
+                    {
+                        "product_name": fast_path_rec.get("product_name"),
+                        "brands": fast_path_rec.get("brand"),
+                        "quantity": fast_path_rec.get("quantity"),
+                        "ingredients_text": fast_path_rec.get("ingredients_text"),
+                        "nutriments": fast_path_rec.get("nutriments_100g") or {},
+                        "_safescan_source": fast_path_rec.get("source") or "off",
+                        "_safescan_source_urls": [fast_path_rec["url"]] if fast_path_rec.get("url") else [],
+                        "_safescan_name_search": True,
+                    }
+                ),
+            )
+            db.add(fp_prod)
+            db.commit()
+            db.refresh(fp_prod)
+        if fp_prod is not None:
+            resp_fp = persist_analysis(db, current_user, fp_prod, ocr_text=ocr_text)
+            resp_fp = _forced_name_search_legal(resp_fp)
+            return _annotate_name_search_response(
+                resp_fp,
+                sources=([str(fast_path_rec["url"])] if fast_path_rec.get("url") else []),
+                notes=[],
+                product=fp_prod,
+                extraction_path="name_search_catalog_fast_path",
+            )
+
     if not web_snippets and catalog_records:
         extra_notes.append(
             "Web search returned no results or was unavailable; analysis used retrieved catalog records."
@@ -720,8 +834,14 @@ async def resolve_and_analyze_by_name(
             catalog_records=catalog_records,
             web_snippets=web_snippets,
             gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+            gemini_base_url=settings.GEMINI_BASE_URL,
+            gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+            gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             selected_candidate=cand_dict,
-            primary_timeout_seconds=settings.NAME_SEARCH_LLM_TIMEOUT_SECONDS,
+            primary_timeout_seconds=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
             fallback_timeout_seconds=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
             max_retries=settings.LLM_MAX_RETRIES,
             backoff_base_seconds=settings.LLM_BACKOFF_BASE_SECONDS,
@@ -774,7 +894,9 @@ async def resolve_and_analyze_by_name(
                     "LLM structuring unavailable; analysis degraded cleanly to retrieved catalog record."
                 )
                 resp_fb = persist_analysis(db, current_user, fallback_prod, ocr_text=ocr_text)
-                resp_fb = _forced_name_search_legal(resp_fb)
+                resp_fb = _forced_name_search_legal(resp_fb).model_copy(
+                    update={"partial_extraction": True, "offline_extraction": True}
+                )
                 return _annotate_name_search_response(
                     resp_fb,
                     sources=([str(top_rec["url"])] if top_rec.get("url") else []),
@@ -840,6 +962,12 @@ async def resolve_and_analyze_by_name(
                         tavily_api_key=settings.TAVILY_API_KEY,
                         serper_api_key=settings.SERPER_API_KEY,
                         gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                        gemini_base_url=settings.GEMINI_BASE_URL,
+                        gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                        gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                         budget=budget if budget.calls_used < budget.max_calls else None,
                     ),
                     timeout=settings.LLM_ENRICHMENT_TIMEOUT_SECONDS,

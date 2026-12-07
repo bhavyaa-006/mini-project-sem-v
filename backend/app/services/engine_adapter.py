@@ -1532,7 +1532,11 @@ def _apply_openrouter_enrichment(
         if not effective_text or not settings.has_llm_configured:
             return False, missing_fields
 
+<<<<<<< HEAD
         active_model = GEMINI_PRIMARY_MODEL if settings.has_gemini_configured else "local fallback"
+=======
+        active_model = settings.GEMINI_PRIMARY_MODEL
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
         logger.info(
             "Calling OCR structuring LLM model=%s text_len=%d",
             active_model,
@@ -1543,7 +1547,13 @@ def _apply_openrouter_enrichment(
             parsed = parse_ocr_text_with_openrouter(
                 effective_text,
                 existing_fields=legal_values,
+<<<<<<< HEAD
                 gemini_api_key=settings.GEMINI_API_KEY,
+=======
+                api_key=settings.GEMINI_API_KEY,
+                model=settings.GEMINI_PRIMARY_MODEL,
+                base_url=settings.GEMINI_BASE_URL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
             )
         else:
             parsed = parse_ocr_text_with_llm(
@@ -1551,6 +1561,12 @@ def _apply_openrouter_enrichment(
                 existing_fields=legal_values,
                 category_hint=category_hint,
                 gemini_api_key=settings.GEMINI_API_KEY,
+<<<<<<< HEAD
+=======
+                gemini_base_url=settings.GEMINI_BASE_URL,
+                gemini_primary_model=settings.GEMINI_PRIMARY_MODEL,
+                gemini_fallback_model=settings.GEMINI_FALLBACK_MODEL,
+>>>>>>> 4c10ce83ecefcb1115d5a1508752d489ddeae7b9
                 primary_timeout=settings.LLM_PRIMARY_TIMEOUT_SECONDS,
                 fallback_timeout=settings.LLM_FALLBACK_TIMEOUT_SECONDS,
                 max_retries=settings.LLM_MAX_RETRIES,
