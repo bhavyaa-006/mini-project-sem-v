@@ -2578,7 +2578,7 @@ def _validate_name_search_payload(
     elif any(src in {"off", "obf", "opf"} for src in field_sources.values()):
         data_source = next(src for src in field_sources.values() if src in {"off", "obf", "opf"})
     elif has_catalog_records:
-        data_source = "off"
+        data_source = "obf" if extraction.category.value == "cosmetic" else "off"
     else:
         data_source = "web_search"
 
